@@ -3,5 +3,5 @@
 # Runs with the job's worktree as cwd; never rewrites files.
 set -euo pipefail
 
-echo "Configure checks for this project before running factory jobs." >&2
+echo "Configure checks for this project before running fabrikmsta jobs." >&2
 exit 1

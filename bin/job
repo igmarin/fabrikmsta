@@ -19,7 +19,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
-    FactoryError,
+    FabrikmstaError,
     first_line,
     hub_root,
     jobs_dir,
@@ -58,7 +58,7 @@ def die(msg: str) -> None:
 
 def require(cond: Any, msg: str) -> None:
     if not cond:
-        raise FactoryError(msg)
+        raise FabrikmstaError(msg)
 
 
 class JobContext:
@@ -98,7 +98,7 @@ class JobContext:
         d = self.job_dir(job_id)
         path = d / "job.json"
         if not path.exists():
-            raise FactoryError(f"no job {job_id} in project {self.project}")
+            raise FabrikmstaError(f"no job {job_id} in project {self.project}")
         if job_id not in self._locks:
             lock_f = open(d / ".lock", "w")
             fcntl.flock(lock_f, fcntl.LOCK_EX)
@@ -134,7 +134,7 @@ class JobContext:
         if arg.isdigit():
             matches = [j for j in self.all_jobs() if j["issue"] == int(arg)]
             if not matches:
-                raise FactoryError(f"no job for issue #{arg}")
+                raise FabrikmstaError(f"no job for issue #{arg}")
             return matches[0]
         return self.load(arg)
 
@@ -185,20 +185,20 @@ class JobContext:
             lines += ["", "## Comments"]
             for c in comments:
                 body_raw = c["body"]
-                who = "factory" if body_raw.startswith(MARKER) else f"@{c['author']['login']}"
+                who = "fabrikmsta" if body_raw.startswith(MARKER) else f"@{c['author']['login']}"
                 body = body_raw.removeprefix(MARKER)
                 lines += ["", f"### {who}, {c['createdAt']}", "", quote(body)]
         (self.job_dir(job["id"]) / "issue.md").write_text("\n".join(lines) + "\n")
         return issue
 
     def replied_since_question(self, issue: dict[str, Any]) -> bool:
-        last_factory = None
+        last_bot = None
         replied = False
         trusted = {issue["author"]["login"], self.operator()}
         for c in issue.get("comments", []):
             if c["body"].startswith(MARKER):
-                last_factory, replied = c["createdAt"], False
-            elif last_factory and c["author"]["login"] in trusted:
+                last_bot, replied = c["createdAt"], False
+            elif last_bot and c["author"]["login"] in trusted:
                 replied = True
         return replied
 
@@ -311,7 +311,7 @@ class JobContext:
         elif stage == "rejected" and old in WAITING:
             require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
             reason = (d / "rejection.md").read_text().split("\n", 1)[1].strip()
-            self.comment("issue", job["issue"], f"### Factory: rejected\n\n{reason}")
+            self.comment("issue", job["issue"], f"### fabrikmsta: rejected\n\n{reason}")
             waiting_lbl = {
                 "needs-info": self.labels["needs_info"],
                 "needs-human": self.labels["needs_human"],
@@ -327,7 +327,7 @@ class JobContext:
             want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[stage]
             require(decision == want, f"intake.md says DECISION: {decision}, not {want}")
             body = "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
-            title = f"### Factory intake: {decision}"
+            title = f"### fabrikmsta intake: {decision}"
             if stage == "spec":
                 require(job["agents"], f"route job first: bin/route --project {self.project} {job['id']}")
                 i = job["intake"]
@@ -436,7 +436,7 @@ class JobContext:
             self.label("issue", job["issue"], remove=rem)
 
         if stage in {"needs-human", "ready"}:
-            heading = "### Factory: ready to merge" if stage == "ready" else "### Factory: needs a human"
+            heading = "### fabrikmsta: ready to merge" if stage == "ready" else "### fabrikmsta: needs a human"
             lbl = self.labels["ready"] if stage == "ready" else self.labels["needs_human"]
             body = f"{heading}\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
             if job["pr"]:
@@ -460,13 +460,13 @@ class JobContext:
     def cmd_create(self, number: int) -> None:
         existing = [j for j in self.all_jobs() if j["issue"] == number]
         if existing:
-            raise FactoryError(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
+            raise FabrikmstaError(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
         self.require_slot(None)
         issue = self.fetch_issue(number)
         if issue["state"] != "OPEN":
-            raise FactoryError(f"issue #{number} is {issue['state'].lower()}")
+            raise FabrikmstaError(f"issue #{number} is {issue['state'].lower()}")
         if self.labels["queue"] not in {l["name"] for l in issue["labels"]}:
-            raise FactoryError(f"issue #{number} is not labeled {self.labels['queue']}")
+            raise FabrikmstaError(f"issue #{number} is not labeled {self.labels['queue']}")
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         nums = [int(p.name.split("-")[0]) for p in self.jobs_root.iterdir() if p.name[:3].isdigit()]
         slug = "-".join(re.findall(r"[a-z0-9]+", issue["title"].lower())[:4]) or "issue"
@@ -481,7 +481,7 @@ class JobContext:
             "issue_url": issue["url"],
             "pr": None,
             "pr_url": None,
-            "branch": f"factory/{job_id}",
+            "branch": f"fabrikmsta/{job_id}",
             "worktree": str(wt),
             "stage": "intake",
             "round": 0,
@@ -545,7 +545,7 @@ class JobContext:
         if job["stage"] == "approve":
             self.save(self.advance(job, "merging"))
         if job["stage"] not in {"merging", "ready"}:
-            raise FactoryError(f"{job['id']} is in {job['stage']}, not approve/merging/ready")
+            raise FabrikmstaError(f"{job['id']} is in {job['stage']}, not approve/merging/ready")
         if job["pr"] and self.pr_state(job) == "MERGED":
             self.save(self.advance(self.sync(job), "merged"))
             print(f"{job['id']}: merged PR #{job['pr']}")
@@ -576,7 +576,7 @@ class JobContext:
             if self.gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
                 self.gh("pr", "ready", str(job["pr"]))
             self.gh("pr", "merge", str(job["pr"]), f"--{self.pcfg['merge_method']}")
-        except FactoryError as exc:
+        except FabrikmstaError as exc:
             fail(f"Merge failed:\n\n```\n{exc}\n```")
             return
         run_cmd(["git", "push", "origin", "--delete", job["branch"]], cwd=self.repo, check=False)
@@ -681,7 +681,7 @@ def main(argv: list[str] | None = None) -> None:
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {revs}".rstrip())
         elif args.cmd == "summary":
             ctx.cmd_summary(args.jobs)
-    except FactoryError as exc:
+    except FabrikmstaError as exc:
         die(str(exc))
     finally:
         if ctx is not None:

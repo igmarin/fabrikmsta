@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 import unittest
 from pathlib import Path
 
@@ -47,6 +48,22 @@ class TestGate(unittest.TestCase):
         res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
         self.assertEqual(res.returncode, 1)
         self.assertTrue((self.job_dir / "round-1" / "checks.md").read_text().startswith("GATE: FAIL"))
+
+    def test_gate_fails_fast_when_checks_hang(self) -> None:
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["checks_timeout"] = 1
+        cfg_path.write_text(json.dumps(cfg))
+        checks = self.fx.hub / "projects" / "demo.checks.sh"
+        checks.write_text("#!/usr/bin/env bash\necho started\nsleep 30\n")  # sleep child holds the pipe open
+        start = time.monotonic()
+        res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        checks_md = (self.job_dir / "round-1" / "checks.md").read_text()
+        self.assertTrue(checks_md.startswith("GATE: FAIL"))
+        self.assertIn("timed out after 1s", checks_md)
+        self.assertIn("started", checks_md)
 
 
 if __name__ == "__main__":

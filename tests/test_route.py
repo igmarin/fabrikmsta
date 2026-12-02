@@ -30,7 +30,7 @@ class TestRoute(unittest.TestCase):
             job["agents"]["reviewers"],
             {
                 "code": {"provider": "codex", "model": "gpt-5-codex"},
-                "ux": {"provider": "gemini", "model": "gemini-4-hydrogen-medium"},
+                "ux": {"provider": "claude", "model": "sonnet"},
                 "ui": {"provider": "rapid-mlx", "model": "gemma-4-31b-4bit"},
                 "security": {"provider": "claude", "model": "opus"},
             },

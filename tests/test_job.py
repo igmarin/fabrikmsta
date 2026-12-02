@@ -43,10 +43,10 @@ class TestJobSpine(unittest.TestCase):
         self.fx.set_issue(1, labels=["bug"])
         bad = self.fx.run_bin("job", "create", "--project", "demo", "1")
         self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("not labeled factory", bad.stderr)
+        self.assertIn("not labeled a-chambear", bad.stderr)
 
-        self.fx.set_issue(2, labels=["factory"])
-        self.fx.set_issue(3, labels=["factory"])
+        self.fx.set_issue(2, labels=["a-chambear"])
+        self.fx.set_issue(3, labels=["a-chambear"])
         ok = self.fx.run_bin("job", "create", "--project", "demo", "2")
         self.assertEqual(ok.returncode, 0, ok.stderr)
 

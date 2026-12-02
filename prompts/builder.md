@@ -8,7 +8,7 @@ Write your final build report to `{{OUTPUT_FILE}}`.
 3. `AGENTS.md` / `CLAUDE.md` in `{{WORKTREE}}`.
 
 ## Rules
-- Work strictly inside `{{WORKTREE}}`. Never edit `protected_paths` or factory scripts.
+- Work strictly inside `{{WORKTREE}}`. Never edit `protected_paths` or fabrikmsta hub scripts.
 - Commit clean changes on `{{BRANCH}}` (leave `git status --porcelain` empty).
 - Push only `{{BRANCH}}` (`git push -u origin {{BRANCH}}`).
 - If no PR exists yet (`gh pr view {{BRANCH}}` fails), open a **Draft PR** targeting `{{BASE}}` with body starting `Closes #{{ISSUE}}`. Never mark the PR ready or merge it.

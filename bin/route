@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import FactoryError, hub_root, jobs_dir, load_json, load_project_config
+from _common import FabrikmstaError, hub_root, jobs_dir, load_json, load_project_config
 
 
 def route_job(project: str, job_id: str) -> dict[str, dict[str, str]]:
@@ -24,23 +24,23 @@ def route_job(project: str, job_id: str) -> dict[str, dict[str, str]]:
         text=True,
     )
     if res.returncode != 0:
-        raise FactoryError(res.stderr.strip())
+        raise FabrikmstaError(res.stderr.strip())
 
     job = load_json(jobs_dir(hub, project) / job_id / "job.json")
     intake = job.get("intake")
     if not intake:
-        raise FactoryError(f"{job_id} has no parsed intake.md")
+        raise FabrikmstaError(f"{job_id} has no parsed intake.md")
 
     risk = intake.get("risk")
     routing_map = pcfg.get("routing", {})
     if risk not in routing_map:
-        raise FactoryError(f"risk {risk!r} missing from projects/{project}.json routing")
+        raise FabrikmstaError(f"risk {risk!r} missing from projects/{project}.json routing")
 
     reviewers = dict(routing_map[risk])
     surface_map = pcfg.get("surface_reviewers", {})
     for surface in intake.get("surfaces", []):
         if surface not in surface_map:
-            raise FactoryError(f"surface {surface!r} missing from projects/{project}.json surface_reviewers")
+            raise FabrikmstaError(f"surface {surface!r} missing from projects/{project}.json surface_reviewers")
         reviewers.update(surface_map[surface])
 
     agents = {"reviewers": reviewers}
@@ -50,7 +50,7 @@ def route_job(project: str, job_id: str) -> dict[str, dict[str, str]]:
         text=True,
     )
     if res2.returncode != 0:
-        raise FactoryError(res2.stderr.strip())
+        raise FabrikmstaError(res2.stderr.strip())
 
     desc = ", ".join(f"{r}={spec['provider']}:{spec['model']}" for r, spec in reviewers.items())
     print(f"{project}/{job_id}: reviewers {desc}")
@@ -64,7 +64,7 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     try:
         route_job(args.project, args.job)
-    except FactoryError as exc:
+    except FabrikmstaError as exc:
         print(f"route: {exc}", file=sys.stderr)
         sys.exit(1)
 

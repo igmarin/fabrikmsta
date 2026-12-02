@@ -38,7 +38,7 @@ class TestRunAgent(unittest.TestCase):
     def tearDown(self) -> None:
         self.fx.cleanup()
 
-    def test_build_invocation_all_four_providers(self) -> None:
+    def test_build_invocation_all_providers(self) -> None:
         gcfg = json.loads((REAL_HUB / "config.json").read_text())
         out = self.job_dir / "intake.md"
         last = self.job_dir / "last.txt"
@@ -48,6 +48,14 @@ class TestRunAgent(unittest.TestCase):
         )
         self.assertEqual(argv_c[:4], ["claude", "-p", "--model", "fable"])
         self.assertNotIn("ANTHROPIC_BASE_URL", env_c)
+        # --add-dir is variadic in the claude CLI: the prompt must come after "--"
+        self.assertEqual(argv_c[-2:], ["--", "hi"])
+        tools = argv_c[argv_c.index("--allowedTools") + 1].split(",")
+        self.assertIn(f"Edit(/{self.job_dir}/**)", tools)
+        self.assertNotIn("Write", tools)
+        self.assertNotIn("Bash", tools)
+        self.assertIn("Bash(git diff:*)", tools)
+        self.assertEqual(argv_c[argv_c.index("--permission-mode") + 1], "default")
 
         argv_x, _, _ = self.mod.build_invocation(
             "codex", "gpt-5-codex", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last
@@ -55,11 +63,8 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(argv_x[:5], ["codex", "exec", "-C", str(self.fx.repo), "-s"])
         self.assertIn("workspace-write", argv_x)
 
-        argv_g, _, _ = self.mod.build_invocation(
-            "gemini", "gemini-4-hydrogen-high", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last
-        )
-        self.assertEqual(argv_g[:4], ["agy", "-p", "--model", "gemini-4-hydrogen-high"])
-        self.assertIn("plan", argv_g)
+        with self.assertRaises(self.mod.FabrikmstaError):
+            self.mod.build_invocation("gemini", "x", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last)
 
         argv_m, env_m, _ = self.mod.build_invocation(
             "rapid-mlx", "qwen3.6-35b-4bit", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last,
@@ -69,13 +74,30 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(env_m["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8101")
         self.assertEqual(env_m["ANTHROPIC_API_KEY"], "local")
 
-    def test_run_agent_executes_fake_providers_and_writes_telemetry(self) -> None:
-        # Install fake agy and codex executables
-        agy_bin = self.fx.fake_bin / "agy"
-        agy_bin.write_text(
-            '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"result": "# Spec\\n\\n## Summary\\n- Built by agy", "usage": {"input_tokens": 100, "output_tokens": 50}}))\n'
+    def test_build_invocation_passes_effort(self) -> None:
+        gcfg = json.loads((REAL_HUB / "config.json").read_text())
+        out = self.job_dir / "intake.md"
+        last = self.job_dir / "last.txt"
+        argv_c, _, _ = self.mod.build_invocation(
+            "claude", "fable", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last, effort="medium"
         )
-        os.chmod(agy_bin, 0o755)
+        self.assertEqual(argv_c[argv_c.index("--effort") + 1], "medium")
+        argv_x, _, _ = self.mod.build_invocation(
+            "codex", "gpt-5-codex", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last, effort="high"
+        )
+        self.assertIn("model_reasoning_effort=high", argv_x)
+        argv_n, _, _ = self.mod.build_invocation(
+            "claude", "sonnet", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last
+        )
+        self.assertNotIn("--effort", argv_n)
+
+    def test_run_agent_executes_fake_providers_and_writes_telemetry(self) -> None:
+        # Install fake claude and codex executables
+        claude_bin = self.fx.fake_bin / "claude"
+        claude_bin.write_text(
+            '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"result": "# Spec\\n\\n## Summary\\n- Built by claude", "usage": {"input_tokens": 100, "output_tokens": 50}}))\n'
+        )
+        os.chmod(claude_bin, 0o755)
 
         codex_bin = self.fx.fake_bin / "codex"
         codex_bin.write_text(
@@ -91,17 +113,19 @@ class TestRunAgent(unittest.TestCase):
             "--project", "demo",
             "--job", self.job_id,
             "--stage", "spec",
-            "--provider", "gemini",
-            "--model", "gemini-4-hydrogen-high",
+            "--provider", "claude",
+            "--model", "opus",
+            "--effort", "high",
             "--mode", "read-only",
             "--prompt-file", str(prompt_file),
             "--output-file", str(spec_out),
             "--worktree", str(self.fx.repo),
         )
         self.assertEqual(res1.returncode, 0, res1.stderr)
-        self.assertIn("Built by agy", spec_out.read_text())
+        self.assertIn("Built by claude", spec_out.read_text())
         tel1 = json.loads((self.job_dir / "logs" / "spec-r0.json").read_text())
         self.assertEqual(tel1["tokens"]["input"], 100)
+        self.assertEqual(tel1["effort"], "high")
 
         rev_out = self.job_dir / "round-1" / "review-code.md"
         res2 = self.fx.run_bin(

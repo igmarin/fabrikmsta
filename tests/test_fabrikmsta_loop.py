@@ -1,4 +1,4 @@
-"""End-to-end integration test for bin/factory loop across mocked providers."""
+"""End-to-end integration test for bin/fabrikmsta loop across mocked providers."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ from pathlib import Path
 from tests.helpers import REAL_HUB, HubFixture
 
 
-class TestFactoryLoop(unittest.TestCase):
+class TestFabrikmstaLoop(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
         self.fx.register_project("demo", auto_merge=False, concurrency=2)
-        for name in ("run-agent", "factory", "doctor"):
+        for name in ("run-agent", "fabrikmsta", "doctor"):
             shutil.copy(REAL_HUB / "bin" / name, self.fx.hub / "bin" / name)
             os.chmod(self.fx.hub / "bin" / name, 0o755)
         shutil.copytree(REAL_HUB / "prompts", self.fx.hub / "prompts")
@@ -26,7 +26,7 @@ class TestFactoryLoop(unittest.TestCase):
         self.fx.cleanup()
 
     def _install_fake_providers(self) -> None:
-        # Fake claude handles intake (fable), approver (fable), and any claude reviewer
+        # Fake claude handles intake + approver (fable), spec-writer, and any claude reviewer
         claude_bin = self.fx.fake_bin / "claude"
         claude_bin.write_text(f'''#!/usr/bin/env python3
 import json, sys
@@ -40,18 +40,12 @@ elif "final **approver**" in prompt:
     out = prompt.split("Write exactly one file: `", 1)[1].split("`", 1)[0]
     Path(out).write_text("APPROVE\\n\\n## Summary\\n- All checks and reviews passed.\\n")
     print(json.dumps({{"result": "APPROVE", "total_cost_usd": 0.03}}))
+elif "**spec-writer**" in prompt:
+    print(json.dumps({{"result": "# Spec\\n\\n## Summary\\n- Add hello.txt\\n\\n## Acceptance Criteria\\n1. hello.txt exists.\\n"}}))
 else:
     print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Local MLX review ok.\\n"}}))
 ''')
         os.chmod(claude_bin, 0o755)
-
-        # Fake agy handles spec-writer
-        agy_bin = self.fx.fake_bin / "agy"
-        agy_bin.write_text('''#!/usr/bin/env python3
-import json
-print(json.dumps({"result": "# Spec\\n\\n## Summary\\n- Add hello.txt\\n\\n## Acceptance Criteria\\n1. hello.txt exists.\\n"}))
-''')
-        os.chmod(agy_bin, 0o755)
 
         # Fake codex handles builder: commits, pushes branch, creates draft PR in gh_state, writes build.md
         codex_bin = self.fx.fake_bin / "codex"
@@ -85,9 +79,9 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         cfg["routing"]["low"] = {"code": {"provider": "claude", "model": "haiku"}}
         cfg_path.write_text(json.dumps(cfg, indent=2))
 
-    def test_factory_run_drives_issue_end_to_end_to_ready(self) -> None:
+    def test_fabrikmsta_run_drives_issue_end_to_end_to_ready(self) -> None:
         self.fx.set_issue(15, title="Create hello file")
-        res = self.fx.run_bin("factory", "run", "--project", "demo")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
         job_dir = self.fx.hub / "state" / "demo" / "jobs" / "001-create-hello-file"
@@ -98,11 +92,33 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(job["reviews"], {"code": "PASS"})
         self.assertGreater(job["cost_usd"], 0.0)
 
-    def test_factory_run_exits_nonzero_without_looping_on_stage_error(self) -> None:
+    def test_orchestrator_falls_back_to_opus_high_when_fable_fails(self) -> None:
+        real = self.fx.fake_bin / "claude-real"
+        (self.fx.fake_bin / "claude").rename(real)
+        calls = self.fx.hub / "claude-calls.log"
+        (self.fx.fake_bin / "claude").write_text(f'''#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+model, effort = args[args.index("--model") + 1], (args[args.index("--effort") + 1] if "--effort" in args else "-")
+with open({str(calls)!r}, "a") as f:
+    f.write(f"{{model}}:{{effort}}\\n")
+if model == "fable":
+    sys.exit(1)
+os.execv({str(real)!r}, [{str(real)!r}, *args])
+''')
+        os.chmod(self.fx.fake_bin / "claude", 0o755)
+        self.fx.set_issue(17, title="Fallback intake")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        log = calls.read_text().splitlines()
+        self.assertEqual(log[:2], ["fable:medium", "opus:high"])
+        self.assertIn("falling back to claude:opus", res.stderr)
+
+    def test_fabrikmsta_run_exits_nonzero_without_looping_on_stage_error(self) -> None:
         (self.fx.fake_bin / "claude").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
         os.chmod(self.fx.fake_bin / "claude", 0o755)
         self.fx.set_issue(16, title="Failing intake")
-        res = self.fx.run_bin("factory", "run", "--project", "demo")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 1)
         self.assertIn("ERROR:", res.stderr)
 

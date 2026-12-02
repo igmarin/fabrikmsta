@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 
-class FactoryError(Exception):
+class FabrikmstaError(Exception):
     """Raised on refused state transitions, config errors, or failed commands."""
 
 
@@ -30,13 +30,13 @@ def utc_now() -> str:
 
 
 def load_json(path: Path) -> dict[str, Any]:
-    """Load and parse a JSON file or raise FactoryError."""
+    """Load and parse a JSON file or raise FabrikmstaError."""
     if not path.exists():
-        raise FactoryError(f"missing file: {path}")
+        raise FabrikmstaError(f"missing file: {path}")
     try:
         return json.loads(path.read_text())
     except json.JSONDecodeError as exc:
-        raise FactoryError(f"invalid JSON in {path}: {exc}") from exc
+        raise FabrikmstaError(f"invalid JSON in {path}: {exc}") from exc
 
 
 def load_global_config(hub: Path) -> dict[str, Any]:
@@ -50,13 +50,14 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
     cfg.setdefault("name", project)
     repo = cfg.get("repo_path")
     if not repo:
-        raise FactoryError(f"projects/{project}.json missing repo_path")
+        raise FabrikmstaError(f"projects/{project}.json missing repo_path")
     cfg["repo_path"] = str(Path(repo).expanduser().resolve())
     cfg.setdefault("base_branch", "main")
     cfg.setdefault("merge_method", "squash")
     cfg.setdefault("auto_merge", False)
     cfg.setdefault("concurrency", 2)
     cfg.setdefault("max_rounds", 3)
+    cfg.setdefault("checks_timeout", 1800)
     cfg.setdefault("worktree_mode", "hub")
     cfg.setdefault("protected_paths", [])
     return cfg
@@ -103,7 +104,7 @@ def run_cmd(
     env: dict[str, str] | None = None,
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a command capturing stdout/stderr, raising FactoryError on failure."""
+    """Run a command capturing stdout/stderr, raising FabrikmstaError on failure."""
     res = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -114,7 +115,7 @@ def run_cmd(
     )
     if check and res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()
-        raise FactoryError(f"`{' '.join(cmd)}` failed ({res.returncode}): {detail}")
+        raise FabrikmstaError(f"`{' '.join(cmd)}` failed ({res.returncode}): {detail}")
     return res
 
 

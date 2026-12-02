@@ -11,23 +11,75 @@
     ".github/**"
   ],
   "roles": {
-    "intake":   { "provider": "claude", "model": "fable" },
-    "spec":     { "provider": "gemini", "model": "gemini-4-hydrogen-high" },
-    "build":    { "provider": "codex",  "model": "gpt-5-codex" },
-    "approver": { "provider": "claude", "model": "fable" }
+    "intake": {
+      "provider": "claude",
+      "model": "fable",
+      "effort": "medium",
+      "fallback": [
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "high"
+        }
+      ]
+    },
+    "spec": {
+      "provider": "claude",
+      "model": "sonnet"
+    },
+    "build": {
+      "provider": "codex",
+      "model": "gpt-5-codex"
+    },
+    "approver": {
+      "provider": "claude",
+      "model": "fable",
+      "effort": "medium",
+      "fallback": [
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "high"
+        }
+      ]
+    }
   },
   "routing": {
-    "low":    { "code": { "provider": "rapid-mlx", "model": "qwen3.6-35b-4bit" } },
-    "medium": { "code": { "provider": "codex",     "model": "gpt-5-codex" } },
-    "high":   { "code": { "provider": "claude",    "model": "opus" } }
+    "low": {
+      "code": {
+        "provider": "rapid-mlx",
+        "model": "qwen3.6-35b-4bit"
+      }
+    },
+    "medium": {
+      "code": {
+        "provider": "codex",
+        "model": "gpt-5-codex"
+      }
+    },
+    "high": {
+      "code": {
+        "provider": "claude",
+        "model": "opus"
+      }
+    }
   },
   "surface_reviewers": {
     "ui": {
-      "ux": { "provider": "gemini",    "model": "gemini-4-hydrogen-medium" },
-      "ui": { "provider": "rapid-mlx", "model": "gemma-4-31b-4bit" }
+      "ux": {
+        "provider": "claude",
+        "model": "sonnet"
+      },
+      "ui": {
+        "provider": "rapid-mlx",
+        "model": "gemma-4-31b-4bit"
+      }
     },
     "security": {
-      "security": { "provider": "claude", "model": "opus" }
+      "security": {
+        "provider": "claude",
+        "model": "opus"
+      }
     }
   }
 }

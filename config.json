@@ -1,15 +1,14 @@
 {
   "labels": {
-    "queue": "factory",
-    "needs_info": "factory:needs-info",
-    "needs_human": "factory:needs-human",
-    "ready": "factory:ready"
+    "queue": "a-chambear",
+    "needs_info": "a-chambear:needs-info",
+    "needs_human": "a-chambear:needs-human",
+    "ready": "a-chambear:ready"
   },
   "ports": { "base": 5100, "step": 10 },
   "providers": {
     "claude": { "cmd": "claude" },
     "codex": { "cmd": "codex" },
-    "gemini": { "cmd": "agy" },
     "rapid-mlx": {
       "cmd": "rapid-mlx",
       "candidate_ports": [8101, 8000]

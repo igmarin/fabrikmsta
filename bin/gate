@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -12,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
-    FactoryError,
+    FabrikmstaError,
     checks_script,
     hub_root,
     jobs_dir,
@@ -45,19 +47,29 @@ def protected_changes(worktree: Path, base_branch: str, patterns: list[str]) -> 
     return hits
 
 
-def run_checks(script: Path, worktree: Path) -> tuple[int, str, int]:
-    """Run the hub-stored project checks script with worktree as cwd."""
+def run_checks(script: Path, worktree: Path, timeout: int) -> tuple[int, str, int]:
+    """Run the hub-stored project checks script with worktree as cwd; exit 124 on timeout."""
     if not script.exists():
-        raise FactoryError(f"missing checks script: {script}")
+        raise FabrikmstaError(f"missing checks script: {script}")
     start = time.monotonic()
-    res = subprocess.run(
+    proc = subprocess.Popen(
         ["bash", str(script)],
         cwd=str(worktree),
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
+        start_new_session=True,
     )
+    try:
+        log, _ = proc.communicate(timeout=timeout)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        log, _ = proc.communicate()
+        log = (log or "") + f"\n[gate] checks timed out after {timeout}s\n"
+        code = 124
     elapsed = int(time.monotonic() - start)
-    return res.returncode, res.stdout + res.stderr, elapsed
+    return code, log, elapsed
 
 
 def run_gate(project: str, job_id: str, merge: bool = False) -> int:
@@ -66,7 +78,7 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
     job_path = jobs_dir(hub, project) / job_id / "job.json"
     job = load_json(job_path)
     if job["round"] < 1:
-        raise FactoryError(f"{job_id} has not started a build round")
+        raise FabrikmstaError(f"{job_id} has not started a build round")
 
     wt = Path(job["worktree"])
     round_dir = jobs_dir(hub, project) / job_id / f"round-{job['round']}"
@@ -75,7 +87,7 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
     commit = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     protected = protected_changes(wt, pcfg["base_branch"], pcfg.get("protected_paths", []))
     script = checks_script(hub, project)
-    code, log, seconds = run_checks(script, wt)
+    code, log, seconds = run_checks(script, wt, int(pcfg["checks_timeout"]))
 
     verdict = "PASS" if code == 0 and not protected else "FAIL"
     name = "merge-checks" if merge else "checks"
@@ -105,7 +117,7 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     try:
         sys.exit(run_gate(args.project, args.job, merge=args.merge))
-    except FactoryError as exc:
+    except FabrikmstaError as exc:
         print(f"gate: {exc}", file=sys.stderr)
         sys.exit(2)
 

@@ -16,7 +16,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
-    FactoryError,
+    FabrikmstaError,
     first_line,
     hub_root,
     jobs_dir,
@@ -42,7 +42,7 @@ def _py_bin(hub: Path, name: str, *args: str, stdin_text: str | None = None, che
     )
     if check and res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()
-        raise FactoryError(f"{name} {' '.join(args)} failed: {detail}")
+        raise FabrikmstaError(f"{name} {' '.join(args)} failed: {detail}")
     return res
 
 
@@ -88,28 +88,45 @@ def _run_role(
     job: dict[str, Any],
     stage: str,
     template: str,
-    provider_spec: dict[str, str],
+    provider_spec: dict[str, Any],
     mode: str,
     output_file: Path,
     worktree: Path,
 ) -> None:
+    """Run a role, trying each entry of the spec's optional `fallback` list in order on failure."""
     job_dir = jobs_dir(hub, project) / job["id"]
     prompt_file = job_dir / "logs" / f"{stage}-r{job['round']}.prompt.md"
     _render_prompt(hub, project, template, _stage_vars(job, pcfg, job_dir, output_file), prompt_file)
-    _py_bin(
-        hub,
-        "run-agent",
-        "--project", project,
-        "--job", job["id"],
-        "--stage", stage,
-        "--provider", provider_spec["provider"],
-        "--model", provider_spec["model"],
-        "--mode", mode,
-        "--prompt-file", str(prompt_file),
-        "--output-file", str(output_file),
-        "--worktree", str(worktree),
-        "--round", str(job["round"]),
-    )
+    attempts = [provider_spec, *provider_spec.get("fallback", [])]
+    for i, spec in enumerate(attempts):
+        args = [
+            "--project", project,
+            "--job", job["id"],
+            "--stage", stage,
+            "--provider", spec["provider"],
+            "--model", spec["model"],
+            "--mode", mode,
+            "--prompt-file", str(prompt_file),
+            "--output-file", str(output_file),
+            "--worktree", str(worktree),
+            "--round", str(job["round"]),
+        ]
+        if spec.get("effort"):
+            args += ["--effort", spec["effort"]]
+        try:
+            _py_bin(hub, "run-agent", *args)
+            return
+        except FabrikmstaError as exc:
+            if i == len(attempts) - 1:
+                raise
+            nxt = attempts[i + 1]
+            print(
+                f"[{project}/{job['id']}] {stage}: {spec['provider']}:{spec['model']} failed, "
+                f"falling back to {nxt['provider']}:{nxt['model']} ({exc})",
+                file=sys.stderr,
+                flush=True,
+            )
+            output_file.unlink(missing_ok=True)  # never let a failed attempt's partial output pass as the result
 
 
 def drive_job(hub: Path, project: str, job_id: str) -> str:
@@ -144,7 +161,7 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
             elif decision == "REJECT":
                 _py_bin(hub, "job", "advance", "--project", project, job_id, "rejected")
             else:
-                raise FactoryError(f"{job_id}: invalid intake DECISION {decision!r}")
+                raise FabrikmstaError(f"{job_id}: invalid intake DECISION {decision!r}")
 
         elif stage == "spec":
             out = job_dir / "spec.md"
@@ -160,7 +177,7 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
             elif status == "STATUS: BLOCKED":
                 _py_bin(hub, "job", "advance", "--project", project, job_id, "needs-human")
             else:
-                raise FactoryError(f"{job_id}: invalid build.md status {status!r}")
+                raise FabrikmstaError(f"{job_id}: invalid build.md status {status!r}")
 
         elif stage == "gate":
             res = _py_bin(hub, "gate", "--project", project, job_id, check=False)
@@ -170,7 +187,7 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
                 nxt = "needs-human" if job["round"] >= job["round_limit"] else "build"
                 _py_bin(hub, "job", "advance", "--project", project, job_id, nxt)
             else:
-                raise FactoryError(res.stderr.strip() or f"gate error ({res.returncode})")
+                raise FabrikmstaError(res.stderr.strip() or f"gate error ({res.returncode})")
 
         elif stage == "review":
             rd = job_dir / f"round-{job['round']}"
@@ -213,13 +230,13 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
             elif dec == "ESCALATE":
                 _py_bin(hub, "job", "advance", "--project", project, job_id, "needs-human")
             else:
-                raise FactoryError(f"{job_id}: invalid decision.md header {dec!r}")
+                raise FabrikmstaError(f"{job_id}: invalid decision.md header {dec!r}")
 
         elif stage == "merging":
             _py_bin(hub, "job", "merge", "--project", project, job_id)
 
         else:
-            raise FactoryError(f"{job_id}: unhandled stage {stage}")
+            raise FabrikmstaError(f"{job_id}: unhandled stage {stage}")
 
 
 def cmd_run(hub: Path, project: str, issue: int | None) -> int:
@@ -272,7 +289,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
     if touched:
         print(_py_bin(hub, "job", "summary", "--project", project, *touched).stdout.strip())
     else:
-        print(f"{project}: no runnable factory issues")
+        print(f"{project}: no runnable {load_global_config(hub)['labels']['queue']} issues")
     return 1 if failed else 0
 
 
@@ -291,12 +308,12 @@ def _detect_checks_snippet(repo: Path) -> str:
 def cmd_init(hub: Path, repo_arg: str, name: str | None, create_labels: bool) -> int:
     repo = Path(repo_arg).expanduser().resolve()
     if not (repo / ".git").exists():
-        raise FactoryError(f"{repo} is not a git repository")
+        raise FabrikmstaError(f"{repo} is not a git repository")
     proj = name or re.sub(r"[^a-zA-Z0-9_-]", "-", repo.name.lower())
     cfg_dest = hub / "projects" / f"{proj}.json"
     chk_dest = hub / "projects" / f"{proj}.checks.sh"
     if cfg_dest.exists():
-        raise FactoryError(f"project already registered: {cfg_dest}")
+        raise FabrikmstaError(f"project already registered: {cfg_dest}")
 
     branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, check=False).stdout.strip() or "main"
     tpl = load_json(hub / "projects" / "_template.json")
@@ -332,7 +349,7 @@ def cmd_init(hub: Path, repo_arg: str, name: str | None, create_labels: bool) ->
 def cmd_status(hub: Path, project: str | None) -> int:
     targets = [project] if project else list_projects(hub)
     if not targets:
-        print("No projects registered. Run: factory init <repo_path>")
+        print("No projects registered. Run: fabrikmsta init <repo_path>")
         return 0
     for p in targets:
         print(f"=== {p} ===")
@@ -382,7 +399,7 @@ def cmd_serve(hub: Path, port: int) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="factory", description="fabrikmsta multi-provider software factory")
+    p = argparse.ArgumentParser(prog="fabrikmsta", description="fabrikmsta multi-provider software factory")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("run")
@@ -435,8 +452,8 @@ def main(argv: list[str] | None = None) -> None:
             print(out.stdout.strip())
         elif args.cmd == "serve":
             sys.exit(cmd_serve(hub, args.port))
-    except FactoryError as exc:
-        print(f"factory: {exc}", file=sys.stderr)
+    except FabrikmstaError as exc:
+        print(f"fabrikmsta: {exc}", file=sys.stderr)
         sys.exit(1)
 
 
