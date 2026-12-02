@@ -1,0 +1,111 @@
+"""End-to-end integration test for bin/factory loop across mocked providers."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+from tests.helpers import REAL_HUB, HubFixture
+
+
+class TestFactoryLoop(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.fx.register_project("demo", auto_merge=False, concurrency=2)
+        for name in ("run-agent", "factory", "doctor"):
+            shutil.copy(REAL_HUB / "bin" / name, self.fx.hub / "bin" / name)
+            os.chmod(self.fx.hub / "bin" / name, 0o755)
+        shutil.copytree(REAL_HUB / "prompts", self.fx.hub / "prompts")
+        self._install_fake_providers()
+
+    def tearDown(self) -> None:
+        self.fx.cleanup()
+
+    def _install_fake_providers(self) -> None:
+        # Fake claude handles intake (fable), approver (fable), and any claude reviewer
+        claude_bin = self.fx.fake_bin / "claude"
+        claude_bin.write_text(f'''#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+prompt = sys.argv[-1]
+if "**intake** gatekeeper" in prompt:
+    out = prompt.split("Write exactly one file: `", 1)[1].split("`", 1)[0]
+    Path(out).write_text("DECISION: ACCEPT\\nRISK: low\\nSURFACES: none\\nRESCOPED: no\\n\\n## Summary\\n- Small valid ask.\\n")
+    print(json.dumps({{"result": "ACCEPT", "total_cost_usd": 0.02}}))
+elif "final **approver**" in prompt:
+    out = prompt.split("Write exactly one file: `", 1)[1].split("`", 1)[0]
+    Path(out).write_text("APPROVE\\n\\n## Summary\\n- All checks and reviews passed.\\n")
+    print(json.dumps({{"result": "APPROVE", "total_cost_usd": 0.03}}))
+else:
+    print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Local MLX review ok.\\n"}}))
+''')
+        os.chmod(claude_bin, 0o755)
+
+        # Fake agy handles spec-writer
+        agy_bin = self.fx.fake_bin / "agy"
+        agy_bin.write_text('''#!/usr/bin/env python3
+import json
+print(json.dumps({"result": "# Spec\\n\\n## Summary\\n- Add hello.txt\\n\\n## Acceptance Criteria\\n1. hello.txt exists.\\n"}))
+''')
+        os.chmod(agy_bin, 0o755)
+
+        # Fake codex handles builder: commits, pushes branch, creates draft PR in gh_state, writes build.md
+        codex_bin = self.fx.fake_bin / "codex"
+        codex_bin.write_text(f'''#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+wt = Path(args[args.index("-C") + 1])
+prompt = args[-1]
+out_file = prompt.split("Write your final build report to `", 1)[1].split("`", 1)[0]
+branch = subprocess.run(["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+(wt / "hello.txt").write_text("world\\n")
+subprocess.run(["git", "-C", str(wt), "add", "hello.txt"], check=True)
+subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat: add hello"], check=True, capture_output=True)
+subprocess.run(["git", "-C", str(wt), "push", "-u", "origin", branch], check=True, capture_output=True)
+
+gh_state_path = Path({str(self.fx.gh_state)!r})
+gh_state = json.loads(gh_state_path.read_text())
+gh_state["prs"].append({{"number": 42, "url": "https://github.com/igmarin/demo/pull/42", "head": branch, "isDraft": True, "state": "OPEN"}})
+gh_state_path.write_text(json.dumps(gh_state))
+
+Path(out_file).write_text("STATUS: READY\\n\\n# Build: Round 1\\n\\n## Summary\\n- Added hello.txt.\\n")
+print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
+''')
+        os.chmod(codex_bin, 0o755)
+
+        # Update demo project's low reviewer to use codex or claude so rapid-mlx live server isn't required
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["routing"]["low"] = {"code": {"provider": "claude", "model": "haiku"}}
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+
+    def test_factory_run_drives_issue_end_to_end_to_ready(self) -> None:
+        self.fx.set_issue(15, title="Create hello file")
+        res = self.fx.run_bin("factory", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        job_dir = self.fx.hub / "state" / "demo" / "jobs" / "001-create-hello-file"
+        job = json.loads((job_dir / "job.json").read_text())
+        self.assertEqual(job["stage"], "ready")
+        self.assertEqual(job["pr"], 42)
+        self.assertEqual(job["gate"], "PASS")
+        self.assertEqual(job["reviews"], {"code": "PASS"})
+        self.assertGreater(job["cost_usd"], 0.0)
+
+    def test_factory_run_exits_nonzero_without_looping_on_stage_error(self) -> None:
+        (self.fx.fake_bin / "claude").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
+        os.chmod(self.fx.fake_bin / "claude", 0o755)
+        self.fx.set_issue(16, title="Failing intake")
+        res = self.fx.run_bin("factory", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("ERROR:", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

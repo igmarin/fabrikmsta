@@ -1,0 +1,147 @@
+"""Tests for bin/run-agent multi-provider command assembly and execution."""
+
+from __future__ import annotations
+
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import threading
+import unittest
+from pathlib import Path
+
+from tests.helpers import REAL_HUB, HubFixture
+
+
+def load_run_agent_mod():
+    path = REAL_HUB / "bin" / "run-agent"
+    loader = importlib.machinery.SourceFileLoader("run_agent_mod", str(path))
+    spec = importlib.util.spec_from_loader("run_agent_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TestRunAgent(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.fx.register_project("demo")
+        shutil.copy(REAL_HUB / "bin" / "run-agent", self.fx.hub / "bin" / "run-agent")
+        os.chmod(self.fx.hub / "bin" / "run-agent", 0o755)
+        self.fx.set_issue(10, title="Runner test")
+        self.job_id = self.fx.run_bin("job", "create", "--project", "demo", "10").stdout.strip()
+        self.job_dir = self.fx.hub / "state" / "demo" / "jobs" / self.job_id
+        self.mod = load_run_agent_mod()
+
+    def tearDown(self) -> None:
+        self.fx.cleanup()
+
+    def test_build_invocation_all_four_providers(self) -> None:
+        gcfg = json.loads((REAL_HUB / "config.json").read_text())
+        out = self.job_dir / "intake.md"
+        last = self.job_dir / "last.txt"
+
+        argv_c, env_c, _ = self.mod.build_invocation(
+            "claude", "fable", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last
+        )
+        self.assertEqual(argv_c[:4], ["claude", "-p", "--model", "fable"])
+        self.assertNotIn("ANTHROPIC_BASE_URL", env_c)
+
+        argv_x, _, _ = self.mod.build_invocation(
+            "codex", "gpt-5-codex", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last
+        )
+        self.assertEqual(argv_x[:5], ["codex", "exec", "-C", str(self.fx.repo), "-s"])
+        self.assertIn("workspace-write", argv_x)
+
+        argv_g, _, _ = self.mod.build_invocation(
+            "gemini", "gemini-4-hydrogen-high", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last
+        )
+        self.assertEqual(argv_g[:4], ["agy", "-p", "--model", "gemini-4-hydrogen-high"])
+        self.assertIn("plan", argv_g)
+
+        argv_m, env_m, _ = self.mod.build_invocation(
+            "rapid-mlx", "qwen3.6-35b-4bit", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last,
+            rapid_base_url="http://127.0.0.1:8101",
+        )
+        self.assertEqual(argv_m[0], "claude")
+        self.assertEqual(env_m["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8101")
+        self.assertEqual(env_m["ANTHROPIC_API_KEY"], "local")
+
+    def test_run_agent_executes_fake_providers_and_writes_telemetry(self) -> None:
+        # Install fake agy and codex executables
+        agy_bin = self.fx.fake_bin / "agy"
+        agy_bin.write_text(
+            '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"result": "# Spec\\n\\n## Summary\\n- Built by agy", "usage": {"input_tokens": 100, "output_tokens": 50}}))\n'
+        )
+        os.chmod(agy_bin, 0o755)
+
+        codex_bin = self.fx.fake_bin / "codex"
+        codex_bin.write_text(
+            '#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path\nargs = sys.argv[1:]\nout = Path(args[args.index("-o") + 1])\nout.write_text("VERDICT: PASS\\n\\n## Summary\\n- Clean code\\n")\nprint(json.dumps({"usage": {"input_tokens": 20, "output_tokens": 10}}))\n'
+        )
+        os.chmod(codex_bin, 0o755)
+
+        prompt_file = self.job_dir / "prompt.md"
+        prompt_file.write_text("Test prompt")
+        spec_out = self.job_dir / "spec.md"
+        res1 = self.fx.run_bin(
+            "run-agent",
+            "--project", "demo",
+            "--job", self.job_id,
+            "--stage", "spec",
+            "--provider", "gemini",
+            "--model", "gemini-4-hydrogen-high",
+            "--mode", "read-only",
+            "--prompt-file", str(prompt_file),
+            "--output-file", str(spec_out),
+            "--worktree", str(self.fx.repo),
+        )
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertIn("Built by agy", spec_out.read_text())
+        tel1 = json.loads((self.job_dir / "logs" / "spec-r0.json").read_text())
+        self.assertEqual(tel1["tokens"]["input"], 100)
+
+        rev_out = self.job_dir / "round-1" / "review-code.md"
+        res2 = self.fx.run_bin(
+            "run-agent",
+            "--project", "demo",
+            "--job", self.job_id,
+            "--stage", "review-code",
+            "--provider", "codex",
+            "--model", "gpt-5-codex",
+            "--mode", "read-only",
+            "--prompt-file", str(prompt_file),
+            "--output-file", str(rev_out),
+            "--worktree", str(self.fx.repo),
+            "--round", "1",
+        )
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertTrue(rev_out.read_text().startswith("VERDICT: PASS"))
+
+    def test_probe_rapid_mlx_selects_matching_model_port(self) -> None:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"data": [{"id": "qwen3.6-35b-4bit"}]}).encode())
+            def log_message(self, *args) -> None:
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            gcfg = {"providers": {"rapid-mlx": {"candidate_ports": [port]}}}
+            url = self.mod.probe_rapid_mlx(gcfg, "qwen3.6-35b-4bit")
+            self.assertEqual(url, f"http://127.0.0.1:{port}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

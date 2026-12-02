@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Deterministic gate: verifies checks.sh and protected_paths on a job worktree."""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import (
+    FactoryError,
+    checks_script,
+    hub_root,
+    jobs_dir,
+    load_json,
+    load_project_config,
+    run_cmd,
+)
+
+TAIL_LINES = 80
+
+
+def protected_changes(worktree: Path, base_branch: str, patterns: list[str]) -> list[str]:
+    """Return existing protected paths modified, renamed, or deleted vs origin/<base>."""
+    if not patterns:
+        return []
+    diff = run_cmd(
+        ["git", "diff", "--name-status", f"origin/{base_branch}...HEAD"],
+        cwd=worktree,
+    ).stdout
+    hits: list[str] = []
+    for line in diff.splitlines():
+        if not line.strip():
+            continue
+        status, *paths = line.split("\t")
+        if status.startswith("A") or not paths:
+            continue
+        old_path = paths[0]
+        if any(fnmatch.fnmatch(old_path, pat) for pat in patterns):
+            hits.append(f"{status[0]} {old_path}")
+    return hits
+
+
+def run_checks(script: Path, worktree: Path) -> tuple[int, str, int]:
+    """Run the hub-stored project checks script with worktree as cwd."""
+    if not script.exists():
+        raise FactoryError(f"missing checks script: {script}")
+    start = time.monotonic()
+    res = subprocess.run(
+        ["bash", str(script)],
+        cwd=str(worktree),
+        capture_output=True,
+        text=True,
+    )
+    elapsed = int(time.monotonic() - start)
+    return res.returncode, res.stdout + res.stderr, elapsed
+
+
+def run_gate(project: str, job_id: str, merge: bool = False) -> int:
+    hub = hub_root()
+    pcfg = load_project_config(hub, project)
+    job_path = jobs_dir(hub, project) / job_id / "job.json"
+    job = load_json(job_path)
+    if job["round"] < 1:
+        raise FactoryError(f"{job_id} has not started a build round")
+
+    wt = Path(job["worktree"])
+    round_dir = jobs_dir(hub, project) / job_id / f"round-{job['round']}"
+    round_dir.mkdir(parents=True, exist_ok=True)
+
+    commit = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+    protected = protected_changes(wt, pcfg["base_branch"], pcfg.get("protected_paths", []))
+    script = checks_script(hub, project)
+    code, log, seconds = run_checks(script, wt)
+
+    verdict = "PASS" if code == 0 and not protected else "FAIL"
+    name = "merge-checks" if merge else "checks"
+    (round_dir / f"{name}.log").write_text(log)
+    tail = "\n".join(log.rstrip().splitlines()[-TAIL_LINES:])
+    summary = [
+        f"{script.name} {'passed' if code == 0 else f'failed (exit {code})'} in {seconds}s",
+        f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
+        f"Commit {commit[:7]}" + (" (synced with base before merge)" if merge else ""),
+    ]
+    (round_dir / f"{name}.md").write_text(
+        f"GATE: {verdict}\nCOMMIT: {commit}\n\n"
+        "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
+        "## Protected paths\n"
+        + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
+        + f"\n\n## Checks\nExit {code} in {seconds}s. Last {TAIL_LINES} lines of {name}.log:\n\n```\n{tail}\n```\n"
+    )
+    print(f"GATE: {verdict} ({project}/{job_id} round {job['round']}, exit {code} in {seconds}s)")
+    return 0 if verdict == "PASS" else 1
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="gate")
+    p.add_argument("--project", required=True)
+    p.add_argument("job")
+    p.add_argument("--merge", action="store_true")
+    args = p.parse_args(argv)
+    try:
+        sys.exit(run_gate(args.project, args.job, merge=args.merge))
+    except FactoryError as exc:
+        print(f"gate: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

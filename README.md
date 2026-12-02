@@ -1,10 +1,25 @@
-# software-factory
+# fabrikmsta
 
 A central, multi-provider software factory for macOS that turns GitHub issues labeled `factory` into reviewed, check-gated pull requests across any local repository.
 
 Modeled clean-room on the state-machine and safety patterns of [zazencodes/software-factory-claude-code-v2](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2), adapted to run from one central hub across **Claude (Fable 5.2 / Opus / Sonnet / Haiku)**, **OpenAI Codex**, **Gemini (via `agy`)**, and **local Apple Silicon models (`rapid-mlx`)**.
 
-> **Status:** Planning complete — see [`docs/plan.md`](docs/plan.md) for the full architecture, contracts, and phased build plan before code implementation begins.
+> **Architecture & design spec:** [`docs/plan.md`](docs/plan.md)
+
+## Quick Start
+
+```bash
+factory doctor
+factory init ~/Developer/Personal/<your-repo>
+# Edit projects/<your-repo>.checks.sh if needed, then verify on main:
+bash projects/<your-repo>.checks.sh
+
+# Run queued `factory` issues or open the board:
+factory run --project <your-repo>
+factory serve --port 8080
+```
+
+You can also run `claude --model fable` inside this folder and use `/factory run <project>`, `/factory status`, `/factory feedback`, or `/factory reject`.
 
 ## Pipeline
 
@@ -46,17 +61,16 @@ approver (Fable 5.2 via claude) ─┬─ ESCALATE → marks PR ready + label fa
 | **Gemini** | `agy -p` (Antigravity CLI, no API key needed) | `spec-writer`, `reviewer-ux` |
 | **Local AI** | `rapid-mlx` (`127.0.0.1:8101` / `8000`, OpenAI + Anthropic compatible) | Low-risk `reviewer-code`, `reviewer-ui`, offline/overnight `builder` |
 
-## Planned Layout
+## Layout
 
 ```text
-software-factory/
+fabrikmsta/
 ├── README.md
-├── docs/
-│   └── plan.md                  # Full technical plan and phased roadmap
+├── docs/plan.md                 # Architecture, contracts, and verification checklist
 ├── config.json                  # Global defaults, labels, pricing, port offsets
 ├── projects/                    # Per-repo configs (<name>.json) and check scripts (<name>.checks.sh)
-├── prompts/                     # Default role templates (intake, spec, build, reviewers, approver)
-├── bin/                         # Deterministic Python spine + unified runner (job, gate, route, run-agent, factory)
+├── prompts/                     # Role templates (intake, spec, build, reviewers, approver)
+├── bin/                         # Python spine & runners (factory, job, gate, route, run-agent, doctor)
 ├── .claude/skills/factory/      # Conversational Fable 5.2 orchestrator skill (/factory)
 ├── state/                       # Gitignored per-project job state, artifacts, logs
 ├── worktrees/                   # Gitignored isolated git worktrees
@@ -64,11 +78,12 @@ software-factory/
 └── tests/                       # Unit & integration test suite (mocked git/gh/runners)
 ```
 
-## Next Steps
+## Verification
 
-1. Review [`docs/plan.md`](docs/plan.md).
-2. Confirm the first pilot repository in `~/Developer/Personal/`.
-3. Implement Phase 1 (`bin/job`, `bin/gate`, `bin/route`, and unit tests).
+```bash
+python3 -m unittest discover -s tests -v
+factory doctor
+```
 
 ## License
 

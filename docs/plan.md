@@ -1,8 +1,8 @@
-# Software Factory — Full Technical Plan
+# fabrikmsta — Full Technical Plan
 
 ## 1. Goal & Scope
 
-Build a central, MIT-licensed **software factory** in `/Users/igmarin/Developer/Personal/software-factory` that automates GitHub-issue-to-PR delivery for any local repository registered in `projects/`.
+Build a central, MIT-licensed **software factory** (`fabrikmsta`) in `/Users/igmarin/Developer/Personal/fabrikmsta` that automates GitHub-issue-to-PR delivery for any local repository registered in `projects/`.
 
 ### Design Choices
 
@@ -49,7 +49,7 @@ Build a central, MIT-licensed **software factory** in `/Users/igmarin/Developer/
 ## 3. Repository Layout
 
 ```text
-/Users/igmarin/Developer/Personal/software-factory/
+/Users/igmarin/Developer/Personal/fabrikmsta/
 ├── .gitignore                   # Ignores state/, worktrees/, __pycache__/, .DS_Store
 ├── LICENSE                      # MIT
 ├── README.md
@@ -145,7 +145,7 @@ Each project explicitly defines how roles map to engines and models:
   ],
   "roles": {
     "intake":   { "provider": "claude",    "model": "fable" },
-    "spec":     { "provider": "gemini",    "model": "gemini-2.5-pro" },
+    "spec":     { "provider": "gemini",    "model": "gemini-4-hydrogen-high" },
     "build":    { "provider": "codex",     "model": "gpt-5-codex" },
     "approver": { "provider": "claude",    "model": "fable" }
   },
@@ -156,7 +156,7 @@ Each project explicitly defines how roles map to engines and models:
   },
   "surface_reviewers": {
     "ui": {
-      "ux": { "provider": "gemini",    "model": "gemini-2.5-pro" },
+      "ux": { "provider": "gemini",    "model": "gemini-4-hydrogen-medium" },
       "ui": { "provider": "rapid-mlx", "model": "gemma-4-31b-4bit" }
     },
     "security": {
@@ -238,7 +238,7 @@ Every stage invocation passes: `--project`, `--job`, `--stage`, `--provider`, `-
 - Implement `bin/factory` (`run`, `status`, `init`, `doctor`, `feedback`, `reject`, `serve`) with `ThreadPoolExecutor` concurrency + parallel reviewer fan-out + crash-safe resume.
 - Create `.claude/skills/factory/SKILL.md` so Fable 5.2 (`claude --model fable`) acts as the interactive orchestrator and control plane.
 - Build `dashboard.html` reading `state/*/jobs/*/job.json` with project filtering, stage chips, provider/model badges, and artifact viewer.
-- Symlink `~/.local/bin/factory` → `/Users/igmarin/Developer/Personal/software-factory/bin/factory`.
+- Symlink `~/.local/bin/factory` → `/Users/igmarin/Developer/Personal/fabrikmsta/bin/factory`.
 
 ### Phase 4 — Pilot Repo Verification
 - Run `factory doctor` and resolve any missing model alias or `agy` model name.

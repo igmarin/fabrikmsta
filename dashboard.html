@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>fabrikmsta — Software Factory Board</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e1116;
+      --card: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --pass: #2ea043;
+      --warn: #d29922;
+      --fail: #f85149;
+      --accent: #58a6ff;
+    }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 20px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    h1 { margin: 0; font-size: 20px; }
+    select, button {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      cursor: pointer;
+    }
+    .card:hover { border-color: var(--accent); }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      text-transform: uppercase;
+    }
+    .stage-ready, .stage-merged { border-color: var(--pass); color: #7ee787; }
+    .stage-needs-human, .stage-needs-info { border-color: var(--warn); color: #f2cc60; }
+    .stage-rejected { border-color: var(--fail); color: #ffa198; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .chip { font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #21262d; }
+    dialog {
+      width: min(860px, 92vw);
+      max-height: 85vh;
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 18px;
+    }
+    pre {
+      background: var(--bg);
+      padding: 12px;
+      border-radius: 6px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>fabrikmsta</h1>
+      <div class="muted" id="summary">Loading...</div>
+    </div>
+    <div class="row">
+      <select id="projectFilter"><option value="all">All projects</option></select>
+      <button onclick="loadState()">Refresh</button>
+    </div>
+  </header>
+
+  <main class="grid" id="board"></main>
+
+  <dialog id="modal">
+    <div class="row" style="margin-bottom: 12px;">
+      <strong id="modalTitle"></strong>
+      <button onclick="document.getElementById('modal').close()">Close</button>
+    </div>
+    <div id="modalBody"></div>
+  </dialog>
+
+  <script>
+    let STATE = { projects: {} };
+
+    async function loadState() {
+      const res = await fetch('/api/state');
+      STATE = await res.json();
+      const sel = document.getElementById('projectFilter');
+      const prev = sel.value;
+      const names = Object.keys(STATE.projects).sort();
+      sel.innerHTML = '<option value="all">All projects</option>' +
+        names.map(n => `<option value="${n}">${n}</option>`).join('');
+      if (names.includes(prev)) sel.value = prev;
+      render();
+    }
+
+    function render() {
+      const filter = document.getElementById('projectFilter').value;
+      const board = document.getElementById('board');
+      const cards = [];
+      let total = 0, cost = 0;
+
+      for (const [proj, jobs] of Object.entries(STATE.projects)) {
+        if (filter !== 'all' && filter !== proj) continue;
+        for (const j of jobs) {
+          total += 1;
+          cost += Number(j.cost_usd || 0);
+          const reviews = Object.entries(j.reviews || {})
+            .map(([r, v]) => `<span class="chip">${r}: ${v}</span>`).join('');
+          cards.push(`
+            <div class="card" onclick='openJob(${JSON.stringify(proj)}, ${JSON.stringify(j)})'>
+              <div class="row">
+                <strong>${proj} / ${j.id}</strong>
+                <span class="badge stage-${j.stage}">${j.stage}</span>
+              </div>
+              <div style="margin: 6px 0;">#${j.issue} ${j.title}</div>
+              <div class="muted">
+                round ${j.round}/${j.round_limit}
+                · ${j.pr ? `PR #${j.pr}` : 'no PR'}
+                · $${Number(j.cost_usd || 0).toFixed(2)}
+              </div>
+              <div class="chips">
+                ${j.intake ? `<span class="chip">risk: ${j.intake.risk || '?'}</span>` : ''}
+                ${j.gate ? `<span class="chip">gate: ${j.gate}</span>` : ''}
+                ${reviews}
+              </div>
+            </div>
+          `);
+        }
+      }
+      document.getElementById('summary').textContent = `${total} job(s) · $${cost.toFixed(2)} tracked`;
+      board.innerHTML = cards.join('') || '<div class="muted">No jobs recorded yet.</div>';
+    }
+
+    async function openJob(proj, j) {
+      const modal = document.getElementById('modal');
+      document.getElementById('modalTitle').textContent = `${proj} / ${j.id} (#${j.issue})`;
+      const files = ['intake.md', 'spec.md', 'build.md', 'decision.md'];
+      if (j.round > 0) {
+        files.push(`round-${j.round}/checks.md`);
+        for (const r of Object.keys(j.reviews || {})) {
+          files.push(`round-${j.round}/review-${r}.md`);
+        }
+      }
+      const chunks = [];
+      for (const f of files) {
+        const resp = await fetch(`/state/${proj}/jobs/${j.id}/${f}`);
+        if (resp.ok) {
+          const txt = await resp.text();
+          chunks.push(`<h4>${f}</h4><pre>${txt.replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))}</pre>`);
+        }
+      }
+      document.getElementById('modalBody').innerHTML = chunks.join('') || '<p class="muted">No artifacts yet.</p>';
+      modal.showModal();
+    }
+
+    document.getElementById('projectFilter').addEventListener('change', render);
+    loadState();
+  </script>
+</body>
+</html>

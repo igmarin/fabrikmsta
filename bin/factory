@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""fabrikmsta CLI & deterministic multi-provider orchestration loop."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import http.server
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import (
+    FactoryError,
+    first_line,
+    hub_root,
+    jobs_dir,
+    list_projects,
+    load_global_config,
+    load_json,
+    load_project_config,
+    parse_header,
+    project_state_dir,
+    run_cmd,
+    utc_now,
+)
+
+TERMINAL_OR_WAIT = {"merged", "rejected", "needs-info", "needs-human", "ready"}
+
+
+def _py_bin(hub: Path, name: str, *args: str, stdin_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    res = subprocess.run(
+        [sys.executable, str(hub / "bin" / name), *args],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+    )
+    if check and res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise FactoryError(f"{name} {' '.join(args)} failed: {detail}")
+    return res
+
+
+def _log_event(hub: Path, project: str, event: dict[str, Any]) -> None:
+    sdir = project_state_dir(hub, project)
+    sdir.mkdir(parents=True, exist_ok=True)
+    event = {"ts": utc_now(), **event}
+    with (sdir / "events.jsonl").open("a") as f:
+        f.write(json.dumps(event) + "\n")
+
+
+def _render_prompt(hub: Path, project: str, template_name: str, vars_map: dict[str, Any], dest: Path) -> Path:
+    proj_prompt = hub / "projects" / project / "prompts" / template_name
+    base_prompt = hub / "prompts" / template_name
+    src = proj_prompt if proj_prompt.exists() else base_prompt
+    text = src.read_text()
+    for k, v in vars_map.items():
+        text = text.replace(f"{{{{{k}}}}}", str(v))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text)
+    return dest
+
+
+def _stage_vars(job: dict[str, Any], pcfg: dict[str, Any], job_dir: Path, output_file: Path) -> dict[str, Any]:
+    return {
+        "JOB_ID": job["id"],
+        "JOB_DIR": str(job_dir),
+        "WORKTREE": job["worktree"],
+        "BRANCH": job["branch"],
+        "BASE": pcfg["base_branch"],
+        "ISSUE": job["issue"],
+        "ROUND": job["round"],
+        "PREV_ROUND": max(job["round"] - 1, 0),
+        "PR": job.get("pr") or "-",
+        "OUTPUT_FILE": str(output_file),
+    }
+
+
+def _run_role(
+    hub: Path,
+    project: str,
+    pcfg: dict[str, Any],
+    job: dict[str, Any],
+    stage: str,
+    template: str,
+    provider_spec: dict[str, str],
+    mode: str,
+    output_file: Path,
+    worktree: Path,
+) -> None:
+    job_dir = jobs_dir(hub, project) / job["id"]
+    prompt_file = job_dir / "logs" / f"{stage}-r{job['round']}.prompt.md"
+    _render_prompt(hub, project, template, _stage_vars(job, pcfg, job_dir, output_file), prompt_file)
+    _py_bin(
+        hub,
+        "run-agent",
+        "--project", project,
+        "--job", job["id"],
+        "--stage", stage,
+        "--provider", provider_spec["provider"],
+        "--model", provider_spec["model"],
+        "--mode", mode,
+        "--prompt-file", str(prompt_file),
+        "--output-file", str(output_file),
+        "--worktree", str(worktree),
+        "--round", str(job["round"]),
+    )
+
+
+def drive_job(hub: Path, project: str, job_id: str) -> str:
+    """Advance a single job until it hits ready, needs-human, needs-info, merged, or rejected."""
+    pcfg = load_project_config(hub, project)
+    roles = pcfg["roles"]
+    repo = Path(pcfg["repo_path"])
+
+    while True:
+        job_dir = jobs_dir(hub, project) / job_id
+        job = load_json(job_dir / "job.json")
+        stage = job["stage"]
+        if stage in TERMINAL_OR_WAIT:
+            return stage
+
+        print(f"[{project}/{job_id}] stage={stage} round={job['round']}", flush=True)
+        _log_event(hub, project, {"job": job_id, "stage": stage, "round": job["round"], "event": "stage_start"})
+
+        if stage == "needs-info":
+            _py_bin(hub, "job", "advance", "--project", project, job_id, "intake")
+            continue
+
+        if stage == "intake":
+            out = job_dir / "intake.md"
+            _run_role(hub, project, pcfg, job, "intake", "intake.md", roles["intake"], "read-only", out, repo)
+            decision = parse_header(out).get("DECISION")
+            if decision == "ACCEPT":
+                _py_bin(hub, "route", "--project", project, job_id)
+                _py_bin(hub, "job", "advance", "--project", project, job_id, "spec")
+            elif decision == "NEEDS-INFO":
+                _py_bin(hub, "job", "advance", "--project", project, job_id, "needs-info")
+            elif decision == "REJECT":
+                _py_bin(hub, "job", "advance", "--project", project, job_id, "rejected")
+            else:
+                raise FactoryError(f"{job_id}: invalid intake DECISION {decision!r}")
+
+        elif stage == "spec":
+            out = job_dir / "spec.md"
+            _run_role(hub, project, pcfg, job, "spec", "spec-writer.md", roles["spec"], "read-only", out, Path(job["worktree"]))
+            _py_bin(hub, "job", "advance", "--project", project, job_id, "build")
+
+        elif stage == "build":
+            out = job_dir / "build.md"
+            _run_role(hub, project, pcfg, job, "build", "builder.md", roles["build"], "workspace-write", out, Path(job["worktree"]))
+            status = first_line(out)
+            if status == "STATUS: READY":
+                _py_bin(hub, "job", "advance", "--project", project, job_id, "gate")
+            elif status == "STATUS: BLOCKED":
+                _py_bin(hub, "job", "advance", "--project", project, job_id, "needs-human")
+            else:
+                raise FactoryError(f"{job_id}: invalid build.md status {status!r}")
+
+        elif stage == "gate":
+            res = _py_bin(hub, "gate", "--project", project, job_id, check=False)
+            if res.returncode == 0:
+                _py_bin(hub, "job", "advance", "--project", project, job_id, "review")
+            elif res.returncode == 1:
+                nxt = "needs-human" if job["round"] >= job["round_limit"] else "build"
+                _py_bin(hub, "job", "advance", "--project", project, job_id, nxt)
+            else:
+                raise FactoryError(res.stderr.strip() or f"gate error ({res.returncode})")
+
+        elif stage == "review":
+            rd = job_dir / f"round-{job['round']}"
+            reviewers: dict[str, dict[str, str]] = (job.get("agents") or {}).get("reviewers", {})
+            pending = {
+                r: spec for r, spec in reviewers.items()
+                if not (rd / f"review-{r}.md").exists()
+            }
+            if pending:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(pending)) as pool:
+                    futs = {
+                        pool.submit(
+                            _run_role,
+                            hub, project, pcfg, job,
+                            f"review-{r}", f"reviewer-{r}.md",
+                            spec, "read-only", rd / f"review-{r}.md", Path(job["worktree"]),
+                        ): r
+                        for r, spec in pending.items()
+                    }
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+            _py_bin(hub, "job", "sync", "--project", project, job_id)
+            synced = load_json(job_dir / "job.json")
+            changes = [r for r, v in synced["reviews"].items() if v == "CHANGES"]
+            if not changes:
+                _py_bin(hub, "job", "advance", "--project", project, job_id, "approve")
+            else:
+                nxt = "needs-human" if synced["round"] >= synced["round_limit"] else "build"
+                _py_bin(hub, "job", "advance", "--project", project, job_id, nxt)
+
+        elif stage == "approve":
+            out = job_dir / "decision.md"
+            _run_role(hub, project, pcfg, job, "approve", "approver.md", roles["approver"], "read-only", out, Path(job["worktree"]))
+            dec = first_line(out)
+            if dec == "APPROVE":
+                if pcfg.get("auto_merge"):
+                    _py_bin(hub, "job", "merge", "--project", project, job_id)
+                else:
+                    _py_bin(hub, "job", "advance", "--project", project, job_id, "ready")
+            elif dec == "ESCALATE":
+                _py_bin(hub, "job", "advance", "--project", project, job_id, "needs-human")
+            else:
+                raise FactoryError(f"{job_id}: invalid decision.md header {dec!r}")
+
+        elif stage == "merging":
+            _py_bin(hub, "job", "merge", "--project", project, job_id)
+
+        else:
+            raise FactoryError(f"{job_id}: unhandled stage {stage}")
+
+
+def cmd_run(hub: Path, project: str, issue: int | None) -> int:
+    pcfg = load_project_config(hub, project)
+    concurrency = int(pcfg["concurrency"])
+    touched: list[str] = []
+
+    if issue is not None:
+        q = _py_bin(hub, "job", "queue", "--project", project).stdout
+        existing_id = None
+        for line in q.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 4 and int(parts[1]) == issue and parts[2] != "-":
+                existing_id = parts[2]
+                break
+        job_id = existing_id or _py_bin(hub, "job", "create", "--project", project, str(issue)).stdout.strip()
+        final = drive_job(hub, project, job_id)
+        print(f"{project}/{job_id}: finished at {final}")
+        print(_py_bin(hub, "job", "summary", "--project", project, job_id).stdout.strip())
+        return 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        active: dict[concurrent.futures.Future[str], str] = {}
+        failed: set[str] = set()
+        while True:
+            q_lines = _py_bin(hub, "job", "queue", "--project", project).stdout.splitlines()
+            for line in q_lines:
+                action, num, jid, *_ = line.split("\t")
+                if action == "resume" and jid not in active.values() and jid not in failed and len(active) < concurrency:
+                    if jid not in touched:
+                        touched.append(jid)
+                    active[pool.submit(drive_job, hub, project, jid)] = jid
+                elif action == "new" and len(active) < concurrency:
+                    new_id = _py_bin(hub, "job", "create", "--project", project, num).stdout.strip()
+                    touched.append(new_id)
+                    active[pool.submit(drive_job, hub, project, new_id)] = new_id
+            if not active:
+                break
+            done, _ = concurrent.futures.wait(active.keys(), return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                jid = active.pop(fut)
+                try:
+                    final = fut.result()
+                    print(f"{project}/{jid}: -> {final}", flush=True)
+                except Exception as exc:
+                    failed.add(jid)
+                    print(f"{project}/{jid}: ERROR: {exc}", file=sys.stderr, flush=True)
+                    _log_event(hub, project, {"job": jid, "event": "error", "detail": str(exc)})
+
+    if touched:
+        print(_py_bin(hub, "job", "summary", "--project", project, *touched).stdout.strip())
+    else:
+        print(f"{project}: no runnable factory issues")
+    return 1 if failed else 0
+
+
+def _detect_checks_snippet(repo: Path) -> str:
+    if (repo / "Cargo.toml").exists():
+        return "cargo test\ncargo clippy --all-targets -- -D warnings\n"
+    if (repo / "Gemfile").exists():
+        return "bundle exec rspec\n"
+    if (repo / "package.json").exists():
+        return "npm test -- --run\n"
+    if (repo / "pyproject.toml").exists() or (repo / "pytest.ini").exists():
+        return "pytest\n"
+    return "echo 'Configure checks for this project.' >&2\nexit 1\n"
+
+
+def cmd_init(hub: Path, repo_arg: str, name: str | None, create_labels: bool) -> int:
+    repo = Path(repo_arg).expanduser().resolve()
+    if not (repo / ".git").exists():
+        raise FactoryError(f"{repo} is not a git repository")
+    proj = name or re.sub(r"[^a-zA-Z0-9_-]", "-", repo.name.lower())
+    cfg_dest = hub / "projects" / f"{proj}.json"
+    chk_dest = hub / "projects" / f"{proj}.checks.sh"
+    if cfg_dest.exists():
+        raise FactoryError(f"project already registered: {cfg_dest}")
+
+    branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, check=False).stdout.strip() or "main"
+    tpl = load_json(hub / "projects" / "_template.json")
+    tpl["name"] = proj
+    tpl["repo_path"] = str(repo)
+    tpl["base_branch"] = branch if branch != "HEAD" else "main"
+    cfg_dest.write_text(json.dumps(tpl, indent=2) + "\n")
+
+    checks_body = (
+        "#!/usr/bin/env bash\n"
+        f"# Checks for {proj} (runs with job worktree as cwd).\n"
+        "set -euo pipefail\n\n"
+        + _detect_checks_snippet(repo)
+    )
+    chk_dest.write_text(checks_body)
+    os.chmod(chk_dest, 0o755)
+
+    if create_labels:
+        gcfg = load_global_config(hub)
+        colors = {"queue": "5319E7", "needs_info": "FBCA04", "needs_human": "D93F0B", "ready": "0E8A16"}
+        for key, lbl in gcfg["labels"].items():
+            run_cmd(
+                ["gh", "label", "create", lbl, "--color", colors.get(key, "ededed"), "--force"],
+                cwd=repo,
+                check=False,
+            )
+
+    print(f"Registered {proj}: {cfg_dest}")
+    print(f"Checks script: {chk_dest}")
+    return 0
+
+
+def cmd_status(hub: Path, project: str | None) -> int:
+    targets = [project] if project else list_projects(hub)
+    if not targets:
+        print("No projects registered. Run: factory init <repo_path>")
+        return 0
+    for p in targets:
+        print(f"=== {p} ===")
+        res = _py_bin(hub, "job", "summary", "--project", p, check=False)
+        print(res.stdout.strip() or res.stderr.strip())
+    return 0
+
+
+def cmd_serve(hub: Path, port: int) -> int:
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, directory=str(hub), **kwargs)
+
+        def do_GET(self) -> None:
+            if self.path == "/api/state":
+                data: dict[str, Any] = {"projects": {}}
+                for p in list_projects(hub):
+                    pdir = jobs_dir(hub, p)
+                    jobs = []
+                    if pdir.exists():
+                        for jd in sorted(pdir.iterdir()):
+                            jf = jd / "job.json"
+                            if jf.exists():
+                                jobs.append(json.loads(jf.read_text()))
+                    data["projects"][p] = jobs
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            super().do_GET()
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"fabrikmsta dashboard: http://127.0.0.1:{port}/dashboard.html", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="factory", description="fabrikmsta multi-provider software factory")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("run")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("--issue", type=int)
+
+    sp = sub.add_parser("status")
+    sp.add_argument("--project")
+
+    sp = sub.add_parser("init")
+    sp.add_argument("repo_path")
+    sp.add_argument("--name")
+    sp.add_argument("--no-labels", action="store_true")
+
+    sub.add_parser("doctor")
+
+    sp = sub.add_parser("feedback")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("job")
+    sp.add_argument("message", nargs="+")
+
+    sp = sub.add_parser("reject")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("job")
+    sp.add_argument("reason", nargs="+")
+
+    sp = sub.add_parser("serve")
+    sp.add_argument("--port", type=int, default=8080)
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    hub = hub_root()
+    try:
+        if args.cmd == "run":
+            sys.exit(cmd_run(hub, args.project, args.issue))
+        elif args.cmd == "status":
+            sys.exit(cmd_status(hub, args.project))
+        elif args.cmd == "init":
+            sys.exit(cmd_init(hub, args.repo_path, args.name, create_labels=not args.no_labels))
+        elif args.cmd == "doctor":
+            res = subprocess.run([sys.executable, str(hub / "bin" / "doctor")])
+            sys.exit(res.returncode)
+        elif args.cmd == "feedback":
+            out = _py_bin(hub, "job", "feedback", "--project", args.project, args.job, stdin_text=" ".join(args.message))
+            print(out.stdout.strip())
+        elif args.cmd == "reject":
+            out = _py_bin(hub, "job", "reject", "--project", args.project, args.job, stdin_text=" ".join(args.reason))
+            print(out.stdout.strip())
+        elif args.cmd == "serve":
+            sys.exit(cmd_serve(hub, args.port))
+    except FactoryError as exc:
+        print(f"factory: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

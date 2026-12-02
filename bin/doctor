@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Environment and project readiness checks for fabrikmsta."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import (
+    FactoryError,
+    checks_script,
+    hub_root,
+    list_projects,
+    load_global_config,
+    load_project_config,
+)
+
+
+def _check_cli(name: str, cmd: list[str]) -> tuple[bool, str]:
+    if not shutil.which(cmd[0]):
+        return False, f"{cmd[0]} not found on PATH"
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip().splitlines()[0]
+    out = res.stdout.strip().splitlines()
+    return True, out[0] if out else "ok"
+
+
+def run_doctor() -> int:
+    hub = hub_root()
+    gcfg = load_global_config(hub)
+    ok_all = True
+
+    checks: list[tuple[str, bool, str]] = []
+    checks.append(("gh auth", *_check_cli("gh", ["gh", "auth", "status"])))
+    checks.append(("claude", *_check_cli("claude", [gcfg["providers"]["claude"]["cmd"], "--version"])))
+    checks.append(("codex", *_check_cli("codex", [gcfg["providers"]["codex"]["cmd"], "--version"])))
+    checks.append(("agy (gemini)", *_check_cli("agy", [gcfg["providers"]["gemini"]["cmd"], "models"])))
+
+    ports = gcfg["providers"]["rapid-mlx"].get("candidate_ports", [8101, 8000])
+    mlx_found = []
+    for port in ports:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                ids = [m.get("id", "?") for m in data.get("data", [])]
+                if ids:
+                    mlx_found.append(f":{port} ({', '.join(ids)})")
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            continue
+    if mlx_found:
+        checks.append(("rapid-mlx", True, "; ".join(mlx_found)))
+    else:
+        checks.append(("rapid-mlx", False, f"no model server responding on ports {ports}"))
+
+    for label, ok, detail in checks:
+        tag = "[ok]" if ok else "[fail]"
+        print(f"{tag:7} {label:14} {detail}")
+        if not ok:
+            ok_all = False
+
+    projects = list_projects(hub)
+    if not projects:
+        print("[warn]  projects       none registered yet (run: factory init <repo_path>)")
+    for proj in projects:
+        try:
+            pcfg = load_project_config(hub, proj)
+            repo_ok = Path(pcfg["repo_path"]).is_dir()
+            chk_ok = checks_script(hub, proj).is_file()
+            status = repo_ok and chk_ok
+            detail = f"repo={'ok' if repo_ok else 'missing'} checks={'ok' if chk_ok else 'missing'}"
+            print(f"{'[ok]' if status else '[fail]':7} {('proj:' + proj):14} {detail}")
+            if not status:
+                ok_all = False
+        except FactoryError as exc:
+            print(f"[fail]  {('proj:' + proj):14} {exc}")
+            ok_all = False
+
+    return 0 if ok_all else 2
+
+
+if __name__ == "__main__":
+    sys.exit(run_doctor())

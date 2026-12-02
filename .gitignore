@@ -1,1 +1,31 @@
+# Runtime factory state and isolated job worktrees
+/state/
+/worktrees/
+
+# Claude Code local/session files (keep the /factory skill tracked)
+.claude/*
+!.claude/skills/
+
+# Local code-search indexes
+.codegraph/
+graphify-out/
+.serena/
+
+# Python & test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Secrets, logs, and temp files
+.env
+.env.*
+*.log
+*.tmp
+
+# macOS
 .DS_Store
+._*
