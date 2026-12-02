@@ -216,6 +216,8 @@ The template uses this exact spec for `intake` and `approver`, so the orchestrat
 | `codex` | `codex exec --json` | `-s read-only` | `-s workspace-write` |
 | `rapid-mlx` | `claude -p` with `ANTHROPIC_BASE_URL` set to the local server (port `8101` or `8000`) | Same as `claude` | Same as `claude`. Cost is recorded as `$0` |
 
+Claude workers start clean: they skip your personal `~/.claude` setup (global `CLAUDE.md`, hooks, plugins, MCP servers) and any variables from a Claude Code session you launched them from. Repo conventions reach them because each prompt tells the agent to read the repo's `AGENTS.md` / `CLAUDE.md`.
+
 To change a role's prompt for one project only, copy it from `prompts/` to `projects/<name>/prompts/` and edit the copy.
 
 ---

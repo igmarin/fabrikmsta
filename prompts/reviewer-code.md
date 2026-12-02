@@ -6,6 +6,7 @@ Check:
 1. Diff strictly satisfies `{{JOB_DIR}}/spec.md` and stays within `{{JOB_DIR}}/intake.md` scope.
 2. Logic correctness, edge cases, error handling, and simplicity (no bloat/duplication).
 3. Tests exist for new behavior and were NOT weakened, skipped, or special-cased.
+4. The diff follows the repo conventions in `AGENTS.md` / `CLAUDE.md` (if present).
 
 First line MUST be `VERDICT: PASS` or `VERDICT: CHANGES`.
 Include `## Summary` (3–5 bullets) and `## Findings` (file:line + concrete fix if `CHANGES`).

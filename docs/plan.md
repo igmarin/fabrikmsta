@@ -205,8 +205,8 @@ Every stage invocation passes: `--project`, `--job`, `--stage`, `--provider`, `-
 
 | Provider | Execution Mode | Verified Command / Transport |
 | :--- | :--- | :--- |
-| **`claude`** | `read-only` | `claude -p --model <m> --output-format json --permission-mode default --allowedTools "Read,Grep,Glob,Edit(/<job_dir>/**),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)" --add-dir <job_dir> [--effort <e>] -- <prompt>` (`--` is required: `--add-dir` is variadic) |
-| **`claude`** | `workspace-write` | `claude -p --model <m> --output-format json --permission-mode auto --allowedTools "Read,Edit,Write,Bash,Grep,Glob" --add-dir <job_dir> [--effort <e>] -- <prompt>` |
+| **`claude`** | `read-only` | `claude -p --model <m> --output-format json --setting-sources project,local --permission-mode default --allowedTools "Read,Grep,Glob,Edit(/<job_dir>/**),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)" --add-dir <job_dir> [--effort <e>] -- <prompt>` (`--` is required: `--add-dir` is variadic) |
+| **`claude`** | `workspace-write` | `claude -p --model <m> --output-format json --setting-sources project,local --permission-mode auto --allowedTools "Read,Edit,Write,Bash,Grep,Glob" --add-dir <job_dir> [--effort <e>] -- <prompt>` |
 | **`codex`** | `read-only` | `codex exec -C <worktree> -s read-only -m <m> --json -o <out> --add-dir <job_dir>` |
 | **`codex`** | `workspace-write` | `codex exec -C <worktree> -s workspace-write -m <m> --json -o <last_msg> --add-dir <job_dir>` |
 | **`rapid-mlx`** | `workspace-write` | `ANTHROPIC_BASE_URL=http://127.0.0.1:<port> ANTHROPIC_API_KEY=local claude -p --model <m> --output-format json ...` (leverages `rapid-mlx`'s native Anthropic-compatible endpoint for full local tool-calling) |

@@ -11,6 +11,7 @@ import shutil
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import REAL_HUB, HubFixture
 
@@ -73,6 +74,23 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(argv_m[0], "claude")
         self.assertEqual(env_m["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8101")
         self.assertEqual(env_m["ANTHROPIC_API_KEY"], "local")
+
+    def test_claude_workers_skip_user_config_and_parent_session_env(self) -> None:
+        gcfg = json.loads((REAL_HUB / "config.json").read_text())
+        parent = {
+            "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "abc", "CLAUDE_EFFORT": "high",
+            "CLAUDE_CODE_MESSAGING_TOKEN": "secret", "CLAUDE_CONFIG_DIR": "/cfg", "CLAUDE_CODE_OAUTH_TOKEN": "tok",
+        }
+        with mock.patch.dict(os.environ, parent):
+            argv, env, _ = self.mod.build_invocation(
+                "claude", "fable", "read-only", "hi", self.fx.repo, self.job_dir, self.job_dir / "o.md", gcfg, self.job_dir / "l"
+            )
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project,local")
+        for k in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_EFFORT", "CLAUDE_CODE_MESSAGING_TOKEN"):
+            self.assertNotIn(k, env)
+        # auth location and unattended token must survive
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], "/cfg")
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "tok")
 
     def test_build_invocation_passes_effort(self) -> None:
         gcfg = json.loads((REAL_HUB / "config.json").read_text())
