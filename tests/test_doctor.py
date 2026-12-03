@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
+import os
+import shutil
 import unittest
 
-from tests.helpers import REAL_HUB
+from tests.helpers import REAL_HUB, HubFixture
 
 
 def load_doctor_mod():
@@ -43,6 +46,23 @@ class TestDoctor(unittest.TestCase):
             {"claude"},
         )
 
+
+class TestDoctorSkills(unittest.TestCase):
+    def test_doctor_flags_missing_skill(self) -> None:
+        fx = HubFixture()
+        try:
+            fx.register_project("demo")
+            shutil.copy(REAL_HUB / "bin" / "doctor", fx.hub / "bin" / "doctor")
+            os.chmod(fx.hub / "bin" / "doctor", 0o755)
+            cfg_path = fx.hub / "projects" / "demo.json"
+            cfg = json.loads(cfg_path.read_text())
+            cfg["roles"]["build"]["skills"] = ["/nonexistent/skill"]
+            cfg_path.write_text(json.dumps(cfg))
+            res = fx.run_bin("doctor")
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("skill not found: /nonexistent/skill/SKILL.md", res.stdout)
+        finally:
+            fx.cleanup()
 
 if __name__ == "__main__":
     unittest.main()

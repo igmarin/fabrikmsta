@@ -205,8 +205,22 @@ Every role and reviewer is an engine spec:
 | `model` | yes | A model name the provider's CLI accepts (`fable`, `opus`, `sonnet`, `haiku`, `gpt-6.1-terra`, or a loaded `rapid-mlx` model) |
 | `effort` | no | `low`, `medium`, `high`, `xhigh`, `max`. Passed as `claude --effort` or `codex -c model_reasoning_effort=` |
 | `fallback` | no | Engine specs tried in order if the previous one exits with an error |
+| `skills` | no | Paths to `SKILL.md` files or skill directories (`~` expanded, relative paths resolve against this hub). Each one is appended to that role's prompt. A fallback inherits the primary's skills unless it sets its own. A missing file fails the stage before any model call, and `doctor` reports it |
 
 The template uses this exact spec for `intake` and `approver`, so the orchestrator is Fable 5.2 (medium) with Opus 5.5 (high) as fallback. A fallback also runs when the primary fails for reasons other than availability, so put fallbacks on read-only roles (intake, approver, reviewers), where a retry cannot leave half-written code behind.
+
+Skills give a role your existing expertise. rs-nightshift's builder, for example:
+
+```json
+"build": {
+  "provider": "codex",
+  "model": "gpt-6.1-terra",
+  "effort": "medium",
+  "skills": ["~/.agents/skills/rust-best-practices"]
+}
+```
+
+The role's own instructions and output format always win over a skill's (a reviewer still starts with `VERDICT:`). Skip skills on small local models: a 10 to 30 KB skill crowds their context. Only `SKILL.md` is added, not the skill's other files.
 
 ### How each provider is called
 

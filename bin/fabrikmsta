@@ -29,6 +29,7 @@ from _common import (
     run_cmd,
     utc_now,
 )
+from _skills import attempt_skills, load_skill, skills_block
 
 TERMINAL_OR_WAIT = {"merged", "rejected", "needs-info", "needs-human", "ready"}
 
@@ -54,13 +55,16 @@ def _log_event(hub: Path, project: str, event: dict[str, Any]) -> None:
         f.write(json.dumps(event) + "\n")
 
 
-def _render_prompt(hub: Path, project: str, template_name: str, vars_map: dict[str, Any], dest: Path) -> Path:
+def _render_prompt(
+    hub: Path, project: str, template_name: str, vars_map: dict[str, Any], dest: Path, skills: list[str] | tuple[str, ...] = ()
+) -> Path:
     proj_prompt = hub / "projects" / project / "prompts" / template_name
     base_prompt = hub / "prompts" / template_name
     src = proj_prompt if proj_prompt.exists() else base_prompt
     text = src.read_text()
     for k, v in vars_map.items():
         text = text.replace(f"{{{{{k}}}}}", str(v))
+    text += skills_block(list(skills), hub)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text)
     return dest
@@ -96,9 +100,13 @@ def _run_role(
     """Run a role, trying each entry of the spec's optional `fallback` list in order on failure."""
     job_dir = jobs_dir(hub, project) / job["id"]
     prompt_file = job_dir / "logs" / f"{stage}-r{job['round']}.prompt.md"
-    _render_prompt(hub, project, template, _stage_vars(job, pcfg, job_dir, output_file), prompt_file)
+    stage_vars = _stage_vars(job, pcfg, job_dir, output_file)
     attempts = [provider_spec, *provider_spec.get("fallback", [])]
+    for spec in attempts:  # fail on a missing skill before any model call
+        for entry in attempt_skills(spec, provider_spec):
+            load_skill(entry, hub)
     for i, spec in enumerate(attempts):
+        _render_prompt(hub, project, template, stage_vars, prompt_file, attempt_skills(spec, provider_spec))
         args = [
             "--project", project,
             "--job", job["id"],

@@ -22,7 +22,7 @@ class HubFixture:
         (self.hub / "projects").mkdir()
         (self.hub / "bin").mkdir()
         shutil.copy(REAL_HUB / "config.json", self.hub / "config.json")
-        for name in ("_common.py", "job", "gate", "route"):
+        for name in ("_common.py", "_skills.py", "job", "gate", "route"):
             shutil.copy(REAL_HUB / "bin" / name, self.hub / "bin" / name)
             os.chmod(self.hub / "bin" / name, 0o755)
 

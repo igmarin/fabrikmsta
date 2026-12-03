@@ -21,6 +21,7 @@ from _common import (
     load_global_config,
     load_project_config,
 )
+from _skills import missing_skills
 
 
 def _check_cli(name: str, cmd: list[str]) -> tuple[bool, str]:
@@ -115,6 +116,9 @@ def run_doctor() -> int:
             detail = f"repo={'ok' if repo_ok else 'missing'} checks={'ok' if chk_ok else 'missing'}"
             print(f"{'[ok]' if status else '[fail]':7} {('proj:' + proj):14} {detail}")
             if not status:
+                ok_all = False
+            for path in missing_skills(pcfg, hub):
+                print(f"[fail]  {('proj:' + proj):14} skill not found: {path}")
                 ok_all = False
         except FabrikmstaError as exc:
             print(f"[fail]  {('proj:' + proj):14} {exc}")

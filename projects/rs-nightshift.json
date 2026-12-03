@@ -30,7 +30,10 @@
     "build": {
       "provider": "codex",
       "model": "gpt-6.1-terra",
-      "effort": "medium"
+      "effort": "medium",
+      "skills": [
+        "~/.agents/skills/rust-best-practices"
+      ]
     },
     "approver": {
       "provider": "claude",
@@ -62,7 +65,10 @@
     "high": {
       "code": {
         "provider": "claude",
-        "model": "opus"
+        "model": "opus",
+        "skills": [
+          "~/.agents/skills/rust-review"
+        ]
       }
     }
   },
@@ -80,7 +86,10 @@
     "security": {
       "security": {
         "provider": "claude",
-        "model": "opus"
+        "model": "opus",
+        "skills": [
+          "~/.agents/skills/rust-review"
+        ]
       }
     }
   }

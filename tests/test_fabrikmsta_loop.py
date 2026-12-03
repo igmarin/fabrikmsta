@@ -16,7 +16,7 @@ class TestFabrikmstaLoop(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
         self.fx.register_project("demo", auto_merge=False, concurrency=2)
-        for name in ("run-agent", "fabrikmsta", "doctor"):
+        for name in ("run-agent", "fabrikmsta", "doctor", "_skills.py"):
             shutil.copy(REAL_HUB / "bin" / name, self.fx.hub / "bin" / name)
             os.chmod(self.fx.hub / "bin" / name, 0o755)
         shutil.copytree(REAL_HUB / "prompts", self.fx.hub / "prompts")
@@ -113,6 +113,32 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         log = calls.read_text().splitlines()
         self.assertEqual(log[:2], ["fable:medium", "opus:high"])
         self.assertIn("falling back to claude:opus", res.stderr)
+
+    def _set_build_skills(self, skills: list[str]) -> None:
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["roles"]["build"]["skills"] = skills
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+
+    def test_build_prompt_includes_skill(self) -> None:
+        skill = self.fx.tmp / "demo-skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: demo-skill\n---\nAlways add a test.\n")
+        self._set_build_skills([str(skill)])
+        self.fx.set_issue(19, title="Skill build")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        prompt = (self.fx.hub / "state/demo/jobs/001-skill-build/logs/build-r1.prompt.md").read_text()
+        self.assertIn("## Skill: demo-skill", prompt)
+        self.assertLess(prompt.index("Write your final build report to"), prompt.index("Always add a test."))
+
+    def test_missing_skill_fails_build_before_model_call(self) -> None:
+        self._set_build_skills(["/nonexistent"])
+        self.fx.set_issue(20, title="Missing skill")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("skill not found", res.stderr)
+        self.assertFalse((self.fx.hub / "state/demo/jobs/001-missing-skill/logs/build-r1.json").exists())
 
     def test_fabrikmsta_run_exits_nonzero_without_looping_on_stage_error(self) -> None:
         (self.fx.fake_bin / "claude").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
