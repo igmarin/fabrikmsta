@@ -29,6 +29,7 @@ from _common import (
     run_cmd,
     utc_now,
 )
+import _board
 from _skills import attempt_skills, load_skill, skills_block
 
 TERMINAL_OR_WAIT = {"merged", "rejected", "needs-info", "needs-human", "ready"}
@@ -400,24 +401,21 @@ def cmd_serve(hub: Path, port: int) -> int:
             super().__init__(*args, directory=str(hub), **kwargs)
 
         def do_GET(self) -> None:
-            if self.path == "/api/state":
-                data: dict[str, Any] = {"projects": {}}
-                for p in list_projects(hub):
-                    pdir = jobs_dir(hub, p)
-                    jobs = []
-                    if pdir.exists():
-                        for jd in sorted(pdir.iterdir()):
-                            jf = jd / "job.json"
-                            if jf.exists():
-                                jobs.append(json.loads(jf.read_text()))
-                    data["projects"][p] = jobs
-                body = json.dumps(data).encode("utf-8")
+            if not _board.serve_path_allowed(self.path):
+                self.send_error(404)
+                return
+            route = self.path.split("?", 1)[0]
+            if route == "/api/state":
+                body = json.dumps(_board.build_state(hub)).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if route == "/":
+                self.path = "/dashboard.html"
             super().do_GET()
 
         def log_message(self, *args: Any) -> None:
