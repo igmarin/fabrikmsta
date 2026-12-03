@@ -422,7 +422,7 @@ def cmd_serve(hub: Path, port: int) -> int:
             pass
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"fabrikmsta dashboard: http://127.0.0.1:{port}/dashboard.html", flush=True)
+    print(f"fabrikmsta board: http://127.0.0.1:{port}/", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

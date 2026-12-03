@@ -151,6 +151,50 @@ approver  (orchestrator) ─┬─ ESCALATE → PR ready + label a-chambear:need
 | `rejected` | Intake or you rejected it | Nothing |
 | `merged` | Merged (only with `auto_merge: true`, or you merged a `ready` PR) | Nothing |
 
+## Roles
+
+Each stage is one role. Prompts live in `prompts/`; engines come from `roles`, `routing` and `surface_reviewers` in `projects/<name>.json`. Every role writes its result to the job folder, `state/<name>/jobs/<job-id>/`. The first line of that file is what moves the job on.
+
+| Role | What it does | Reads | Writes | Results | Default engine |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `intake` | Decides whether the issue is buildable, sets scope, risk and surfaces | `issue.md`, repo conventions | `intake.md` | `DECISION: ACCEPT`, `NEEDS-INFO` or `REJECT` | claude · fable · medium, fallback opus · high |
+| `spec` | Turns the accepted scope into a buildable spec | `issue.md`, `intake.md`, repo | `spec.md` | (no verdict) | claude · sonnet |
+| `build` | Implements the spec, commits, pushes, opens the Draft PR | `spec.md`, `intake.md`; on later rounds the failed checks, reviews and your feedback | code commits, `build.md` | `STATUS: READY` or `BLOCKED` | codex · gpt-6.1-terra · medium |
+| `gate` (script) | Runs `projects/<name>.checks.sh`, blocks changes to `protected_paths` | the worktree | `round-<n>/checks.md`, `checks.log` | pass, or fail (back to `build`) | no model |
+| `review` | Reviews the diff in parallel: one `code` reviewer picked by risk, plus `ux` / `ui` for UI changes and `security` for security changes | diff, `spec.md` | `round-<n>/review-<reviewer>.md` | `VERDICT: PASS` or `CHANGES` | code: low rapid-mlx · qwen3.6, medium codex · gpt-6.1-terra, high claude · opus. ux: claude · sonnet, ui: rapid-mlx · gemma-4, security: claude · opus |
+| `approver` | Final check of every artifact and the diff | everything above | `decision.md` | `APPROVE` or `ESCALATE` | claude · fable · medium, fallback opus · high |
+
+The board's roles panel shows the same table for each project as it is configured, including fallbacks and skills.
+
+---
+
+## The board
+
+`fabrikmsta serve` starts a read-only board at `http://127.0.0.1:8080/`. It refreshes every 3 seconds. Each job is a card in the column for its stage; the card's left stripe has the stage color.
+
+| Column | Stages | Color |
+| :--- | :--- | :--- |
+| Intake | `intake` | purple |
+| Spec | `spec` | blue |
+| Build | `build` | orange |
+| Gate | `gate` | yellow |
+| Review | `review` | teal |
+| Approve | `approve`, `merging` | pink |
+| Needs you | `needs-info`, `needs-human` | red |
+| Ready to merge | `ready` | green |
+| Done | `merged`, `rejected` | grey |
+
+Each card's status line tells you whether work is happening:
+
+- **● running 4m12s** (pulsing green): a worker process is alive for this job. The timer is the time in the current stage.
+- **stopped: build failed** (red), plus the provider's error: the last run failed. Fix the cause, then run `fabrikmsta run` again to resume.
+- **idle · run fabrikmsta run to continue** (grey): nothing is running and nothing failed, for example after you pressed Ctrl-C.
+- In **Needs you**: why the job is waiting (the intake question, the approver's reason, or the build blocker) and for how long.
+
+The engine line shows the engine of the current role; in Review, one chip per reviewer: ✓ pass, ✗ changes, … not finished. Click a card to read the job's files. The roles panel above the board lists each role's engine, fallbacks and skills, and the project's `concurrency` with how many jobs are running.
+
+The server binds to `127.0.0.1` and serves only the board, `/api/state`, and files under `state/`.
+
 ---
 
 ## Commands
@@ -163,7 +207,7 @@ approver  (orchestrator) ─┬─ ESCALATE → PR ready + label a-chambear:need
 | `fabrikmsta status [--project P]` | Job table: stage, round, PR, cost, elapsed time |
 | `fabrikmsta feedback --project P <job> "<text>"` | Sends your instructions to a `ready` or `needs-human` job and queues another build round. Run `fabrikmsta run` afterwards |
 | `fabrikmsta reject --project P <job> "<reason>"` | Closes the PR, removes the labels, marks the job `rejected` |
-| `fabrikmsta serve [--port 8080]` | Local job board at `http://127.0.0.1:8080/dashboard.html` |
+| `fabrikmsta serve [--port 8080]` | Read-only kanban board at `http://127.0.0.1:8080/` (see [The board](#the-board)) |
 
 ---
 
@@ -268,12 +312,12 @@ The suite uses temporary bare git repos and fake `gh`, `claude` and `codex` bina
 
 ```text
 fabrikmsta/
-├── bin/          fabrikmsta (CLI), job, gate, route, run-agent, doctor
+├── bin/          fabrikmsta (CLI), job, gate, route, run-agent, doctor; _common, _skills, _board helpers
 ├── prompts/      Role prompt templates
 ├── projects/     _template.json, plus <name>.json and <name>.checks.sh per registered repo
 ├── docs/plan.md  Architecture, contracts, verification checklist
 ├── tests/        Unit and integration tests
-├── dashboard.html
+├── dashboard.html  The board served by fabrikmsta serve
 ├── state/        Runtime job state and logs (gitignored)
 └── worktrees/    Job worktrees (gitignored)
 ```
