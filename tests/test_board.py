@@ -105,6 +105,8 @@ class TestBoard(unittest.TestCase):
         (d / "decision.md").unlink()
         (d / "build.md").write_text("STATUS: BLOCKED\n\n## Summary\n- Needs a product decision on output format.\n")
         self.assertEqual(self._view()["waiting_reason"], "Needs a product decision on output format.")
+        (d / "build.md").write_text("STATUS: BLOCKED\n\n## Summary\n- Tried two formats.\n\n## Blocked\n- No schema for --json.\n")
+        self.assertEqual(self._view()["waiting_reason"], "No schema for --json.")
 
     def test_review_status_from_files(self) -> None:
         reviewers = {"code": {"provider": "codex", "model": "m"}, "security": {"provider": "claude", "model": "opus"}}

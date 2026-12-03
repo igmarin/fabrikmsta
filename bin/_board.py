@@ -104,7 +104,8 @@ def _waiting_reason(job_dir: Path, stage: str) -> str | None:
         if reason:
             return reason
         if first_line(job_dir / "build.md") == "STATUS: BLOCKED":
-            return _first_line_of_section(job_dir / "build.md", "Summary")
+            build = job_dir / "build.md"
+            return _first_line_of_section(build, "Blocked") or _first_line_of_section(build, "Summary")
     return None
 
 
