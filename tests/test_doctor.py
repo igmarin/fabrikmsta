@@ -32,7 +32,7 @@ class TestDoctor(unittest.TestCase):
             "roles": {
                 "intake": {"provider": "claude", "model": "fable",
                            "fallback": [{"provider": "claude", "model": "opus"}]},
-                "build": {"provider": "codex", "model": "gpt-5-codex"},
+                "build": {"provider": "codex", "model": "gpt-6.1-terra"},
             },
             "routing": {"low": {"code": {"provider": "rapid-mlx", "model": "q"}}},
             "surface_reviewers": {"ui": {"ux": {"provider": "claude", "model": "sonnet"}}},

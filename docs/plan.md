@@ -144,13 +144,13 @@ Each project explicitly defines how roles map to engines and models:
     "intake":   { "provider": "claude", "model": "fable", "effort": "medium",
                   "fallback": [{ "provider": "claude", "model": "opus", "effort": "high" }] },
     "spec":     { "provider": "claude", "model": "sonnet" },
-    "build":    { "provider": "codex",  "model": "gpt-5-codex" },
+    "build":    { "provider": "codex",  "model": "gpt-6.1-terra" },
     "approver": { "provider": "claude", "model": "fable", "effort": "medium",
                   "fallback": [{ "provider": "claude", "model": "opus", "effort": "high" }] }
   },
   "routing": {
     "low":    { "code": { "provider": "rapid-mlx", "model": "qwen3.6-35b-4bit" } },
-    "medium": { "code": { "provider": "codex",     "model": "gpt-5-codex" } },
+    "medium": { "code": { "provider": "codex",     "model": "gpt-6.1-terra" } },
     "high":   { "code": { "provider": "claude",    "model": "opus" } }
   },
   "surface_reviewers": {

@@ -241,7 +241,10 @@ def run_agent(
     }
     (logs_dir / f"{stage}-r{round_num}.json").write_text(json.dumps(telemetry, indent=2) + "\n")
     if res.returncode != 0:
-        (logs_dir / f"{stage}-r{round_num}.stderr.log").write_text(res.stderr or res.stdout)
+        # Keep both streams: codex reports model/auth errors as JSON events on stdout.
+        (logs_dir / f"{stage}-r{round_num}.stderr.log").write_text(
+            f"--- stderr ---\n{res.stderr}\n--- stdout ---\n{res.stdout}"
+        )
         raise FabrikmstaError(f"{provider}/{model} failed on {stage} (exit {res.returncode})")
     if not output_file.exists():
         raise FabrikmstaError(f"{provider}/{model} finished {stage} without writing {output_file}")

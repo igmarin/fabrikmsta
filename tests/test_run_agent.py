@@ -59,7 +59,7 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(argv_c[argv_c.index("--permission-mode") + 1], "default")
 
         argv_x, _, _ = self.mod.build_invocation(
-            "codex", "gpt-5-codex", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last
+            "codex", "gpt-6.1-terra", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last
         )
         self.assertEqual(argv_x[:5], ["codex", "exec", "-C", str(self.fx.repo), "-s"])
         self.assertIn("workspace-write", argv_x)
@@ -101,7 +101,7 @@ class TestRunAgent(unittest.TestCase):
         )
         self.assertEqual(argv_c[argv_c.index("--effort") + 1], "medium")
         argv_x, _, _ = self.mod.build_invocation(
-            "codex", "gpt-5-codex", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last, effort="high"
+            "codex", "gpt-6.1-terra", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last, effort="high"
         )
         self.assertIn("model_reasoning_effort=high", argv_x)
         argv_n, _, _ = self.mod.build_invocation(
@@ -152,7 +152,7 @@ class TestRunAgent(unittest.TestCase):
             "--job", self.job_id,
             "--stage", "review-code",
             "--provider", "codex",
-            "--model", "gpt-5-codex",
+            "--model", "gpt-6.1-terra",
             "--mode", "read-only",
             "--prompt-file", str(prompt_file),
             "--output-file", str(rev_out),

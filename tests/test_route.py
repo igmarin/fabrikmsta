@@ -29,7 +29,7 @@ class TestRoute(unittest.TestCase):
         self.assertEqual(
             job["agents"]["reviewers"],
             {
-                "code": {"provider": "codex", "model": "gpt-5-codex"},
+                "code": {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
                 "ux": {"provider": "claude", "model": "sonnet"},
                 "ui": {"provider": "rapid-mlx", "model": "gemma-4-31b-4bit"},
                 "security": {"provider": "claude", "model": "opus"},

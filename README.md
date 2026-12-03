@@ -202,7 +202,7 @@ Every role and reviewer is an engine spec:
 | Field | Required | Values |
 | :--- | :--- | :--- |
 | `provider` | yes | `claude`, `codex`, `rapid-mlx` |
-| `model` | yes | A model name the provider's CLI accepts (`fable`, `opus`, `sonnet`, `haiku`, `gpt-5-codex`, or a loaded `rapid-mlx` model) |
+| `model` | yes | A model name the provider's CLI accepts (`fable`, `opus`, `sonnet`, `haiku`, `gpt-6.1-terra`, or a loaded `rapid-mlx` model) |
 | `effort` | no | `low`, `medium`, `high`, `xhigh`, `max`. Passed as `claude --effort` or `codex -c model_reasoning_effort=` |
 | `fallback` | no | Engine specs tried in order if the previous one exits with an error |
 
