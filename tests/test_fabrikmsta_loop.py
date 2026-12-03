@@ -114,6 +114,59 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.assertEqual(log[:2], ["fable:medium", "opus:high"])
         self.assertIn("falling back to claude:opus", res.stderr)
 
+    def _wrap_claude_recording_running(self, fail_fable: bool = False) -> Path:
+        """Wrap fake claude: on each call, append every running.json it sees to a log."""
+        real = self.fx.fake_bin / "claude-real"
+        (self.fx.fake_bin / "claude").rename(real)
+        seen = self.fx.tmp / "seen-running.jsonl"
+        jobs = self.fx.hub / "state" / "demo" / "jobs"
+        (self.fx.fake_bin / "claude").write_text(f'''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open({str(seen)!r}, "a") as f:
+    for rf in Path({str(jobs)!r}).glob("*/running.json"):
+        f.write(rf.read_text().strip() + "\\n")
+if {fail_fable!r} and args[args.index("--model") + 1] == "fable":
+    sys.exit(1)
+os.execv({str(real)!r}, [{str(real)!r}, *args])
+''')
+        os.chmod(self.fx.fake_bin / "claude", 0o755)
+        return seen
+
+    def test_running_file_present_during_stage_and_removed_after(self) -> None:
+        seen = self._wrap_claude_recording_running()
+        self.fx.set_issue(21, title="Liveness")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        records = [json.loads(l) for l in seen.read_text().splitlines()]
+        intake = next(r for r in records if r["stage"] == "intake")
+        self.assertEqual(intake["engine"]["model"], "fable")
+        self.assertEqual(intake["round"], 0)
+        self.assertIsInstance(intake["pid"], int)
+        self.assertTrue(intake["started"].endswith("Z"))
+        self.assertFalse(list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json")))
+
+    def test_fallback_updates_running_engine(self) -> None:
+        seen = self._wrap_claude_recording_running(fail_fable=True)
+        self.fx.set_issue(22, title="Fallback liveness")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        records = [json.loads(l) for l in seen.read_text().splitlines()]
+        self.assertEqual([r["engine"]["model"] for r in records[:2]], ["fable", "opus"])
+        self.assertEqual(records[1]["engine"]["effort"], "high")
+
+    def test_issue_mode_logs_error_event_and_clears_running_file(self) -> None:
+        (self.fx.fake_bin / "claude").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
+        os.chmod(self.fx.fake_bin / "claude", 0o755)
+        self.fx.set_issue(18, title="Issue mode error")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", "--issue", "18")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("ERROR:", res.stderr)
+        events = [json.loads(l) for l in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()]
+        self.assertEqual([e["stage"] for e in events if e["event"] == "error"], ["intake"])
+        self.assertFalse(list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json")))
+
     def _set_build_skills(self, skills: list[str]) -> None:
         cfg_path = self.fx.hub / "projects" / "demo.json"
         cfg = json.loads(cfg_path.read_text())
