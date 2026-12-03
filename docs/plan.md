@@ -223,7 +223,7 @@ Every stage invocation passes: `--project`, `--job`, `--stage`, `--provider`, `-
 
 ### 7.1 Liveness (`running.json`)
 
-`bin/fabrikmsta` `drive_job` writes `state/<project>/jobs/<job-id>/running.json` when it starts a stage: `{"pid", "stage", "round", "started", "engine"}`. `_run_role` updates `engine` (`{provider, model, effort}`) before each attempt, so after a fallback it names the engine that is actually running. The file is written atomically (temp file + rename) and removed in a `finally` when the stage ends, including on error. It is not part of `job.json`, so `bin/job` stays its only writer.
+`bin/fabrikmsta` `drive_job` writes `state/<project>/jobs/<job-id>/running.json` when it starts a stage: `{"pid", "stage", "round", "started", "engine"}`. `_run_role` updates `engine` (`{provider, model, effort}`) before each attempt (not for reviewers, which run in parallel), so after a fallback it names the engine that is actually running. The file is written atomically (temp file + rename) and removed in a `finally` when the stage ends, including on error. It is not part of `job.json`, so `bin/job` stays its only writer.
 
 A job counts as running only if `running.json` parses, its `pid` is alive (`os.kill(pid, 0)`), and that pid's command line contains `fabrikmsta` (guards against pid reuse). A stale file left by a killed process reads as idle.
 
@@ -238,15 +238,15 @@ Per job, `job.json` plus:
 | Field | Source |
 | :--- | :--- |
 | `running` | `running.json` + live pid check (§7.1) |
-| `stage_started` | `running.json.started`, else the last `stage_start` event for the job's stage in `events.jsonl` |
-| `current_engine` | running engine, else the configured role for the stage; for `review`, one entry per reviewer in `job.agents.reviewers` |
-| `last_error` | newest `logs/<stage>*-r<round>.json` with non-zero `exit_code` and mtime after `stage_started`: `{stage, error}`; `null` while running |
+| `stage_started` | `running.json.started`, else the last `stage_start` event for the job's stage in `events.jsonl`; for `needs-info` / `needs-human` (no `stage_start` is logged), the `job.json` mtime |
+| `current_engine` | for `review`, one entry per reviewer in `job.agents.reviewers`; else the running engine, else the configured role for the stage |
+| `last_error` | newest `logs/<stage>*-r<round>.json` with non-zero `exit_code` and mtime after `stage_started`: `{stage, error}`; else the first line of the last `error` event after the last `stage_start` (missing skill, bad output header, gate or git/gh failure); `null` while running |
 | `waiting_reason` | `needs-info`: first line of `## Questions` in `intake.md`; `needs-human`: `## For the Human`, else `## Why` in `decision.md`, else for a BLOCKED build `## Blocked`, else `## Summary` in `build.md` |
-| `review_status` | per reviewer: `PASS` / `CHANGES` from the first line of `round-<n>/review-<r>.md`, else `running` |
+| `review_status` | per reviewer: `PASS` / `CHANGES` from the first line of `round-<n>/review-<r>.md`, else `pending` |
 
 Job folders without a readable `job.json` are skipped.
 
-`fabrikmsta serve` binds to `127.0.0.1` and serves only `/` (the board), `/dashboard.html`, `/api/state`, and paths under `/state/` (checked after URL-decoding and normalizing, so `/state/../projects/...` is refused). Everything else is 404.
+`fabrikmsta serve` binds to `127.0.0.1` and serves only `/` (the board), `/dashboard.html`, `/api/state`, and paths under `/state/`. The path is checked after dropping the query and fragment, URL-decoding and normalizing (so `/state/../projects/...` is refused), and the server then serves that normalized path, never the raw one. Everything else is 404.
 
 ### 7.3 Per-role skills (`bin/_skills.py`)
 

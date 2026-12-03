@@ -79,9 +79,15 @@ class TestBoard(unittest.TestCase):
     def test_current_engine_for_review_is_per_reviewer(self) -> None:
         reviewers = {"code": {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
                      "security": {"provider": "claude", "model": "opus", "skills": ["x"]}}
-        self._job(stage="review", agents={"reviewers": reviewers})
+        d = self._job(stage="review", agents={"reviewers": reviewers})
         v = self._view()
         self.assertEqual(v["current_engine"]["security"], {"provider": "claude", "model": "opus", "effort": None})
+        (d / "running.json").write_text(json.dumps({"pid": 1, "stage": "review", "round": 1, "started": T0,
+                                                    "engine": {"provider": "codex", "model": "gpt-6.1-terra"}}))
+        with mock.patch.object(_board, "is_alive", lambda *a, **k: True):
+            v = self._view()
+        self.assertTrue(v["running"])
+        self.assertEqual(set(v["current_engine"]), {"code", "security"})
 
     def test_last_error_from_telemetry_newer_than_stage_start(self) -> None:
         d = self._job()
@@ -92,6 +98,20 @@ class TestBoard(unittest.TestCase):
         self.assertEqual(self._view()["last_error"], {"stage": "build", "error": "model not supported"})
         os.utime(tel, (_epoch(T0) - 300, _epoch(T0) - 300))
         self.assertIsNone(self._view()["last_error"])
+
+    def test_last_error_from_error_event_after_stage_start(self) -> None:
+        self._job()
+        self._event(json.dumps({"ts": T0, "job": "001-ok", "stage": "build", "round": 1, "event": "stage_start"}))
+        self._event(json.dumps({"ts": T0, "job": "001-ok", "stage": "build", "round": 1, "event": "error",
+                                "detail": "skill not found: /x/SKILL.md\nmore"}))
+        self.assertEqual(self._view()["last_error"], {"stage": "build", "error": "skill not found: /x/SKILL.md"})
+        self._event(json.dumps({"ts": T0, "job": "001-ok", "stage": "build", "round": 1, "event": "stage_start"}))
+        self.assertIsNone(self._view()["last_error"])
+
+    def test_waiting_stage_started_from_job_json_mtime(self) -> None:
+        d = self._job(stage="needs-info")
+        os.utime(d / "job.json", (_epoch(T0), _epoch(T0)))
+        self.assertEqual(self._view()["stage_started"], T0)
 
     def test_waiting_reasons(self) -> None:
         d = self._job(stage="needs-info")
@@ -113,7 +133,7 @@ class TestBoard(unittest.TestCase):
         d = self._job(stage="review", agents={"reviewers": reviewers})
         (d / "round-1").mkdir()
         (d / "round-1" / "review-code.md").write_text("VERDICT: PASS\n\n## Summary\n- ok\n")
-        self.assertEqual(self._view()["review_status"], {"code": "PASS", "security": "running"})
+        self.assertEqual(self._view()["review_status"], {"code": "PASS", "security": "pending"})
 
     def test_roles_summary_lists_fallback_and_skill_names(self) -> None:
         rows = _board.roles_summary(self.pcfg)
@@ -145,11 +165,18 @@ class TestBoard(unittest.TestCase):
         self._event('{"job": "001-ok", "ev')
         self.assertEqual(self._view()["stage_started"], T0)
 
+    def test_serve_route_is_the_checked_path(self) -> None:
+        self.assertEqual(_board.serve_route("/./"), "/")
+        self.assertEqual(_board.serve_route("/#x"), "/")
+        self.assertEqual(_board.serve_route("/api/state?x=1"), "/api/state")
+        self.assertEqual(_board.serve_route("/state/demo/a/../b.md"), "/state/demo/b.md")
+        self.assertIsNone(_board.serve_route("/projects/demo.json#/../../state/x"))
+
     def test_serve_path_allowed(self) -> None:
         for ok in ("/", "/dashboard.html", "/api/state", "/state/demo/jobs/001/intake.md"):
             self.assertTrue(_board.serve_path_allowed(ok), ok)
         for bad in ("/projects/demo.json", "/bin/job", "/state/../projects/demo.json",
-                    "/state/%2e%2e/config.json", "/.git/config", "/README.md", "/state"):
+                    "/state/%2e%2e/config.json", "/projects/demo.json#/../../state/x", "/.git/config", "/README.md", "/state"):
             self.assertFalse(_board.serve_path_allowed(bad), bad)
 
 

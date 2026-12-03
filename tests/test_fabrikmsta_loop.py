@@ -92,6 +92,16 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(job["reviews"], {"code": "PASS"})
         self.assertGreater(job["cost_usd"], 0.0)
 
+    def test_parallel_reviewers_reach_ready(self) -> None:
+        claude = self.fx.fake_bin / "claude"
+        claude.write_text(claude.read_text().replace("SURFACES: none", "SURFACES: ui, security"))
+        self.fx.set_issue(16, title="Multi review")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = json.loads((self.fx.hub / "state" / "demo" / "jobs" / "001-multi-review" / "job.json").read_text())
+        self.assertEqual(job["stage"], "ready", res.stdout)
+        self.assertEqual(set(job["reviews"]), {"code", "ux", "ui", "security"})
+
     def test_orchestrator_falls_back_to_opus_high_when_fable_fails(self) -> None:
         real = self.fx.fake_bin / "claude-real"
         (self.fx.fake_bin / "claude").rename(real)

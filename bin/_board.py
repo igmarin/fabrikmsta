@@ -8,13 +8,14 @@ import os
 import posixpath
 import subprocess
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from _common import FabrikmstaError, first_line, jobs_dir, list_projects, load_project_config, parse_section
 
 STAGE_ROLE = {"intake": "intake", "spec": "spec", "build": "build", "approve": "approver"}
+WAITING = {"needs-info", "needs-human"}
 ALLOWED_EXACT = {"/", "/dashboard.html", "/api/state"}
 
 
@@ -61,25 +62,29 @@ def _first_line_of_section(path: Path, heading: str) -> str | None:
     return None
 
 
-def _stage_started(hub: Path, project: str, job: dict[str, Any]) -> str | None:
-    events = hub / "state" / project / "events.jsonl"
-    last: str | None = None
+def _stage_events(hub: Path, project: str, job: dict[str, Any]) -> tuple[str | None, str | None]:
+    """(ts of the last stage_start for the job's stage, detail of the last error event after it)."""
+    started: str | None = None
+    error: str | None = None
     try:
-        lines = events.read_text().splitlines()
+        lines = (hub / "state" / project / "events.jsonl").read_text().splitlines()
     except OSError:
-        return None
+        return None, None
     for line in lines:
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if (isinstance(ev, dict) and ev.get("event") == "stage_start"
-                and ev.get("job") == job["id"] and ev.get("stage") == job["stage"]):
-            last = ev.get("ts")
-    return last
+        if not isinstance(ev, dict) or ev.get("job") != job["id"] or ev.get("stage") != job["stage"]:
+            continue
+        if ev.get("event") == "stage_start":
+            started, error = ev.get("ts"), None
+        elif ev.get("event") == "error":
+            error = str(ev.get("detail") or "error")
+    return started, error
 
 
-def _last_error(job_dir: Path, job: dict[str, Any], since: str | None) -> dict[str, str] | None:
+def _last_error(job_dir: Path, job: dict[str, Any], since: str | None, event_error: str | None) -> dict[str, str] | None:
     newest: tuple[float, dict[str, str]] | None = None
     since_epoch = _epoch(since) if since else None
     for tel in job_dir.glob(f"logs/{job['stage']}*-r{job['round']}.json"):
@@ -92,7 +97,11 @@ def _last_error(job_dir: Path, job: dict[str, Any], since: str | None) -> dict[s
         err = {"stage": job["stage"], "error": data.get("error") or f"exit {data['exit_code']}"}
         if newest is None or mtime > newest[0]:
             newest = (mtime, err)
-    return newest[1] if newest else None
+    if newest:
+        return newest[1]
+    if event_error:  # failures with no failing telemetry: missing skill, bad output header, gate error, git/gh
+        return {"stage": job["stage"], "error": (event_error.strip().splitlines() or ["error"])[0]}
+    return None
 
 
 def _waiting_reason(job_dir: Path, stage: str) -> str | None:
@@ -114,7 +123,7 @@ def _review_status(job_dir: Path, job: dict[str, Any]) -> dict[str, str]:
     for reviewer in (job.get("agents") or {}).get("reviewers", {}):
         head = first_line(job_dir / f"round-{job['round']}" / f"review-{reviewer}.md") or ""
         verdict = head.partition("VERDICT:")[2].strip()
-        status[reviewer] = verdict if verdict in {"PASS", "CHANGES"} else "running"
+        status[reviewer] = verdict if verdict in {"PASS", "CHANGES"} else "pending"
     return status
 
 
@@ -123,13 +132,17 @@ def job_view(hub: Path, project: str, pcfg: dict[str, Any], job: dict[str, Any])
     job_dir = jobs_dir(hub, project) / job["id"]
     running_file = _read_json(job_dir / "running.json")
     running = bool(running_file and isinstance(running_file.get("pid"), int) and is_alive(running_file["pid"]))
-    started = running_file.get("started") if running and running_file else _stage_started(hub, project, job)
-
     stage = job["stage"]
-    if running and running_file and running_file.get("engine"):
-        engine: Any = _engine(running_file["engine"])
-    elif stage == "review":
-        engine = {r: _engine(s) for r, s in ((job.get("agents") or {}).get("reviewers") or {}).items()}
+    event_started, event_error = _stage_events(hub, project, job)
+    started = running_file.get("started") if running and running_file else event_started
+    if not started and stage in WAITING:  # no stage_start is logged for waiting stages; bin/job writes job.json on entry
+        mtime = (job_dir / "job.json").stat().st_mtime
+        started = datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if stage == "review":
+        engine: Any = {r: _engine(s) for r, s in ((job.get("agents") or {}).get("reviewers") or {}).items()}
+    elif running and running_file and running_file.get("engine"):
+        engine = _engine(running_file["engine"])
     elif stage in STAGE_ROLE:
         engine = _engine((pcfg.get("roles") or {}).get(STAGE_ROLE[stage]))
     else:
@@ -140,7 +153,7 @@ def job_view(hub: Path, project: str, pcfg: dict[str, Any], job: dict[str, Any])
         "running": running,
         "stage_started": started,
         "current_engine": engine,
-        "last_error": None if running else _last_error(job_dir, job, started),
+        "last_error": None if running else _last_error(job_dir, job, started, event_error),
         "waiting_reason": _waiting_reason(job_dir, stage),
         "review_status": _review_status(job_dir, job),
     }
@@ -199,7 +212,13 @@ def build_state(hub: Path) -> dict[str, Any]:
     return {"projects": projects}
 
 
+def serve_route(url_path: str) -> str | None:
+    """The normalized path to serve, or None if it is outside the board, the API and job state."""
+    raw = url_path.split("?", 1)[0].split("#", 1)[0]  # same order as SimpleHTTPRequestHandler.translate_path
+    path = posixpath.normpath(urllib.parse.unquote(raw))
+    return path if path in ALLOWED_EXACT or path.startswith("/state/") else None
+
+
 def serve_path_allowed(url_path: str) -> bool:
     """Only the board, the API, and job state are served; nothing else in the hub."""
-    path = posixpath.normpath(urllib.parse.unquote(url_path.split("?", 1)[0]))
-    return path in ALLOWED_EXACT or path.startswith("/state/")
+    return serve_route(url_path) is not None

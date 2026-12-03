@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -124,7 +125,8 @@ def _run_role(
         for entry in attempt_skills(spec, provider_spec):
             load_skill(entry, hub)
     for i, spec in enumerate(attempts):
-        _update_running_engine(job_dir, spec)
+        if not stage.startswith("review-"):  # reviewers run in parallel; the board shows them per reviewer
+            _update_running_engine(job_dir, spec)
         _render_prompt(hub, project, template, stage_vars, prompt_file, attempt_skills(spec, provider_spec))
         args = [
             "--project", project,
@@ -401,10 +403,10 @@ def cmd_serve(hub: Path, port: int) -> int:
             super().__init__(*args, directory=str(hub), **kwargs)
 
         def do_GET(self) -> None:
-            if not _board.serve_path_allowed(self.path):
+            route = _board.serve_route(self.path)
+            if route is None:
                 self.send_error(404)
                 return
-            route = self.path.split("?", 1)[0]
             if route == "/api/state":
                 body = json.dumps(_board.build_state(hub)).encode("utf-8")
                 self.send_response(200)
@@ -414,8 +416,7 @@ def cmd_serve(hub: Path, port: int) -> int:
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if route == "/":
-                self.path = "/dashboard.html"
+            self.path = "/dashboard.html" if route == "/" else urllib.parse.quote(route)  # serve exactly what was checked
             super().do_GET()
 
         def log_message(self, *args: Any) -> None:

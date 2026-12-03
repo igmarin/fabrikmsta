@@ -191,7 +191,7 @@ Each card's status line tells you whether work is happening:
 - **idle · run fabrikmsta run to continue** (grey): nothing is running and nothing failed, for example after you pressed Ctrl-C.
 - In **Needs you**: why the job is waiting (the intake question, the approver's reason, or the build blocker) and for how long.
 
-The engine line shows the engine of the current role; in Review, one chip per reviewer: ✓ pass, ✗ changes, … not finished. Click a card to read the job's files. The roles panel above the board lists each role's engine, fallbacks and skills, and the project's `concurrency` with how many jobs are running.
+The engine line shows the engine of the current role; in Review, one chip per reviewer: ✓ pass, ✗ changes, … still reviewing, – no verdict (the run stopped first). Click a card to read the job's files. The roles panel above the board lists each role's engine, fallbacks and skills, and the project's `concurrency` with how many jobs are running.
 
 The server binds to `127.0.0.1` and serves only the board, `/api/state`, and files under `state/`.
 
