@@ -11,6 +11,7 @@ import shutil
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import REAL_HUB, HubFixture
 
@@ -58,7 +59,7 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(argv_c[argv_c.index("--permission-mode") + 1], "default")
 
         argv_x, _, _ = self.mod.build_invocation(
-            "codex", "gpt-5-codex", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last
+            "codex", "gpt-6.1-terra", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last
         )
         self.assertEqual(argv_x[:5], ["codex", "exec", "-C", str(self.fx.repo), "-s"])
         self.assertIn("workspace-write", argv_x)
@@ -74,6 +75,42 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(env_m["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8101")
         self.assertEqual(env_m["ANTHROPIC_API_KEY"], "local")
 
+    def test_claude_workers_skip_user_config_and_parent_session_env(self) -> None:
+        gcfg = json.loads((REAL_HUB / "config.json").read_text())
+        parent = {
+            "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "abc", "CLAUDE_EFFORT": "high",
+            "CLAUDE_CODE_MESSAGING_TOKEN": "secret", "CLAUDE_CONFIG_DIR": "/cfg", "CLAUDE_CODE_OAUTH_TOKEN": "tok",
+        }
+        with mock.patch.dict(os.environ, parent):
+            argv, env, _ = self.mod.build_invocation(
+                "claude", "fable", "read-only", "hi", self.fx.repo, self.job_dir, self.job_dir / "o.md", gcfg, self.job_dir / "l"
+            )
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project,local")
+        for k in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_EFFORT", "CLAUDE_CODE_MESSAGING_TOKEN"):
+            self.assertNotIn(k, env)
+        # auth location and unattended token must survive
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], "/cfg")
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "tok")
+
+    def test_extract_error_claude_uses_result_when_is_error(self) -> None:
+        out = json.dumps({"is_error": True, "result": "Fable 5.2 requires usage credits. Switch to another model."})
+        self.assertEqual(self.mod._extract_error("claude", out, "", 1),
+                         "Fable 5.2 requires usage credits. Switch to another model.")
+
+    def test_extract_error_codex_uses_last_error_event(self) -> None:
+        out = "\n".join([
+            json.dumps({"type": "thread.started"}),
+            json.dumps({"type": "error", "message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."}),
+            json.dumps({"type": "turn.failed", "error": {"message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."}}),
+        ])
+        self.assertEqual(self.mod._extract_error("codex", out, "rmcp noise\n", 1),
+                         "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.")
+
+    def test_extract_error_falls_back_to_last_stderr_line_then_exit_code(self) -> None:
+        self.assertEqual(self.mod._extract_error("claude", "not json", "warn\nboom: disk full\n", 2), "boom: disk full")
+        self.assertEqual(self.mod._extract_error("codex", "", "", 3), "exit 3")
+        self.assertIsNone(self.mod._extract_error("claude", "", "", 0))
+
     def test_build_invocation_passes_effort(self) -> None:
         gcfg = json.loads((REAL_HUB / "config.json").read_text())
         out = self.job_dir / "intake.md"
@@ -83,7 +120,7 @@ class TestRunAgent(unittest.TestCase):
         )
         self.assertEqual(argv_c[argv_c.index("--effort") + 1], "medium")
         argv_x, _, _ = self.mod.build_invocation(
-            "codex", "gpt-5-codex", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last, effort="high"
+            "codex", "gpt-6.1-terra", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last, effort="high"
         )
         self.assertIn("model_reasoning_effort=high", argv_x)
         argv_n, _, _ = self.mod.build_invocation(
@@ -126,6 +163,7 @@ class TestRunAgent(unittest.TestCase):
         tel1 = json.loads((self.job_dir / "logs" / "spec-r0.json").read_text())
         self.assertEqual(tel1["tokens"]["input"], 100)
         self.assertEqual(tel1["effort"], "high")
+        self.assertIsNone(tel1["error"])
 
         rev_out = self.job_dir / "round-1" / "review-code.md"
         res2 = self.fx.run_bin(
@@ -134,7 +172,7 @@ class TestRunAgent(unittest.TestCase):
             "--job", self.job_id,
             "--stage", "review-code",
             "--provider", "codex",
-            "--model", "gpt-5-codex",
+            "--model", "gpt-6.1-terra",
             "--mode", "read-only",
             "--prompt-file", str(prompt_file),
             "--output-file", str(rev_out),

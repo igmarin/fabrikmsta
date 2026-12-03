@@ -3,188 +3,242 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>fabrikmsta — Software Factory Board</title>
+  <title>fabrikmsta board</title>
   <style>
     :root {
       color-scheme: dark;
-      --bg: #0e1116;
-      --card: #161b22;
-      --border: #30363d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --pass: #2ea043;
-      --warn: #d29922;
-      --fail: #f85149;
-      --accent: #58a6ff;
+      --bg: #0d1117; --card: #161b22; --border: #30363d; --chip: #21262d;
+      --text: #e6edf3; --muted: #8b949e; --run: #3fb950; --err: #f85149;
     }
-    body {
-      margin: 0;
-      padding: 24px;
-      background: var(--bg);
-      color: var(--text);
-      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 20px;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-    h1 { margin: 0; font-size: 20px; }
-    select, button {
-      background: var(--card);
-      color: var(--text);
-      border: 1px solid var(--border);
-      padding: 6px 10px;
-      border-radius: 6px;
-      font-size: 13px;
-    }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-      gap: 14px;
-    }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 14px;
-      cursor: pointer;
-    }
-    .card:hover { border-color: var(--accent); }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .badge {
-      font-size: 11px;
-      padding: 2px 7px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      text-transform: uppercase;
-    }
-    .stage-ready, .stage-merged { border-color: var(--pass); color: #7ee787; }
-    .stage-needs-human, .stage-needs-info { border-color: var(--warn); color: #f2cc60; }
-    .stage-rejected { border-color: var(--fail); color: #ffa198; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 20px 24px; background: var(--bg); color: var(--text);
+           font: 14px/1.4 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+    h1 { margin: 0; font-size: 18px; letter-spacing: .3px; }
     .muted { color: var(--muted); font-size: 12px; }
-    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-    .chip { font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #21262d; }
-    dialog {
-      width: min(860px, 92vw);
-      max-height: 85vh;
-      background: var(--card);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 18px;
-    }
-    pre {
-      background: var(--bg);
-      padding: 12px;
-      border-radius: 6px;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      font-size: 12px;
-    }
+    select, button { background: var(--card); color: var(--text); border: 1px solid var(--border);
+                     padding: 5px 10px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+    #summary b { color: var(--text); font-weight: 600; }
+
+    details.roles { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; }
+    details.roles summary { cursor: pointer; font-size: 13px; }
+    .roles table { border-collapse: collapse; margin-top: 8px; font-size: 12px; width: 100%; }
+    .roles td { padding: 3px 14px 3px 0; vertical-align: top; white-space: nowrap; }
+    .roles td.role { color: var(--muted); }
+    .roles td.skills { white-space: normal; }
+
+    .board { display: grid; grid-template-columns: repeat(9, minmax(150px, 1fr)); gap: 10px;
+             overflow-x: auto; padding-bottom: 8px; align-items: start; }
+    .col { background: #10151c; border: 1px solid #21262d; border-radius: 8px; padding: 8px; min-height: 120px; }
+    .col h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+    .col h2 .count { margin-left: auto; color: var(--muted); font-weight: 400; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+    .empty { color: #484f58; font-size: 12px; text-align: center; padding: 18px 0; }
+
+    .card { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--c);
+            border-radius: 6px; padding: 8px 9px; margin-bottom: 8px; cursor: pointer; font-size: 12px; }
+    .card:hover { border-color: #8b949e; border-left-color: var(--c); }
+    .card .title { font-size: 13px; font-weight: 600; margin-bottom: 4px; overflow-wrap: anywhere; }
+    .card .proj { color: var(--muted); font-size: 11px; }
+    .tag { font-size: 10px; text-transform: uppercase; color: var(--c); letter-spacing: .4px; }
+    .line { margin-top: 4px; }
+    .state { display: flex; align-items: center; gap: 6px; }
+    .running { color: var(--run); }
+    .stopped { color: var(--err); }
+    .err { color: #ffa198; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .idle { color: var(--muted); }
+    .wait { color: #ffa198; overflow-wrap: anywhere; }
+    .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--run); flex: none;
+             animation: pulse 1.4s ease-in-out infinite; }
+    @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(63,185,80,.7); } 50% { box-shadow: 0 0 0 5px rgba(63,185,80,0); } }
+    .engine { color: #c9d1d9; }
+    .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+    .chip { background: var(--chip); border-radius: 4px; padding: 1px 6px; font-size: 11px; }
+    .foot { color: var(--muted); font-size: 11px; margin-top: 6px; }
+
+    dialog { width: min(880px, 92vw); max-height: 85vh; background: var(--card); color: var(--text);
+             border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+    dialog::backdrop { background: rgba(0,0,0,.6); }
+    pre { background: var(--bg); padding: 10px; border-radius: 6px; white-space: pre-wrap; font-size: 12px; }
   </style>
 </head>
 <body>
   <header>
     <div>
       <h1>fabrikmsta</h1>
-      <div class="muted" id="summary">Loading...</div>
+      <div class="muted" id="summary">Loading…</div>
     </div>
-    <div class="row">
-      <select id="projectFilter"><option value="all">All projects</option></select>
-      <button onclick="loadState()">Refresh</button>
-    </div>
+    <select id="projectFilter"><option value="all">All projects</option></select>
   </header>
 
-  <main class="grid" id="board"></main>
+  <div id="roles"></div>
+  <main class="board" id="board"></main>
 
   <dialog id="modal">
-    <div class="row" style="margin-bottom: 12px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
       <strong id="modalTitle"></strong>
-      <button onclick="document.getElementById('modal').close()">Close</button>
+      <button id="modalClose">Close</button>
     </div>
     <div id="modalBody"></div>
   </dialog>
 
   <script>
+    const COLUMNS = [
+      { name: 'Intake',         stages: ['intake'],                   color: '#a371f7' },
+      { name: 'Spec',           stages: ['spec'],                     color: '#58a6ff' },
+      { name: 'Build',          stages: ['build'],                    color: '#f0883e' },
+      { name: 'Gate',           stages: ['gate'],                     color: '#d29922' },
+      { name: 'Review',         stages: ['review'],                   color: '#39c5cf' },
+      { name: 'Approve',        stages: ['approve', 'merging'],       color: '#db61a2' },
+      { name: 'Needs you',      stages: ['needs-info', 'needs-human'], color: '#f85149' },
+      { name: 'Ready to merge', stages: ['ready'],                    color: '#3fb950' },
+      { name: 'Done',           stages: ['merged', 'rejected'],       color: '#8b949e' },
+    ];
+    const WORKING = ['intake', 'spec', 'build', 'gate', 'review', 'approve', 'merging'];
+    const WAITING = ['needs-info', 'needs-human'];
+    const VERDICT = { PASS: '✓', CHANGES: '✗' };
     let STATE = { projects: {} };
 
-    async function loadState() {
-      const res = await fetch('/api/state');
-      STATE = await res.json();
-      const sel = document.getElementById('projectFilter');
-      const prev = sel.value;
-      const names = Object.keys(STATE.projects).sort();
-      sel.innerHTML = '<option value="all">All projects</option>' +
-        names.map(n => `<option value="${n}">${n}</option>`).join('');
-      if (names.includes(prev)) sel.value = prev;
-      render();
+    function esc(v) {
+      return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function since(ts) {
+      if (!ts) return '';
+      const s = Math.max(0, Math.floor((Date.now() - Date.parse(ts)) / 1000));
+      if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
+      if (s < 86400) return `${Math.floor(s / 3600)}h${String(Math.floor(s / 60) % 60).padStart(2, '0')}m`;
+      return `${Math.floor(s / 86400)}d${Math.floor(s / 3600) % 24}h`;
+    }
+    const timer = ts => `<span class="since" data-since="${esc(ts)}">${esc(since(ts))}</span>`;
+
+    function engineText(e) {
+      return e ? [e.provider, e.model, e.effort].filter(Boolean).join(' · ') : '';
+    }
+
+    function stateLine(j) {
+      if (j.running) return `<div class="line state running"><span class="pulse"></span>running ${timer(j.stage_started)}</div>`;
+      if (j.last_error) return `<div class="line stopped">stopped: ${esc(j.last_error.stage)} failed</div>
+                                <div class="err" title="${esc(j.last_error.error)}">${esc(j.last_error.error)}</div>`;
+      if (WAITING.includes(j.stage)) return `<div class="line wait">${esc(j.waiting_reason || j.stage)}</div>
+                                <div class="muted">waiting ${timer(j.stage_started)}</div>`;
+      if (WORKING.includes(j.stage)) return `<div class="line idle">idle · run <code>fabrikmsta run</code> to continue</div>`;
+      return '';
+    }
+
+    function engineLine(j) {
+      if (j.stage === 'review' && j.current_engine && !j.current_engine.provider) {
+        const chips = Object.entries(j.current_engine).map(([r, e]) =>
+          `<span class="chip" title="${esc(engineText(e))}">${esc(r)} ${esc(VERDICT[(j.review_status || {})[r]] || (j.running ? '…' : '–'))}</span>`);
+        return `<div class="chips">${chips.join('')}</div>`;
+      }
+      if (j.stage === 'gate') return '<div class="line engine">checks script</div>';
+      return j.current_engine ? `<div class="line engine">${esc(engineText(j.current_engine))}</div>` : '';
+    }
+
+    function card(proj, j, col, showProj) {
+      const pr = j.pr ? `PR #${esc(j.pr)}` : 'no PR yet';
+      const tag = col.stages.length > 1 ? `<div class="tag">${esc(j.stage)}</div>` : '';
+      return `<div class="card" style="--c:${col.color}" data-proj="${esc(proj)}" data-job="${esc(j.id)}">
+        ${tag}
+        <div class="title">#${esc(j.issue)} ${esc(j.title)}</div>
+        ${showProj ? `<div class="proj">${esc(proj)}</div>` : ''}
+        ${stateLine(j)}
+        ${engineLine(j)}
+        <div class="foot">round ${esc(j.round)}/${esc(j.round_limit)} · ${pr} · $${Number(j.cost_usd || 0).toFixed(2)}</div>
+      </div>`;
+    }
+
+    function rolesPanel(proj, p) {
+      if (p.error) return `<details class="roles" open><summary>${esc(proj)} · config error</summary><div class="err">${esc(p.error)}</div></details>`;
+      const rows = (p.roles || []).map(r => `<tr>
+        <td class="role">${esc(r.role)}</td>
+        <td>${esc(engineText(r))}</td>
+        <td class="muted">${r.fallback && r.fallback.length ? '→ fallback ' + esc(r.fallback.join(', ')) : ''}</td>
+        <td class="skills muted">skills: ${r.skills && r.skills.length ? esc(r.skills.join(', ')) : '—'}</td></tr>`).join('');
+      const key = `roles-open:${proj}`;
+      return `<details class="roles" data-key="${esc(key)}" ${localStorage.getItem(key) === '1' ? 'open' : ''}>
+        <summary><b>${esc(proj)}</b> roles · concurrency ${esc(p.concurrency)} · ${esc(p.running_count)} running</summary>
+        <table>${rows}</table></details>`;
     }
 
     function render() {
       const filter = document.getElementById('projectFilter').value;
-      const board = document.getElementById('board');
-      const cards = [];
-      let total = 0, cost = 0;
-
-      for (const [proj, jobs] of Object.entries(STATE.projects)) {
-        if (filter !== 'all' && filter !== proj) continue;
-        for (const j of jobs) {
-          total += 1;
+      const projects = Object.entries(STATE.projects).filter(([n]) => filter === 'all' || filter === n);
+      const buckets = COLUMNS.map(() => []);
+      const counts = { running: 0, working: 0, waiting: 0, ready: 0, done: 0 };
+      let cost = 0;
+      for (const [proj, p] of projects) {
+        for (const j of p.jobs || []) {
+          const i = COLUMNS.findIndex(c => c.stages.includes(j.stage));
+          if (i < 0) continue;
+          buckets[i].push(card(proj, j, COLUMNS[i], filter === 'all' && projects.length > 1));
           cost += Number(j.cost_usd || 0);
-          const reviews = Object.entries(j.reviews || {})
-            .map(([r, v]) => `<span class="chip">${r}: ${v}</span>`).join('');
-          cards.push(`
-            <div class="card" onclick='openJob(${JSON.stringify(proj)}, ${JSON.stringify(j)})'>
-              <div class="row">
-                <strong>${proj} / ${j.id}</strong>
-                <span class="badge stage-${j.stage}">${j.stage}</span>
-              </div>
-              <div style="margin: 6px 0;">#${j.issue} ${j.title}</div>
-              <div class="muted">
-                round ${j.round}/${j.round_limit}
-                · ${j.pr ? `PR #${j.pr}` : 'no PR'}
-                · $${Number(j.cost_usd || 0).toFixed(2)}
-              </div>
-              <div class="chips">
-                ${j.intake ? `<span class="chip">risk: ${j.intake.risk || '?'}</span>` : ''}
-                ${j.gate ? `<span class="chip">gate: ${j.gate}</span>` : ''}
-                ${reviews}
-              </div>
-            </div>
-          `);
+          if (j.running) counts.running++;
+          if (WORKING.includes(j.stage)) counts.working++;
+          else if (WAITING.includes(j.stage)) counts.waiting++;
+          else if (j.stage === 'ready') counts.ready++;
+          else counts.done++;
         }
       }
-      document.getElementById('summary').textContent = `${total} job(s) · $${cost.toFixed(2)} tracked`;
-      board.innerHTML = cards.join('') || '<div class="muted">No jobs recorded yet.</div>';
+      document.getElementById('summary').innerHTML =
+        `<b>${counts.running}</b> running · <b>${counts.working}</b> in progress · <b>${counts.waiting}</b> need you · ` +
+        `<b>${counts.ready}</b> ready · <b>${counts.done}</b> done · $${cost.toFixed(2)} tracked`;
+      document.getElementById('roles').innerHTML = projects.map(([n, p]) => rolesPanel(n, p)).join('');
+      document.getElementById('board').innerHTML = COLUMNS.map((c, i) => `<section class="col">
+        <h2><span class="dot" style="background:${c.color}"></span>${esc(c.name)}<span class="count">${buckets[i].length}</span></h2>
+        ${buckets[i].join('') || '<div class="empty">nothing here</div>'}</section>`).join('');
     }
 
-    async function openJob(proj, j) {
-      const modal = document.getElementById('modal');
+    async function loadState() {
+      try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        STATE = await res.json();
+      } catch (e) {
+        document.getElementById('summary').textContent = 'Cannot reach fabrikmsta serve. Retrying…';
+        return;
+      }
+      const sel = document.getElementById('projectFilter');
+      const names = Object.keys(STATE.projects).sort();
+      const have = [...sel.options].slice(1).map(o => o.value);
+      if (names.join('\n') !== have.join('\n')) {
+        const prev = sel.value;
+        sel.innerHTML = '<option value="all">All projects</option>' + names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+        sel.value = names.includes(prev) ? prev : 'all';
+      }
+      render();
+    }
+
+    async function openJob(proj, id) {
+      const j = (STATE.projects[proj]?.jobs || []).find(x => x.id === id);
+      if (!j) return;
       document.getElementById('modalTitle').textContent = `${proj} / ${j.id} (#${j.issue})`;
       const files = ['intake.md', 'spec.md', 'build.md', 'decision.md'];
       if (j.round > 0) {
         files.push(`round-${j.round}/checks.md`);
-        for (const r of Object.keys(j.reviews || {})) {
-          files.push(`round-${j.round}/review-${r}.md`);
-        }
+        for (const r of Object.keys(j.review_status || {})) files.push(`round-${j.round}/review-${r}.md`);
       }
+      const base = `/state/${encodeURIComponent(proj)}/jobs/${encodeURIComponent(j.id)}/`;
       const chunks = [];
       for (const f of files) {
-        const resp = await fetch(`/state/${proj}/jobs/${j.id}/${f}`);
-        if (resp.ok) {
-          const txt = await resp.text();
-          chunks.push(`<h4>${f}</h4><pre>${txt.replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))}</pre>`);
-        }
+        const resp = await fetch(base + f);
+        if (resp.ok) chunks.push(`<h4>${esc(f)}</h4><pre>${esc(await resp.text())}</pre>`);
       }
       document.getElementById('modalBody').innerHTML = chunks.join('') || '<p class="muted">No artifacts yet.</p>';
-      modal.showModal();
+      document.getElementById('modal').showModal();
     }
 
+    document.getElementById('board').addEventListener('click', e => {
+      const c = e.target.closest('.card');
+      if (c) openJob(c.dataset.proj, c.dataset.job);
+    });
+    document.getElementById('roles').addEventListener('toggle', e => {
+      if (e.target.dataset.key) localStorage.setItem(e.target.dataset.key, e.target.open ? '1' : '0');
+    }, true);
+    document.getElementById('modalClose').addEventListener('click', () => document.getElementById('modal').close());
     document.getElementById('projectFilter').addEventListener('change', render);
+    setInterval(() => document.querySelectorAll('.since').forEach(el => { el.textContent = since(el.dataset.since); }), 1000);
+    setInterval(loadState, 3000);
     loadState();
   </script>
 </body>

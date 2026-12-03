@@ -1,0 +1,96 @@
+{
+  "name": "rs-nightshift",
+  "repo_path": "/Users/igmarin/Developer/Personal/rs-nightshift",
+  "base_branch": "main",
+  "merge_method": "squash",
+  "auto_merge": false,
+  "concurrency": 3,
+  "max_rounds": 3,
+  "worktree_mode": "hub",
+  "protected_paths": [
+    ".github/**"
+  ],
+  "roles": {
+    "intake": {
+      "provider": "claude",
+      "model": "fable",
+      "effort": "medium",
+      "fallback": [
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "high"
+        }
+      ]
+    },
+    "spec": {
+      "provider": "claude",
+      "model": "sonnet"
+    },
+    "build": {
+      "provider": "codex",
+      "model": "gpt-6.1-terra",
+      "effort": "medium",
+      "skills": [
+        "~/.agents/skills/rust-best-practices"
+      ]
+    },
+    "approver": {
+      "provider": "claude",
+      "model": "fable",
+      "effort": "medium",
+      "fallback": [
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "high"
+        }
+      ]
+    }
+  },
+  "routing": {
+    "low": {
+      "code": {
+        "provider": "rapid-mlx",
+        "model": "qwen3.6-35b-4bit"
+      }
+    },
+    "medium": {
+      "code": {
+        "provider": "codex",
+        "model": "gpt-6.1-terra",
+        "effort": "medium"
+      }
+    },
+    "high": {
+      "code": {
+        "provider": "claude",
+        "model": "opus",
+        "skills": [
+          "~/.agents/skills/rust-review"
+        ]
+      }
+    }
+  },
+  "surface_reviewers": {
+    "ui": {
+      "ux": {
+        "provider": "claude",
+        "model": "sonnet"
+      },
+      "ui": {
+        "provider": "rapid-mlx",
+        "model": "gemma-4-31b-4bit"
+      }
+    },
+    "security": {
+      "security": {
+        "provider": "claude",
+        "model": "opus",
+        "skills": [
+          "~/.agents/skills/rust-review"
+        ]
+      }
+    }
+  }
+}

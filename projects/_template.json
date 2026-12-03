@@ -29,7 +29,8 @@
     },
     "build": {
       "provider": "codex",
-      "model": "gpt-5-codex"
+      "model": "gpt-6.1-terra",
+      "effort": "medium"
     },
     "approver": {
       "provider": "claude",
@@ -54,7 +55,8 @@
     "medium": {
       "code": {
         "provider": "codex",
-        "model": "gpt-5-codex"
+        "model": "gpt-6.1-terra",
+        "effort": "medium"
       }
     },
     "high": {

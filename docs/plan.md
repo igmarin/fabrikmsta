@@ -21,7 +21,7 @@ Build a central, MIT-licensed **software factory** (`fabrikmsta`) in `/Users/igm
 │ Operator Interface                                                        │
 │   • Fable 5.2 (/fabrikmsta skill in Claude Code)                          │
 │   • CLI (fabrikmsta run / status / doctor / init / feedback / reject)     │
-│   • Local Dashboard (dashboard.html via python3 -m http.server)           │
+│   • Local board (fabrikmsta serve: dashboard.html polls /api/state)       │
 └───────────────────────────────┬───────────────────────────────────────────┘
                                 │
                                 ▼
@@ -73,12 +73,15 @@ Build a central, MIT-licensed **software factory** (`fabrikmsta`) in `/Users/igm
 │   ├── gate                     # Runs project checks.sh + protected_paths diff guard
 │   ├── route                    # Resolves risk + surfaces → job agents config
 │   ├── run-agent                # Multi-provider execution adapter + telemetry
-│   └── doctor                   # Verifies gh, claude, codex, rapid-mlx ports/models
+│   ├── doctor                   # Verifies gh, the engines in use, and project skill files
+│   ├── _common.py               # Shared helpers (config, paths, section parsing, FabrikmstaError)
+│   ├── _skills.py               # Per-role skill loading and prompt injection (§7.3)
+│   └── _board.py                # /api/state payload and serve allowlist (§7.2)
 ├── .claude/
 │   └── skills/
 │       └── fabrikmsta/
 │           └── SKILL.md         # Fable 5.2 conversational orchestrator
-├── dashboard.html               # Multi-project job board
+├── dashboard.html               # Kanban board served by `fabrikmsta serve` (§7)
 ├── state/                       # Runtime only (gitignored): state/<project>/jobs/<job-id>/
 ├── worktrees/                   # Runtime only (gitignored): worktrees/<project>/<job-id>/
 └── tests/
@@ -144,13 +147,13 @@ Each project explicitly defines how roles map to engines and models:
     "intake":   { "provider": "claude", "model": "fable", "effort": "medium",
                   "fallback": [{ "provider": "claude", "model": "opus", "effort": "high" }] },
     "spec":     { "provider": "claude", "model": "sonnet" },
-    "build":    { "provider": "codex",  "model": "gpt-5-codex" },
+    "build":    { "provider": "codex",  "model": "gpt-6.1-terra" },
     "approver": { "provider": "claude", "model": "fable", "effort": "medium",
                   "fallback": [{ "provider": "claude", "model": "opus", "effort": "high" }] }
   },
   "routing": {
     "low":    { "code": { "provider": "rapid-mlx", "model": "qwen3.6-35b-4bit" } },
-    "medium": { "code": { "provider": "codex",     "model": "gpt-5-codex" } },
+    "medium": { "code": { "provider": "codex",     "model": "gpt-6.1-terra" } },
     "high":   { "code": { "provider": "claude",    "model": "opus" } }
   },
   "surface_reviewers": {
@@ -205,18 +208,63 @@ Every stage invocation passes: `--project`, `--job`, `--stage`, `--provider`, `-
 
 | Provider | Execution Mode | Verified Command / Transport |
 | :--- | :--- | :--- |
-| **`claude`** | `read-only` | `claude -p --model <m> --output-format json --permission-mode default --allowedTools "Read,Grep,Glob,Edit(/<job_dir>/**),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)" --add-dir <job_dir> [--effort <e>] -- <prompt>` (`--` is required: `--add-dir` is variadic) |
-| **`claude`** | `workspace-write` | `claude -p --model <m> --output-format json --permission-mode auto --allowedTools "Read,Edit,Write,Bash,Grep,Glob" --add-dir <job_dir> [--effort <e>] -- <prompt>` |
+| **`claude`** | `read-only` | `claude -p --model <m> --output-format json --setting-sources project,local --permission-mode default --allowedTools "Read,Grep,Glob,Edit(/<job_dir>/**),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)" --add-dir <job_dir> [--effort <e>] -- <prompt>` (`--` is required: `--add-dir` is variadic) |
+| **`claude`** | `workspace-write` | `claude -p --model <m> --output-format json --setting-sources project,local --permission-mode auto --allowedTools "Read,Edit,Write,Bash,Grep,Glob" --add-dir <job_dir> [--effort <e>] -- <prompt>` |
 | **`codex`** | `read-only` | `codex exec -C <worktree> -s read-only -m <m> --json -o <out> --add-dir <job_dir>` |
 | **`codex`** | `workspace-write` | `codex exec -C <worktree> -s workspace-write -m <m> --json -o <last_msg> --add-dir <job_dir>` |
 | **`rapid-mlx`** | `workspace-write` | `ANTHROPIC_BASE_URL=http://127.0.0.1:<port> ANTHROPIC_API_KEY=local claude -p --model <m> --output-format json ...` (leverages `rapid-mlx`'s native Anthropic-compatible endpoint for full local tool-calling) |
 | **`rapid-mlx`** | `read-only` | `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` via `claude -p` for repo-browsing reviews, or direct HTTP `POST /v1/chat/completions` when bundled context suffices |
 
-**Telemetry**: Every run writes `state/<project>/jobs/<job-id>/logs/<stage>-r<round>.json` capturing `provider`, `model`, `duration_ms`, `exit_code`, `tokens` (when reported), and normalized `cost_usd` (0.0 for local `rapid-mlx` and subscription plans if flagged, or API-equivalent estimate).
+**Telemetry**: Every run writes `state/<project>/jobs/<job-id>/logs/<stage>-r<round>.json` capturing `provider`, `model`, `effort`, `duration_ms`, `exit_code`, `error` (one line: the claude/rapid-mlx JSON `result` when `is_error`, else the last codex `error` / `turn.failed` message, else the last stderr line, else `exit <code>`), `tokens` (when reported), and normalized `cost_usd` (0.0 for local `rapid-mlx` and subscription plans if flagged, or API-equivalent estimate).
 
 ---
 
-## 7. Phased Implementation Roadmap
+## 7. Board, Liveness & Skills
+
+### 7.1 Liveness (`running.json`)
+
+`bin/fabrikmsta` `drive_job` writes `state/<project>/jobs/<job-id>/running.json` when it starts a stage: `{"pid", "stage", "round", "started", "engine"}`. `_run_role` updates `engine` (`{provider, model, effort}`) before each attempt (not for reviewers, which run in parallel), so after a fallback it names the engine that is actually running. The file is written atomically (temp file + rename) and removed in a `finally` when the stage ends, including on error. It is not part of `job.json`, so `bin/job` stays its only writer.
+
+A job counts as running only if `running.json` parses, its `pid` is alive (`os.kill(pid, 0)`), and that pid's command line contains `fabrikmsta` (guards against pid reuse). A stale file left by a killed process reads as idle.
+
+`drive_job` also logs `{"event": "error", "detail": ...}` to `events.jsonl` when a stage raises, in both `run --issue` and queue-drain modes.
+
+### 7.2 `/api/state` (built by `bin/_board.py`)
+
+Per project: `concurrency`, `running_count`, `roles` (one row per role, per routing risk `review:<risk>`, and per surface reviewer `<surface>→<reviewer>`, each with `provider`, `model`, `effort`, `fallback` models and `skills` names), `jobs`.
+
+Per job, `job.json` plus:
+
+| Field | Source |
+| :--- | :--- |
+| `running` | `running.json` + live pid check (§7.1) |
+| `stage_started` | `running.json.started`, else the last `stage_start` event for the job's stage in `events.jsonl`; for `needs-info` / `needs-human` (no `stage_start` is logged), the `job.json` mtime |
+| `current_engine` | for `review`, one entry per reviewer in `job.agents.reviewers`; else the running engine, else the configured role for the stage |
+| `last_error` | newest `logs/<stage>*-r<round>.json` with non-zero `exit_code` and mtime after `stage_started`: `{stage, error}`; else the first line of the last `error` event after the last `stage_start` (missing skill, bad output header, gate or git/gh failure); `null` while running |
+| `waiting_reason` | `needs-info`: first line of `## Questions` in `intake.md`; `needs-human`: `## For the Human`, else `## Why` in `decision.md`, else for a BLOCKED build `## Blocked`, else `## Summary` in `build.md` |
+| `review_status` | per reviewer: `PASS` / `CHANGES` from the first line of `round-<n>/review-<r>.md`, else `pending` |
+
+Job folders without a readable `job.json` are skipped.
+
+`fabrikmsta serve` binds to `127.0.0.1` and serves only `/` (the board), `/dashboard.html`, `/api/state`, and paths under `/state/`. The path is checked after dropping the query and fragment, URL-decoding and normalizing (so `/state/../projects/...` is refused), and the server then serves that normalized path, never the raw one. Everything else is 404.
+
+### 7.3 Per-role skills (`bin/_skills.py`)
+
+Any engine spec (role, routing reviewer, surface reviewer, fallback) may set `"skills": ["<path>", ...]`. An entry is a `SKILL.md` file or a directory containing one; `~` is expanded and relative paths resolve against the hub. For each attempt, `_render_prompt` appends to the role prompt:
+
+```markdown
+Apply the guidance below where it fits this task. The role instructions and output format above take precedence.
+
+## Skill: <frontmatter name, else directory name>
+
+<SKILL.md body without frontmatter>
+```
+
+The intro line keeps a skill's own report format from replacing the `VERDICT:` / `DECISION:` first lines the state machine parses. A fallback uses its own `skills` if set, else inherits the primary's; the prompt is rendered once per attempt. Every attempt's skills are loaded before the first model call, so a missing file fails the stage with `skill not found: <path>` without spending a run. `fabrikmsta doctor` reports missing skill files per project as `[fail]`. Only `SKILL.md` is injected (no references or scripts). Avoid skills on small local models: a 10 to 30 KB skill crowds their context.
+
+---
+
+## 8. Phased Implementation Roadmap
 
 ### Phase 1 — Spine & Tests (Core Correctness)
 - Initialize git repo, `.gitignore`, `LICENSE` (MIT), `config.json`, `projects/_template.*`.
@@ -234,7 +282,7 @@ Every stage invocation passes: `--project`, `--job`, `--stage`, `--provider`, `-
 ### Phase 3 — Orchestrator, Fable Skill & Dashboard
 - Implement `bin/fabrikmsta` (`run`, `status`, `init`, `doctor`, `feedback`, `reject`, `serve`) with `ThreadPoolExecutor` concurrency + parallel reviewer fan-out + crash-safe resume.
 - Create `.claude/skills/fabrikmsta/SKILL.md` so Fable 5.2 (`claude --model fable`) acts as the interactive orchestrator and control plane.
-- Build `dashboard.html` reading `state/*/jobs/*/job.json` with project filtering, stage chips, provider/model badges, and artifact viewer.
+- Build `dashboard.html`: a nine-column kanban (see §7) polling `/api/state`, with project filter, live status per card, roles panel, and artifact viewer.
 - Symlink `~/.local/bin/fabrikmsta` → `/Users/igmarin/Developer/Personal/fabrikmsta/bin/fabrikmsta`.
 
 ### Phase 4 — Pilot Repo Verification
@@ -244,7 +292,7 @@ Every stage invocation passes: `--project`, `--job`, `--stage`, `--provider`, `-
 
 ---
 
-## 8. Verification Checklist (Before Declaring Done)
+## 9. Verification Checklist (Before Declaring Done)
 
 1. `python3 -m unittest discover -s tests -v` passes 100% with zero skipped assertions.
 2. `fabrikmsta doctor` exits `0` confirming `gh`, `claude`, `codex`, and `rapid-mlx` readiness.

@@ -22,6 +22,23 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import FabrikmstaError, hub_root, jobs_dir, load_global_config
 
+# Set by a parent Claude Code session (e.g. when jobs run via /fabrikmsta). Workers must
+# start as fresh sessions, not as children inheriting its id, effort, or messaging token.
+# CLAUDE_CONFIG_DIR and CLAUDE_CODE_OAUTH_TOKEN are deliberately kept: they carry auth.
+PARENT_SESSION_VARS = (
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+)
+
 
 def probe_rapid_mlx(gcfg: dict[str, Any], desired_model: str) -> str:
     """Return the active rapid-mlx base URL (without /v1) that serves models."""
@@ -65,6 +82,8 @@ def build_invocation(
     env = os.environ.copy()
     if provider in {"claude", "rapid-mlx"}:
         cmd_bin = gcfg.get("providers", {}).get("claude", {}).get("cmd", "claude")
+        for var in PARENT_SESSION_VARS:
+            env.pop(var, None)
         if mode == "read-only":
             # Writes only inside the job dir (where every output file lives); git inspection only.
             git_ro = ",".join(f"Bash(git {c}:*)" for c in ("diff", "log", "show", "status"))
@@ -84,6 +103,8 @@ def build_invocation(
             model,
             "--output-format",
             "json",
+            "--setting-sources",  # skip the operator's ~/.claude (CLAUDE.md, hooks, plugins)
+            "project,local",
             "--permission-mode",
             perm,
             "--allowedTools",
@@ -161,6 +182,36 @@ def _extract_result_text(provider: str, stdout: str, last_msg_file: Path) -> tup
     return text, tokens, cost
 
 
+def _extract_error(provider: str, stdout: str, stderr: str, returncode: int) -> str | None:
+    """One-line cause of a failed agent run, taken from the provider's own output."""
+    if returncode == 0:
+        return None
+    msg: str | None = None
+    if provider in {"claude", "rapid-mlx"}:
+        try:
+            payload = json.loads(stdout)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and payload.get("is_error") and isinstance(payload.get("result"), str):
+            msg = payload["result"]
+    elif provider == "codex":
+        for line in stdout.splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "error" and isinstance(ev.get("message"), str):
+                msg = ev["message"]
+            elif ev.get("type") == "turn.failed" and isinstance(ev.get("error"), dict):
+                msg = ev["error"].get("message") or msg
+    if not msg:
+        lines = [l for l in stderr.splitlines() if l.strip()]
+        msg = lines[-1] if lines else f"exit {returncode}"
+    return msg.strip().splitlines()[0]
+
+
 def run_agent(
     project: str,
     job_id: str,
@@ -217,10 +268,14 @@ def run_agent(
         "duration_ms": duration_ms,
         "tokens": tokens,
         "cost_usd": cost_usd,
+        "error": _extract_error(provider, res.stdout, res.stderr, res.returncode),
     }
     (logs_dir / f"{stage}-r{round_num}.json").write_text(json.dumps(telemetry, indent=2) + "\n")
     if res.returncode != 0:
-        (logs_dir / f"{stage}-r{round_num}.stderr.log").write_text(res.stderr or res.stdout)
+        # Keep both streams: codex reports model/auth errors as JSON events on stdout.
+        (logs_dir / f"{stage}-r{round_num}.stderr.log").write_text(
+            f"--- stderr ---\n{res.stderr}\n--- stdout ---\n{res.stdout}"
+        )
         raise FabrikmstaError(f"{provider}/{model} failed on {stage} (exit {res.returncode})")
     if not output_file.exists():
         raise FabrikmstaError(f"{provider}/{model} finished {stage} without writing {output_file}")
