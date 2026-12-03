@@ -92,6 +92,25 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "/cfg")
         self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "tok")
 
+    def test_extract_error_claude_uses_result_when_is_error(self) -> None:
+        out = json.dumps({"is_error": True, "result": "Fable 5.2 requires usage credits. Switch to another model."})
+        self.assertEqual(self.mod._extract_error("claude", out, "", 1),
+                         "Fable 5.2 requires usage credits. Switch to another model.")
+
+    def test_extract_error_codex_uses_last_error_event(self) -> None:
+        out = "\n".join([
+            json.dumps({"type": "thread.started"}),
+            json.dumps({"type": "error", "message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."}),
+            json.dumps({"type": "turn.failed", "error": {"message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."}}),
+        ])
+        self.assertEqual(self.mod._extract_error("codex", out, "rmcp noise\n", 1),
+                         "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.")
+
+    def test_extract_error_falls_back_to_last_stderr_line_then_exit_code(self) -> None:
+        self.assertEqual(self.mod._extract_error("claude", "not json", "warn\nboom: disk full\n", 2), "boom: disk full")
+        self.assertEqual(self.mod._extract_error("codex", "", "", 3), "exit 3")
+        self.assertIsNone(self.mod._extract_error("claude", "", "", 0))
+
     def test_build_invocation_passes_effort(self) -> None:
         gcfg = json.loads((REAL_HUB / "config.json").read_text())
         out = self.job_dir / "intake.md"
@@ -144,6 +163,7 @@ class TestRunAgent(unittest.TestCase):
         tel1 = json.loads((self.job_dir / "logs" / "spec-r0.json").read_text())
         self.assertEqual(tel1["tokens"]["input"], 100)
         self.assertEqual(tel1["effort"], "high")
+        self.assertIsNone(tel1["error"])
 
         rev_out = self.job_dir / "round-1" / "review-code.md"
         res2 = self.fx.run_bin(
