@@ -32,13 +32,13 @@ class TestRoute(unittest.TestCase):
             job["agents"]["reviewers"],
             {
                 "code": {
-                    "provider": "codex",
+                    "account": "codex-a",
                     "model": "gpt-6.1-terra",
                     "effort": "medium",
                 },
-                "ux": {"provider": "claude", "model": "sonnet"},
-                "ui": {"provider": "rapid-mlx", "model": "gemma-4-31b-4bit"},
-                "security": {"provider": "claude", "model": "opus"},
+                "ux": {"account": "claude-a", "model": "sonnet"},
+                "ui": {"account": "mlx-local", "model": "gemma-4-31b-4bit"},
+                "security": {"account": "claude-a", "model": "opus"},
             },
         )
 

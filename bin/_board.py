@@ -17,6 +17,7 @@ from _common import (
     first_line,
     jobs_dir,
     list_projects,
+    load_global_config,
     load_project_config,
     parse_section,
 )
@@ -59,11 +60,19 @@ def _epoch(ts: str) -> float:
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
 
 
-def _engine(spec: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not isinstance(spec, dict) or "provider" not in spec:
+def _provider(accounts: dict[str, Any], name: Any) -> str | None:
+    account = accounts.get(name) if isinstance(name, str) else None
+    return account.get("provider") if isinstance(account, dict) else None
+
+
+def _engine(
+    spec: dict[str, Any] | None, accounts: dict[str, Any]
+) -> dict[str, Any] | None:
+    if not isinstance(spec, dict) or "account" not in spec:
         return None
     return {
-        "provider": spec["provider"],
+        "account": spec["account"],
+        "provider": _provider(accounts, spec["account"]),
         "model": spec.get("model"),
         "effort": spec.get("effort"),
     }
@@ -188,15 +197,16 @@ def job_view(
             "%Y-%m-%dT%H:%M:%SZ"
         )
 
+    accounts = load_global_config(hub).get("accounts", {})
     if stage == "review":
         engine: Any = {
-            r: _engine(s)
+            r: _engine(s, accounts)
             for r, s in ((job.get("agents") or {}).get("reviewers") or {}).items()
         }
     elif running and running_file and running_file.get("engine"):
-        engine = _engine(running_file["engine"])
+        engine = _engine(running_file["engine"], accounts)
     elif stage in STAGE_ROLE:
-        engine = _engine((pcfg.get("roles") or {}).get(STAGE_ROLE[stage]))
+        engine = _engine((pcfg.get("roles") or {}).get(STAGE_ROLE[stage]), accounts)
     else:
         engine = None
 
@@ -218,10 +228,13 @@ def _skill_name(entry: str) -> str:
     return path.parent.name if path.name == "SKILL.md" else path.name
 
 
-def _role_row(role: str, spec: dict[str, Any]) -> dict[str, Any]:
+def _role_row(
+    role: str, spec: dict[str, Any], accounts: dict[str, Any]
+) -> dict[str, Any]:
     return {
         "role": role,
-        "provider": spec.get("provider"),
+        "account": spec.get("account"),
+        "provider": _provider(accounts, spec.get("account")),
         "model": spec.get("model"),
         "effort": spec.get("effort"),
         "fallback": [
@@ -231,10 +244,15 @@ def _role_row(role: str, spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def roles_summary(pcfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """One row per role, per routing risk, and per surface reviewer, for the roles panel."""
+def roles_summary(
+    pcfg: dict[str, Any], accounts: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """One row per role, per routing risk, and per surface reviewer, for the roles panel.
+
+    `accounts` is config.json "accounts", used to show each account's provider.
+    """
     rows = [
-        _role_row(r, spec)
+        _role_row(r, spec, accounts)
         for r in ("intake", "spec", "build", "approver")
         if isinstance(spec := (pcfg.get("roles") or {}).get(r), dict)
     ]
@@ -244,11 +262,12 @@ def roles_summary(pcfg: dict[str, Any]) -> list[dict[str, Any]]:
                 _role_row(
                     f"review:{risk}" if name == "code" else f"review:{risk}:{name}",
                     spec,
+                    accounts,
                 )
             )
     for surface, reviewers in (pcfg.get("surface_reviewers") or {}).items():
         for name, spec in (reviewers or {}).items():
-            rows.append(_role_row(f"{surface}→{name}", spec))
+            rows.append(_role_row(f"{surface}→{name}", spec, accounts))
     return rows
 
 
@@ -276,7 +295,7 @@ def build_state(hub: Path) -> dict[str, Any]:
         projects[project] = {
             "concurrency": int(pcfg.get("concurrency", 0)),
             "running_count": sum(1 for v in views if v["running"]),
-            "roles": roles_summary(pcfg),
+            "roles": roles_summary(pcfg, load_global_config(hub).get("accounts", {})),
             "jobs": views,
         }
     return {"projects": projects}

@@ -79,7 +79,12 @@ class TestBoard(unittest.TestCase):
 
     def test_running_only_with_live_pid(self) -> None:
         d = self._job()
-        engine = {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"}
+        engine = {
+            "account": "codex-a",
+            "provider": "codex",
+            "model": "gpt-6.1-terra",
+            "effort": "medium",
+        }
         (d / "running.json").write_text(
             json.dumps(
                 {
@@ -99,21 +104,27 @@ class TestBoard(unittest.TestCase):
         with mock.patch.object(_board, "is_alive", lambda *a, **k: False):
             v = self._view()
         self.assertFalse(v["running"])
-        self.assertEqual(
-            v["current_engine"],
-            {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
-        )
+        self.assertEqual(v["current_engine"], engine)
 
     def test_current_engine_for_review_is_per_reviewer(self) -> None:
         reviewers = {
-            "code": {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
-            "security": {"provider": "claude", "model": "opus", "skills": ["x"]},
+            "code": {
+                "account": "codex-a",
+                "model": "gpt-6.1-terra",
+                "effort": "medium",
+            },
+            "security": {"account": "claude-a", "model": "opus", "skills": ["x"]},
         }
         d = self._job(stage="review", agents={"reviewers": reviewers})
         v = self._view()
         self.assertEqual(
             v["current_engine"]["security"],
-            {"provider": "claude", "model": "opus", "effort": None},
+            {
+                "account": "claude-a",
+                "provider": "claude",
+                "model": "opus",
+                "effort": None,
+            },
         )
         (d / "running.json").write_text(
             json.dumps(
@@ -122,7 +133,7 @@ class TestBoard(unittest.TestCase):
                     "stage": "review",
                     "round": 1,
                     "started": T0,
-                    "engine": {"provider": "codex", "model": "gpt-6.1-terra"},
+                    "engine": {"account": "codex-a", "model": "gpt-6.1-terra"},
                 }
             )
         )
@@ -232,8 +243,8 @@ class TestBoard(unittest.TestCase):
 
     def test_review_status_from_files(self) -> None:
         reviewers = {
-            "code": {"provider": "codex", "model": "m"},
-            "security": {"provider": "claude", "model": "opus"},
+            "code": {"account": "codex-a", "model": "m"},
+            "security": {"account": "claude-a", "model": "opus"},
         }
         d = self._job(stage="review", agents={"reviewers": reviewers})
         (d / "round-1").mkdir()
@@ -245,8 +256,11 @@ class TestBoard(unittest.TestCase):
         )
 
     def test_roles_summary_lists_fallback_and_skill_names(self) -> None:
-        rows = _board.roles_summary(self.pcfg)
+        rows = _board.roles_summary(self.pcfg, {"claude-a": {"provider": "claude"}})
         intake = next(r for r in rows if r["role"] == "intake")
+        self.assertEqual(
+            (intake["account"], intake["provider"]), ("claude-a", "claude")
+        )
         self.assertEqual(
             (intake["model"], intake["effort"], intake["fallback"]),
             ("fable", "medium", ["opus"]),

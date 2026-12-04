@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Map intake's risk and surfaces to per-project reviewers, providers, and models."""
+"""Map intake's risk and surfaces to per-project reviewers, accounts, and models."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def route_job(project: str, job_id: str) -> dict[str, dict[str, str]]:
         raise FabrikmstaError(res2.stderr.strip())
 
     desc = ", ".join(
-        f"{r}={spec['provider']}:{spec['model']}" for r, spec in reviewers.items()
+        f"{r}={spec['account']}:{spec['model']}" for r, spec in reviewers.items()
     )
     print(f"{project}/{job_id}: reviewers {desc}")
     return reviewers
