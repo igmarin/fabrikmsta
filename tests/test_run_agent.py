@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import threading
 import unittest
 from pathlib import Path
@@ -41,22 +42,33 @@ class TestRunAgent(unittest.TestCase):
     def tearDown(self) -> None:
         self.fx.cleanup()
 
-    def test_build_invocation_all_providers(self) -> None:
-        gcfg = json.loads((REAL_HUB / "config.json").read_text())
-        out = self.job_dir / "intake.md"
-        last = self.job_dir / "last.txt"
-
-        argv_c, env_c, _ = self.mod.build_invocation(
-            "claude",
-            "fable",
-            "read-only",
+    def _invoke(
+        self,
+        account: dict,
+        model: str = "fable",
+        mode: str = "read-only",
+        env: dict | None = None,
+        gcfg: dict | None = None,
+        **kw,
+    ) -> tuple[list[str], dict, Path]:
+        return self.mod.build_invocation(
+            account,
+            model,
+            mode,
             "hi",
             self.fx.repo,
             self.job_dir,
-            out,
-            gcfg,
-            last,
+            self.job_dir / "intake.md",
+            gcfg if gcfg is not None else {},
+            self.job_dir / "last.txt",
+            env if env is not None else {},
+            name="test-account",
+            **kw,
         )
+
+    def test_build_invocation_all_providers(self) -> None:
+        # Rewritten for accounts: the provider comes from the account, not an argument.
+        argv_c, env_c, _ = self._invoke({"provider": "claude"})
         self.assertEqual(argv_c[:4], ["claude", "-p", "--model", "fable"])
         self.assertNotIn("ANTHROPIC_BASE_URL", env_c)
         # --add-dir is variadic in the claude CLI: the prompt must come after "--"
@@ -68,82 +80,77 @@ class TestRunAgent(unittest.TestCase):
         self.assertIn("Bash(git diff:*)", tools)
         self.assertEqual(argv_c[argv_c.index("--permission-mode") + 1], "default")
 
-        argv_x, _, _ = self.mod.build_invocation(
-            "codex",
-            "gpt-6.1-terra",
-            "workspace-write",
-            "hi",
-            self.fx.repo,
-            self.job_dir,
-            out,
-            gcfg,
-            last,
+        argv_x, _, _ = self._invoke(
+            {"provider": "codex"}, "gpt-6.1-terra", "workspace-write"
         )
         self.assertEqual(argv_x[:5], ["codex", "exec", "-C", str(self.fx.repo), "-s"])
         self.assertIn("workspace-write", argv_x)
 
         with self.assertRaises(self.mod.FabrikmstaError):
-            self.mod.build_invocation(
-                "gemini",
-                "x",
-                "read-only",
-                "hi",
-                self.fx.repo,
-                self.job_dir,
-                out,
-                gcfg,
-                last,
-            )
+            self._invoke({"provider": "gemini"})
 
-        argv_m, env_m, _ = self.mod.build_invocation(
-            "rapid-mlx",
+        argv_m, env_m, _ = self._invoke(
+            {"provider": "rapid-mlx"},
             "qwen3.6-35b-4bit",
             "workspace-write",
-            "hi",
-            self.fx.repo,
-            self.job_dir,
-            out,
-            gcfg,
-            last,
             rapid_base_url="http://127.0.0.1:8101",
         )
         self.assertEqual(argv_m[0], "claude")
         self.assertEqual(env_m["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8101")
         self.assertEqual(env_m["ANTHROPIC_API_KEY"], "local")
 
-    def test_claude_workers_skip_user_config_and_parent_session_env(self) -> None:
-        gcfg = json.loads((REAL_HUB / "config.json").read_text())
+    def test_claude_compatible_takes_base_url_and_key_from_account(self) -> None:
+        # AC-7
+        account = {
+            "provider": "claude-compatible",
+            "base_url": "https://gateway.invalid",
+            "secrets": ["FAKE_GATEWAY_KEY"],
+        }
+        argv, env, _ = self._invoke(account, env={"FAKE_GATEWAY_KEY": "made-up"})
+        self.assertEqual(argv[0], "claude")
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://gateway.invalid")
+        self.assertEqual(env["ANTHROPIC_API_KEY"], "made-up")
+        for bad, env_in in (
+            ({**account, "base_url": "gateway.invalid"}, {"FAKE_GATEWAY_KEY": "k"}),
+            ({**account, "secrets": ["A", "B"]}, {"A": "k", "B": "k"}),
+            (account, {}),  # key not set in the shell
+        ):
+            with (
+                self.subTest(bad=bad, env=env_in),
+                self.assertRaises(self.mod.FabrikmstaError),
+            ):
+                self._invoke(bad, env=env_in)
+
+    def test_env_is_exactly_role_env(self) -> None:
+        # Rewritten: was "claude workers skip parent session env"; now nothing of the
+        # operator's shell passes unless role_env lets it.
+        gcfg = {
+            "accounts": {
+                "claude-a": {
+                    "provider": "claude",
+                    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-a"},
+                }
+            }
+        }
+        pcfg = {"name": "demo", "allowed_accounts": ["claude-a"], "env_allow": []}
         parent = {
             "CLAUDECODE": "1",
             "CLAUDE_CODE_SESSION_ID": "abc",
-            "CLAUDE_EFFORT": "high",
-            "CLAUDE_CODE_MESSAGING_TOKEN": "secret",
-            "CLAUDE_CONFIG_DIR": "/cfg",
-            "CLAUDE_CODE_OAUTH_TOKEN": "tok",
+            "CLAUDE_CODE_MESSAGING_TOKEN": "made-up",
+            "CLAUDE_CONFIG_DIR": "/operator/cfg",
+            "CLAUDE_CODE_OAUTH_TOKEN": "made-up",
+            "FABRIKMSTA_TEST_LEAK": "1",
         }
         with mock.patch.dict(os.environ, parent):
-            argv, env, _ = self.mod.build_invocation(
-                "claude",
-                "fable",
-                "read-only",
-                "hi",
-                self.fx.repo,
-                self.job_dir,
-                self.job_dir / "o.md",
-                gcfg,
-                self.job_dir / "l",
-            )
+            account = self.mod.resolve(gcfg, pcfg, "claude-a")
+            expected = self.mod.role_env(account, pcfg)
+            argv, env, _ = self._invoke(account, env=expected, gcfg=gcfg)
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "project,local")
-        for k in (
-            "CLAUDECODE",
-            "CLAUDE_CODE_SESSION_ID",
-            "CLAUDE_EFFORT",
-            "CLAUDE_CODE_MESSAGING_TOKEN",
-        ):
-            self.assertNotIn(k, env)
-        # auth location and unattended token must survive
-        self.assertEqual(env["CLAUDE_CONFIG_DIR"], "/cfg")
-        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "tok")
+        self.assertEqual(env, expected)
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(Path.home() / ".claude-a"))
+        for k in parent:
+            if k != "CLAUDE_CONFIG_DIR":
+                self.assertNotIn(k, env)
 
     def test_extract_error_claude_uses_result_when_is_error(self) -> None:
         out = json.dumps(
@@ -190,79 +197,184 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(self.mod._extract_error("codex", "", "", 3), "exit 3")
         self.assertIsNone(self.mod._extract_error("claude", "", "", 0))
 
-    def _codex_env(self, codex_cfg: dict) -> dict:
-        _, env, _ = self.mod.build_invocation(
-            "codex",
+    def _codex_env(self, codex_cfg: dict, account: dict | None = None) -> dict:
+        _, env, _ = self._invoke(
+            account or {"provider": "codex"},
             "gpt-6.1-terra",
-            "read-only",
-            "hi",
-            self.fx.repo,
-            self.job_dir,
-            self.job_dir / "intake.md",
-            {"providers": {"codex": codex_cfg}},
-            self.job_dir / "last.txt",
+            gcfg={"providers": {"codex": codex_cfg}},
         )
         return env
 
     def test_codex_home_from_config_expands_tilde(self) -> None:
-        with mock.patch.dict(os.environ, {"CODEX_HOME": "/personal/codex"}):
-            env = self._codex_env({"codex_home": "~/x"})
-        self.assertEqual(env["CODEX_HOME"], str(Path.home() / "x"))
+        self.assertEqual(
+            self._codex_env({"codex_home": "~/x"})["CODEX_HOME"],
+            str(Path.home() / "x"),
+        )
 
-    def test_codex_home_absent_or_empty_leaves_env_unchanged(self) -> None:
+    def test_codex_home_absent_or_empty_sets_nothing(self) -> None:
+        # Rewritten: the shell's CODEX_HOME no longer passes through at all.
         for cfg in ({}, {"codex_home": ""}):
             with (
                 self.subTest(cfg=cfg),
                 mock.patch.dict(os.environ, {"CODEX_HOME": "/personal/codex"}),
             ):
-                env = self._codex_env(cfg)
-                self.assertEqual(env["CODEX_HOME"], os.environ.get("CODEX_HOME"))
-        with mock.patch.dict(os.environ):
-            os.environ.pop("CODEX_HOME", None)
-            self.assertNotIn("CODEX_HOME", self._codex_env({}))
+                self.assertNotIn("CODEX_HOME", self._codex_env(cfg))
+
+    def test_account_codex_home_wins_over_provider_default(self) -> None:
+        account = {"provider": "codex", "env": {"CODEX_HOME": "/acct/codex"}}
+        _, env, _ = self._invoke(
+            account,
+            "gpt-6.1-terra",
+            env={"CODEX_HOME": "/acct/codex"},
+            gcfg={"providers": {"codex": {"codex_home": "/provider/codex"}}},
+        )
+        self.assertEqual(env["CODEX_HOME"], "/acct/codex")
+
+    def test_relative_account_folder_is_refused(self) -> None:
+        # A relative CODEX_HOME / CLAUDE_CONFIG_DIR would be resolved inside the
+        # worktree: a fresh, logged-out folder instead of an error.
+        with self.assertRaises(self.mod.FabrikmstaError) as cm:
+            self._codex_env({"codex_home": "codex-home"})
+        self.assertIn("providers.codex.codex_home", str(cm.exception))
+        account = {"provider": "claude", "env": {"CLAUDE_CONFIG_DIR": "claude-dir"}}
+        with self.assertRaises(self.mod.FabrikmstaError) as cm:
+            self._invoke(account, env={"CLAUDE_CONFIG_DIR": "claude-dir"})
+        self.assertIn("accounts.test-account.env.CLAUDE_CONFIG_DIR", str(cm.exception))
+        with self.assertRaises(self.mod.FabrikmstaError) as cm:
+            self._invoke({"provider": "claude"}, env={"CLAUDE_CONFIG_DIR": "rel"})
+        self.assertIn("env_allow", str(cm.exception))
+
+    def test_non_string_codex_home_is_an_error_not_a_traceback(self) -> None:
+        with self.assertRaises(self.mod.FabrikmstaError) as cm:
+            self._codex_env({"codex_home": 5})
+        self.assertIn("providers.codex.codex_home", str(cm.exception))
+        cfg_path = self.fx.hub / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["providers"]["codex"]["codex_home"] = 5
+        cfg_path.write_text(json.dumps(cfg))
+        res = self._run("codex-a", model="gpt-6.1-terra")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("providers.codex.codex_home", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
 
     def test_build_invocation_passes_effort(self) -> None:
-        gcfg = json.loads((REAL_HUB / "config.json").read_text())
-        out = self.job_dir / "intake.md"
-        last = self.job_dir / "last.txt"
-        argv_c, _, _ = self.mod.build_invocation(
-            "claude",
-            "fable",
-            "read-only",
-            "hi",
-            self.fx.repo,
-            self.job_dir,
-            out,
-            gcfg,
-            last,
-            effort="medium",
-        )
+        argv_c, _, _ = self._invoke({"provider": "claude"}, effort="medium")
         self.assertEqual(argv_c[argv_c.index("--effort") + 1], "medium")
-        argv_x, _, _ = self.mod.build_invocation(
-            "codex",
-            "gpt-6.1-terra",
-            "read-only",
-            "hi",
-            self.fx.repo,
-            self.job_dir,
-            out,
-            gcfg,
-            last,
-            effort="high",
+        argv_x, _, _ = self._invoke(
+            {"provider": "codex"}, "gpt-6.1-terra", effort="high"
         )
         self.assertIn("model_reasoning_effort=high", argv_x)
-        argv_n, _, _ = self.mod.build_invocation(
-            "claude",
-            "sonnet",
-            "read-only",
-            "hi",
-            self.fx.repo,
-            self.job_dir,
-            out,
-            gcfg,
-            last,
-        )
+        argv_n, _, _ = self._invoke({"provider": "claude"}, "sonnet")
         self.assertNotIn("--effort", argv_n)
+
+    def _fake_claude(self, body: str) -> Path:
+        """Install a fake claude that logs each call, then runs `body`."""
+        calls = self.fx.tmp / "claude-calls.log"
+        claude_bin = self.fx.fake_bin / "claude"
+        claude_bin.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"open({str(calls)!r}, 'a').write('call\\n')\n" + body
+        )
+        os.chmod(claude_bin, 0o755)
+        return calls
+
+    def _run(
+        self, account: str, stage: str = "spec", model: str = "opus"
+    ) -> subprocess.CompletedProcess[str]:
+        prompt_file = self.job_dir / "prompt.md"
+        prompt_file.write_text("Test prompt")
+        return self.fx.run_bin(
+            "run-agent",
+            "--project",
+            "demo",
+            "--job",
+            self.job_id,
+            "--stage",
+            stage,
+            "--account",
+            account,
+            "--model",
+            model,
+            "--mode",
+            "read-only",
+            "--prompt-file",
+            str(prompt_file),
+            "--output-file",
+            str(self.job_dir / f"{stage}.md"),
+            "--worktree",
+            str(self.fx.repo),
+        )
+
+    def test_exit_code_follows_error_class(self) -> None:
+        # AC-4, and AC-5 for the failing case.
+        cfg_path = self.fx.hub / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["error_patterns"] = {
+            "claude": {"quota": ["FAKE-QUOTA"], "model-unavailable": ["FAKE-NO-MODEL"]}
+        }
+        cfg_path.write_text(json.dumps(cfg))
+        for text, code, cls in (
+            ("FAKE-QUOTA reached", 3, "quota"),
+            ("FAKE-NO-MODEL here", 4, "model-unavailable"),
+            ("disk full", 1, "other"),
+        ):
+            with self.subTest(cls=cls):
+                self._fake_claude(
+                    f"print(json.dumps({{'is_error': True, 'result': {text!r}}}))\n"
+                    "sys.exit(1)\n"
+                )
+                res = self._run("claude-a")
+                self.assertEqual(res.returncode, code, res.stderr)
+                tel = json.loads((self.job_dir / "logs" / "spec-r0.json").read_text())
+                self.assertEqual(tel["error_class"], cls)
+                self.assertEqual(tel["account"], "claude-a")
+                self.assertEqual(tel["provider"], "claude")
+
+    def test_forbidden_account_in_project_file_stops_before_provider(self) -> None:
+        # Review of #12, item 2: even a call naming an allowed account is refused
+        # while the project file names a forbidden one.
+        calls = self._fake_claude("print(json.dumps({'result': 'x'}))\n")
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["roles"]["build"]["account"] = "claude-b"
+        cfg_path.write_text(json.dumps(cfg))
+        res = self._run("claude-a")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("'claude-b'", res.stderr)
+        self.assertFalse(calls.exists())
+
+    def test_account_from_command_line_is_checked_against_project(self) -> None:
+        calls = self._fake_claude("print(json.dumps({'result': 'x'}))\n")
+        cfg_path = self.fx.hub / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["accounts"]["client-gw"] = {
+            "provider": "claude-compatible",
+            "base_url": "https://gateway.invalid",
+            "secrets": ["FAKE_GATEWAY_KEY"],
+            "only_projects": ["clientx"],
+        }
+        cfg_path.write_text(json.dumps(cfg))
+        for name in ("claude-b", "client-gw", "no-such-account"):
+            with self.subTest(account=name):
+                res = self._run(name)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertIn(f"'{name}'", res.stderr)
+                self.assertIn("'demo'", res.stderr)
+        self.assertFalse(calls.exists())
+
+    def test_reported_model_comes_from_provider_output(self) -> None:
+        out = json.dumps(
+            {
+                "result": "ok",
+                "modelUsage": {
+                    "claude-haiku-5-5": {"outputTokens": 10},
+                    "claude-opus-5-5": {"outputTokens": 900},
+                },
+            }
+        )
+        self.assertEqual(self.mod._reported_model("claude", out), "claude-opus-5-5")
+        self.assertIsNone(self.mod._reported_model("claude", '{"result": "ok"}'))
+        self.assertIsNone(self.mod._reported_model("codex", "not json"))
 
     def test_run_agent_executes_fake_providers_and_writes_telemetry(self) -> None:
         # Install fake claude and codex executables
@@ -289,8 +401,8 @@ class TestRunAgent(unittest.TestCase):
             self.job_id,
             "--stage",
             "spec",
-            "--provider",
-            "claude",
+            "--account",
+            "claude-a",
             "--model",
             "opus",
             "--effort",
@@ -310,6 +422,11 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(tel1["tokens"]["input"], 100)
         self.assertEqual(tel1["effort"], "high")
         self.assertIsNone(tel1["error"])
+        # AC-5
+        self.assertEqual(tel1["account"], "claude-a")
+        self.assertEqual(tel1["provider"], "claude")
+        self.assertIsNone(tel1["error_class"])
+        self.assertIn("reported_model", tel1)
 
         rev_out = self.job_dir / "round-1" / "review-code.md"
         res2 = self.fx.run_bin(
@@ -320,8 +437,8 @@ class TestRunAgent(unittest.TestCase):
             self.job_id,
             "--stage",
             "review-code",
-            "--provider",
-            "codex",
+            "--account",
+            "codex-a",
             "--model",
             "gpt-6.1-terra",
             "--mode",

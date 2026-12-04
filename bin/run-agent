@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Unified multi-provider agent runner for fabrikmsta.
 
-Dispatches read-only and workspace-write stages across claude, codex,
-and local rapid-mlx (via its Anthropic-compatible endpoint),
-writing structured telemetry to state/<project>/jobs/<job>/logs/.
+Runs one stage on one named account (config.json "accounts"): claude, codex,
+local rapid-mlx, or a claude-compatible gateway. The account is checked
+against the project file before anything starts, and the model process gets
+only the role environment from `_accounts.role_env`. Writes telemetry to
+state/<project>/jobs/<job>/logs/.
+
+Exit codes: 0 ok, 3 quota, 4 model unavailable (the driver tries the next
+fallback only on 4), 1 anything else, including a refused account.
 """
 
 from __future__ import annotations
@@ -20,24 +25,41 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import FabrikmstaError, hub_root, jobs_dir, load_global_config
-
-# Set by a parent Claude Code session (e.g. when jobs run via /fabrikmsta). Workers must
-# start as fresh sessions, not as children inheriting its id, effort, or messaging token.
-# CLAUDE_CONFIG_DIR and CLAUDE_CODE_OAUTH_TOKEN are deliberately kept: they carry auth.
-PARENT_SESSION_VARS = (
-    "CLAUDECODE",
-    "CLAUDE_PID",
-    "CLAUDE_EFFORT",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CLAUDE_CODE_EXECPATH",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_CHILD_SESSION",
-    "CLAUDE_CODE_SESSION_ATTENDED",
-    "CLAUDE_CODE_CHILD_NOTES_DIR",
-    "CLAUDE_CODE_MESSAGING_SOCKET",
-    "CLAUDE_CODE_MESSAGING_TOKEN",
+from _accounts import classify, resolve, role_env
+from _common import (
+    FabrikmstaError,
+    hub_root,
+    jobs_dir,
+    load_global_config,
+    load_project_config,
 )
+
+# Providers that run through the claude CLI.
+CLAUDE_CLI = {"claude", "rapid-mlx", "claude-compatible"}
+# Variables that select an account's login folder. A relative one would be
+# resolved inside the job's worktree: a new, logged-out folder, not an error.
+SELECTING_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+EXIT_CODES = {"quota": 3, "model-unavailable": 4}
+
+
+class AgentFailed(FabrikmstaError):
+    """The provider ran and failed; `exit_code` tells the driver what to do next."""
+
+    def __init__(self, message: str, exit_code: int) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def _abs_path(value: Any, setting: str) -> str:
+    """Return `value` with `~` expanded if it is an absolute path, else raise."""
+    if not isinstance(value, str):
+        raise FabrikmstaError(f"{setting} must be a string path, got {value!r}")
+    path = os.path.expanduser(value)
+    if not os.path.isabs(path):
+        raise FabrikmstaError(
+            f"{setting} must be an absolute path or start with ~, got {value!r}"
+        )
+    return path
 
 
 def probe_rapid_mlx(gcfg: dict[str, Any], desired_model: str) -> str:
@@ -67,7 +89,7 @@ def probe_rapid_mlx(gcfg: dict[str, Any], desired_model: str) -> str:
 
 
 def build_invocation(
-    provider: str,
+    account: dict[str, Any],
     model: str,
     mode: str,
     prompt_text: str,
@@ -76,18 +98,26 @@ def build_invocation(
     output_file: Path,
     gcfg: dict[str, Any],
     last_msg_file: Path,
+    env: dict[str, str],
     rapid_base_url: str | None = None,
     effort: str | None = None,
+    name: str = "?",
 ) -> tuple[list[str], dict[str, str], Path]:
-    """Build (argv, env, cwd) for a provider invocation."""
+    """Build (argv, env, cwd) for a run on `account` (named `name`).
+
+    `account` must come from `_accounts.resolve` and `env` from
+    `_accounts.role_env`; the returned env is a copy of `env` plus only the
+    provider's own variables (a gateway's base URL and key, a default
+    CODEX_HOME).
+    """
     if mode not in {"read-only", "workspace-write"}:
         raise FabrikmstaError(f"invalid mode: {mode}")
+    provider = account.get("provider")
+    where = f"config.json accounts.{name}"
+    env = dict(env)
 
-    env = os.environ.copy()
-    if provider in {"claude", "rapid-mlx"}:
+    if provider in CLAUDE_CLI:
         cmd_bin = gcfg.get("providers", {}).get("claude", {}).get("cmd", "claude")
-        for var in PARENT_SESSION_VARS:
-            env.pop(var, None)
         if mode == "read-only":
             # Writes only inside the job dir (where every output file lives); git inspection only.
             git_ro = ",".join(
@@ -99,9 +129,28 @@ def build_invocation(
             tools = "Read,Edit,Write,Bash,Grep,Glob"
             perm = "auto"
         if provider == "rapid-mlx":
-            base = rapid_base_url or probe_rapid_mlx(gcfg, model)
-            env["ANTHROPIC_BASE_URL"] = base
+            env["ANTHROPIC_BASE_URL"] = rapid_base_url or probe_rapid_mlx(gcfg, model)
             env["ANTHROPIC_API_KEY"] = "local"
+        elif provider == "claude-compatible":
+            base = account.get("base_url")
+            if not isinstance(base, str) or not base.startswith(
+                ("https://", "http://")
+            ):
+                raise FabrikmstaError(
+                    f"{where}.base_url must be an http(s) URL, got {base!r}"
+                )
+            secrets = account.get("secrets", [])
+            if not isinstance(secrets, list) or len(secrets) != 1:
+                raise FabrikmstaError(
+                    f"{where}.secrets must name exactly one variable, the gateway key"
+                )
+            if not env.get(secrets[0]):
+                raise FabrikmstaError(
+                    f"{secrets[0]}, the key of account '{name}', is not set in the "
+                    f"shell; export it before running"
+                )
+            env["ANTHROPIC_BASE_URL"] = base
+            env["ANTHROPIC_API_KEY"] = env[secrets[0]]
         argv = [
             cmd_bin,
             "-p",
@@ -121,14 +170,14 @@ def build_invocation(
             "--",  # --add-dir is variadic; without this the prompt is read as a directory
             prompt_text,
         ]
-        return argv, env, worktree
-
-    if provider == "codex":
+    elif provider == "codex":
         cmd_bin = gcfg.get("providers", {}).get("codex", {}).get("cmd", "codex")
-        # A dedicated CODEX_HOME keeps the builder off the owner's personal Codex settings.
+        # The account's own CODEX_HOME wins; the provider-wide folder is the default.
         codex_home = gcfg.get("providers", {}).get("codex", {}).get("codex_home")
-        if codex_home:
-            env["CODEX_HOME"] = str(Path(codex_home).expanduser())
+        if codex_home and "CODEX_HOME" not in account.get("env", {}):
+            env["CODEX_HOME"] = _abs_path(
+                codex_home, "config.json providers.codex.codex_home"
+            )
         sandbox = "read-only" if mode == "read-only" else "workspace-write"
         argv = [
             cmd_bin,
@@ -148,9 +197,18 @@ def build_invocation(
             *(["-c", f"model_reasoning_effort={effort}"] if effort else []),
             prompt_text,
         ]
-        return argv, env, worktree
+    else:
+        raise FabrikmstaError(f"unsupported provider {provider!r} in {where}")
 
-    raise FabrikmstaError(f"unsupported provider: {provider}")
+    for var in SELECTING_VARS:
+        if var in env:
+            source = (
+                f"{where}.env.{var}"
+                if var in account.get("env", {})
+                else f"{var} passed through the project's env_allow"
+            )
+            _abs_path(env[var], source)
+    return argv, env, worktree
 
 
 def _extract_result_text(
@@ -201,7 +259,7 @@ def _extract_error(
     if returncode == 0:
         return None
     msg: str | None = None
-    if provider in {"claude", "rapid-mlx"}:
+    if provider in CLAUDE_CLI:
         try:
             payload = json.loads(stdout)
         except json.JSONDecodeError:
@@ -230,11 +288,39 @@ def _extract_error(
     return msg.strip().splitlines()[0]
 
 
+def _reported_model(provider: str, stdout: str) -> str | None:
+    """The model the provider says answered, or None if it did not say."""
+    if provider == "codex":
+        found = None
+        for line in stdout.splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, dict) and isinstance(ev.get("model"), str):
+                found = ev["model"]
+        return found
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    usage = payload.get("modelUsage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict) or not usage:
+        return None
+    # claude also calls a small model for side tasks; the main one writes the most.
+    return max(
+        usage,
+        key=lambda m: (
+            usage[m].get("outputTokens", 0) if isinstance(usage[m], dict) else 0
+        ),
+    )
+
+
 def run_agent(
     project: str,
     job_id: str,
     stage: str,
-    provider: str,
+    account_name: str,
     model: str,
     mode: str,
     prompt_file: Path,
@@ -246,25 +332,33 @@ def run_agent(
 ) -> dict[str, Any]:
     hub = hub_root()
     gcfg = load_global_config(hub)
+    # The project file is read and validated here, and the account checked
+    # against it, so a name from the command line or a job.json copy cannot
+    # run unless the project allows it today.
+    pcfg = load_project_config(hub, project)
+    account = resolve(gcfg, pcfg, account_name)
+    provider = account.get("provider")
     job_dir = jobs_dir(hub, project) / job_id
     logs_dir = job_dir / "logs"
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
 
     prompt_text = prompt_file.read_text()
     last_msg_file = logs_dir / f"{stage}-r{round_num}.last.txt"
     argv, env, cwd = build_invocation(
-        provider=provider,
-        model=model,
-        mode=mode,
-        prompt_text=prompt_text,
-        worktree=worktree,
-        job_dir=job_dir,
-        output_file=output_file,
-        gcfg=gcfg,
-        last_msg_file=last_msg_file,
+        account,
+        model,
+        mode,
+        prompt_text,
+        worktree,
+        job_dir,
+        output_file,
+        gcfg,
+        last_msg_file,
+        role_env(account, pcfg),
         effort=effort,
+        name=account_name,
     )
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
 
     start = time.monotonic()
     res = subprocess.run(
@@ -278,19 +372,28 @@ def run_agent(
     if res.returncode == 0 and not output_file.exists() and text:
         output_file.write_text(text + "\n")
 
+    error = _extract_error(provider, res.stdout, res.stderr, res.returncode)
+    # Classify the provider's own error line and stderr, not the agent's stdout,
+    # which can quote any text from the code it works on.
+    error_class = (
+        classify(provider, f"{error}\n{res.stderr}", gcfg) if res.returncode else None
+    )
     cost_usd = 0.0 if provider == "rapid-mlx" else round(reported_cost, 4)
     telemetry = {
         "stage": stage,
         "round": round_num,
+        "account": account_name,
         "provider": provider,
         "model": model,
+        "reported_model": _reported_model(provider, res.stdout),
         "effort": effort,
         "mode": mode,
         "exit_code": res.returncode,
         "duration_ms": duration_ms,
         "tokens": tokens,
         "cost_usd": cost_usd,
-        "error": _extract_error(provider, res.stdout, res.stderr, res.returncode),
+        "error": error,
+        "error_class": error_class,
     }
     (logs_dir / f"{stage}-r{round_num}.json").write_text(
         json.dumps(telemetry, indent=2) + "\n"
@@ -300,12 +403,14 @@ def run_agent(
         (logs_dir / f"{stage}-r{round_num}.stderr.log").write_text(
             f"--- stderr ---\n{res.stderr}\n--- stdout ---\n{res.stdout}"
         )
-        raise FabrikmstaError(
-            f"{provider}/{model} failed on {stage} (exit {res.returncode})"
+        raise AgentFailed(
+            f"{account_name}:{model} failed on {stage} "
+            f"(exit {res.returncode}, {error_class}): {error}",
+            EXIT_CODES.get(error_class, 1),
         )
     if not output_file.exists():
         raise FabrikmstaError(
-            f"{provider}/{model} finished {stage} without writing {output_file}"
+            f"{account_name}:{model} finished {stage} without writing {output_file}"
         )
     return telemetry
 
@@ -315,7 +420,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--project", required=True)
     p.add_argument("--job", required=True)
     p.add_argument("--stage", required=True)
-    p.add_argument("--provider", required=True)
+    p.add_argument("--account", required=True, help="a config.json account name")
     p.add_argument("--model", required=True)
     p.add_argument("--mode", choices=["read-only", "workspace-write"], required=True)
     p.add_argument("--prompt-file", required=True)
@@ -330,7 +435,7 @@ def main(argv: list[str] | None = None) -> None:
             project=args.project,
             job_id=args.job,
             stage=args.stage,
-            provider=args.provider,
+            account_name=args.account,
             model=args.model,
             mode=args.mode,
             prompt_file=Path(args.prompt_file),
@@ -341,11 +446,11 @@ def main(argv: list[str] | None = None) -> None:
             effort=args.effort,
         )
         print(
-            f"{args.stage}: {info['provider']}:{info['model']} ok ({info['duration_ms']}ms)"
+            f"{args.stage}: {info['account']}:{info['model']} ok ({info['duration_ms']}ms)"
         )
     except FabrikmstaError as exc:
         print(f"run-agent: {exc}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(getattr(exc, "exit_code", 1))
 
 
 if __name__ == "__main__":
