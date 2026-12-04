@@ -243,6 +243,11 @@ class TestRunAgent(unittest.TestCase):
         with self.assertRaises(self.mod.FabrikmstaError) as cm:
             self._invoke({"provider": "claude"}, env={"CLAUDE_CONFIG_DIR": "rel"})
         self.assertIn("env_allow", str(cm.exception))
+        # A literal `~` from the shell (via env_allow) reaches the child expanded.
+        _, env, _ = self._invoke(
+            {"provider": "claude"}, env={"CLAUDE_CONFIG_DIR": "~/c"}
+        )
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(Path.home() / "c"))
 
     def test_non_string_codex_home_is_an_error_not_a_traceback(self) -> None:
         with self.assertRaises(self.mod.FabrikmstaError) as cm:

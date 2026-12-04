@@ -207,7 +207,7 @@ def build_invocation(
                 if var in account.get("env", {})
                 else f"{var} passed through the project's env_allow"
             )
-            _abs_path(env[var], source)
+            env[var] = _abs_path(env[var], source)
     return argv, env, worktree
 
 
