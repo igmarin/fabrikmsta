@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic gate: verifies checks.sh and protected_paths on a job worktree."""
+"""Deterministic gate: verifies checks.sh, security_checks, protected_paths and committed checks on a job worktree."""
 
 from __future__ import annotations
 
@@ -49,6 +49,66 @@ def protected_changes(
     return hits
 
 
+def checks_dir_changes(
+    worktree: Path, checks_commit: str, checks_dir: str
+) -> list[str]:
+    """Return every path under checks_dir that differs between checks_commit and HEAD.
+
+    protected_changes cannot cover the checks: they are added on the job branch,
+    so against origin/<base> they are always "added" and skipped. Comparing the
+    two trees directly reports edits, deletions, additions, type and mode
+    changes; --no-renames splits a rename into its delete and add, and
+    --no-replace-objects stops a refs/replace entry from making HEAD read as
+    another commit.
+    """
+    found = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"{checks_commit}^{{commit}}"],
+        cwd=worktree,
+        check=False,
+    )
+    if found.returncode != 0:
+        raise FabrikmstaError(
+            f"checks_commit {checks_commit} is not a commit in {worktree}; "
+            "fix job.json or re-run the verifier"
+        )
+    diff = run_cmd(
+        [
+            "git",
+            "--no-replace-objects",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            found.stdout.strip(),
+            "HEAD",
+            "--",
+            checks_dir,
+        ],
+        cwd=worktree,
+    ).stdout
+    hits: list[str] = []
+    for line in diff.splitlines():
+        status, _, path = line.partition("\t")
+        if path:
+            hits.append(f"{status[0]} {path}")
+    return hits
+
+
+def security_script(hub: Path, name: str) -> Path:
+    """Resolve security_checks inside the hub's projects/ directory."""
+    projects = (hub / "projects").resolve()
+    script = (projects / name).resolve()
+    if projects not in script.parents:
+        raise FabrikmstaError(
+            f"security_checks {name!r} must name a script under projects/"
+        )
+    if not script.is_file():
+        raise FabrikmstaError(
+            f"missing security_checks script: {script}; create it or remove "
+            "security_checks from the project file"
+        )
+    return script
+
+
 def run_checks(script: Path, worktree: Path, timeout: int) -> tuple[int, str, int]:
     """Run the hub-stored project checks script with worktree as cwd; exit 124 on timeout."""
     if not script.exists():
@@ -90,10 +150,24 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
     protected = protected_changes(
         wt, pcfg["base_branch"], pcfg.get("protected_paths", [])
     )
+    # Set once the verifier has committed its checks; before that (round 1)
+    # the checks do not exist yet and there is nothing to protect.
+    if job.get("checks_commit"):
+        checks_dir = pcfg.get("checks_dir") or ".fabrikmsta/checks"
+        for hit in checks_dir_changes(wt, job["checks_commit"], checks_dir):
+            if hit not in protected:
+                protected.append(hit)
+    sec_name = pcfg.get("security_checks")
+    sec_script = security_script(hub, sec_name) if sec_name else None
     script = checks_script(hub, project)
-    code, log, seconds = run_checks(script, wt, int(pcfg["checks_timeout"]))
+    timeout = int(pcfg["checks_timeout"])
+    code, log, seconds = run_checks(script, wt, timeout)
+    if sec_script:
+        sec_code, sec_log, sec_seconds = run_checks(sec_script, wt, timeout)
 
     verdict = "PASS" if code == 0 and not protected else "FAIL"
+    if sec_script and sec_code != 0:
+        verdict = "FAIL"
     name = "merge-checks" if merge else "checks"
     (round_dir / f"{name}.log").write_text(log)
     tail = "\n".join(log.rstrip().splitlines()[-TAIL_LINES:])
@@ -102,12 +176,28 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (" (synced with base before merge)" if merge else ""),
     ]
+    header = f"GATE: {verdict}\nCOMMIT: {commit}\n"
+    security = ""
+    if sec_script:
+        sec_name_log = "merge-security" if merge else "security"
+        (round_dir / f"{sec_name_log}.log").write_text(sec_log)
+        sec_tail = "\n".join(sec_log.rstrip().splitlines()[-TAIL_LINES:])
+        header += f"SECURITY: {'PASS' if sec_code == 0 else 'FAIL'}\n"
+        summary.insert(
+            1,
+            f"{sec_script.name} {'passed' if sec_code == 0 else f'failed (exit {sec_code})'} in {sec_seconds}s",
+        )
+        security = (
+            f"\n## Security\nExit {sec_code} in {sec_seconds}s. Last {TAIL_LINES} "
+            f"lines of {sec_name_log}.log:\n\n```\n{sec_tail}\n```\n"
+        )
     (round_dir / f"{name}.md").write_text(
-        f"GATE: {verdict}\nCOMMIT: {commit}\n\n"
+        f"{header}\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
         + f"\n\n## Checks\nExit {code} in {seconds}s. Last {TAIL_LINES} lines of {name}.log:\n\n```\n{tail}\n```\n"
+        + security
     )
     print(
         f"GATE: {verdict} ({project}/{job_id} round {job['round']}, exit {code} in {seconds}s)"

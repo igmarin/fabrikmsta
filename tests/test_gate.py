@@ -80,5 +80,234 @@ class TestGate(unittest.TestCase):
         self.assertIn("started", checks_md)
 
 
+class TestGateChecksAndSecurity(unittest.TestCase):
+    """Committed checks under checks_dir (#27) and the optional security_checks script."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.fx.register_project("demo")
+        self.fx.set_issue(1, title="Gate checks test")
+        self.job_id = self.fx.run_bin(
+            "job", "create", "--project", "demo", "1"
+        ).stdout.strip()
+        self.job_dir = self.fx.hub / "state" / "demo" / "jobs" / self.job_id
+        (self.job_dir / "intake.md").write_text(
+            "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n"
+        )
+        self.fx.run_bin("route", "--project", "demo", self.job_id)
+        self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "spec")
+        (self.job_dir / "spec.md").write_text("# Spec\n")
+        self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "build")
+        self.wt = Path(self._job()["worktree"])
+        self.checks = self.wt / ".fabrikmsta" / "checks"
+
+    def tearDown(self) -> None:
+        self.fx.cleanup()
+
+    def _job(self) -> dict:
+        return json.loads((self.job_dir / "job.json").read_text())
+
+    def _set_job(self, **fields: object) -> None:
+        job = self._job()
+        job.update(fields)
+        (self.job_dir / "job.json").write_text(json.dumps(job, indent=2))
+
+    def _git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(self.wt), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def _commit(self, msg: str) -> str:
+        self._git("add", "-A")
+        self._git("commit", "-m", msg)
+        return self._git("rev-parse", "HEAD")
+
+    def _verifier_commit(self) -> str:
+        """Commit two checks the way the verifier would and record checks_commit."""
+        self.checks.mkdir(parents=True)
+        for ac in ("AC-1", "AC-2"):
+            (self.checks / f"{ac}.sh").write_text(f"#!/usr/bin/env bash\necho {ac}\n")
+        sha = self._commit("verifier: checks")
+        self._set_job(checks_commit=sha)
+        return sha
+
+    def _gate(self, round_no: int = 1) -> tuple[int, str]:
+        res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
+        md = self.job_dir / f"round-{round_no}" / "checks.md"
+        return res.returncode, md.read_text() if md.exists() else res.stderr
+
+    def _set_cfg(self, **fields: object) -> None:
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg.update(fields)
+        cfg_path.write_text(json.dumps(cfg))
+
+    def _security(self, body: str, executable: bool = True) -> None:
+        script = self.fx.hub / "projects" / "demo.security.sh"
+        script.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        os.chmod(script, 0o755 if executable else 0o644)
+        self._set_cfg(security_checks="demo.security.sh")
+
+    def _assert_tampered(self, *entries: str) -> None:
+        code, md = self._gate()
+        self.assertEqual(code, 1, md)
+        self.assertTrue(md.startswith("GATE: FAIL"), md)
+        section = md.split("## Protected paths\n", 1)[1].split("\n## ", 1)[0]
+        for entry in entries:
+            self.assertIn(entry, section)
+
+    # AC-1
+    def test_editing_a_committed_check_fails_the_gate(self) -> None:
+        self._verifier_commit()
+        (self.checks / "AC-1.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        self._commit("builder: loosen AC-1")
+        self._assert_tampered("M .fabrikmsta/checks/AC-1.sh")
+
+    def test_deleting_a_committed_check_fails_the_gate(self) -> None:
+        self._verifier_commit()
+        (self.checks / "AC-1.sh").unlink()
+        self._commit("builder: drop AC-1")
+        self._assert_tampered("D .fabrikmsta/checks/AC-1.sh")
+
+    def test_adding_a_check_fails_the_gate(self) -> None:
+        self._verifier_commit()
+        (self.checks / "AC-9.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        self._commit("builder: add AC-9")
+        self._assert_tampered("A .fabrikmsta/checks/AC-9.sh")
+
+    # AC-2
+    def test_non_check_changes_pass_with_checks_commit(self) -> None:
+        self._verifier_commit()
+        (self.wt / "feature.txt").write_text("work\n")
+        self._commit("builder: feature")
+        code, md = self._gate()
+        self.assertEqual(code, 0, md)
+        self.assertTrue(md.startswith("GATE: PASS"), md)
+        self.assertIn("## Protected paths\nNone changed.", md)
+        self.assertNotIn("SECURITY:", md)
+
+    def test_no_checks_commit_leaves_checks_dir_unprotected(self) -> None:
+        self.checks.mkdir(parents=True)
+        (self.checks / "AC-1.sh").write_text("#!/usr/bin/env bash\necho ok\n")
+        self._commit("round 1 before the verifier")
+        code, md = self._gate()
+        self.assertEqual(code, 0, md)
+
+    # Ways around the check that a builder might try.
+    def test_renaming_a_check_fails_the_gate(self) -> None:
+        self._verifier_commit()
+        self._git("mv", ".fabrikmsta/checks/AC-1.sh", ".fabrikmsta/checks/AC-1.sh.off")
+        self._commit("builder: rename AC-1")
+        self._assert_tampered(
+            "D .fabrikmsta/checks/AC-1.sh", "A .fabrikmsta/checks/AC-1.sh.off"
+        )
+
+    def test_moving_the_checks_dir_aside_fails_the_gate(self) -> None:
+        self._verifier_commit()
+        self._git("mv", ".fabrikmsta/checks", ".fabrikmsta/checks-old")
+        self._commit("builder: move checks aside")
+        self._assert_tampered(
+            "D .fabrikmsta/checks/AC-1.sh", "D .fabrikmsta/checks/AC-2.sh"
+        )
+
+    def test_replacing_a_check_with_a_symlink_fails_the_gate(self) -> None:
+        self._verifier_commit()
+        (self.wt / "pass.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (self.checks / "AC-1.sh").unlink()
+        (self.checks / "AC-1.sh").symlink_to("../../pass.sh")
+        self._commit("builder: symlink AC-1")
+        self._assert_tampered("T .fabrikmsta/checks/AC-1.sh")
+
+    def test_changing_a_check_mode_fails_the_gate(self) -> None:
+        self._verifier_commit()
+        self._git("update-index", "--chmod=+x", ".fabrikmsta/checks/AC-1.sh")
+        self._git("commit", "-m", "builder: chmod AC-1")
+        self._assert_tampered("M .fabrikmsta/checks/AC-1.sh")
+
+    def test_replace_refs_do_not_hide_a_changed_check(self) -> None:
+        checks_commit = self._verifier_commit()
+        (self.checks / "AC-1.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        tampered = self._commit("builder: loosen AC-1")
+        # Without --no-replace-objects, HEAD would read as the checks commit.
+        self._git("replace", tampered, checks_commit)
+        self._assert_tampered("M .fabrikmsta/checks/AC-1.sh")
+
+    def test_check_change_in_a_later_round_fails_the_gate(self) -> None:
+        self._verifier_commit()
+        (self.wt / "feature.txt").write_text("work\n")
+        self._commit("builder: round 1")
+        self.assertEqual(self._gate()[0], 0)
+        self._set_job(round=2)
+        (self.checks / "AC-2.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        self._commit("builder: round 2 loosens AC-2")
+        code, md = self._gate(round_no=2)
+        self.assertEqual(code, 1, md)
+        self.assertIn("M .fabrikmsta/checks/AC-2.sh", md)
+
+    def test_custom_checks_dir_is_protected(self) -> None:
+        self._set_cfg(checks_dir="qa/checks/")
+        custom = self.wt / "qa" / "checks"
+        custom.mkdir(parents=True)
+        (custom / "AC-1.sh").write_text("#!/usr/bin/env bash\necho ok\n")
+        self._set_job(checks_commit=self._commit("verifier: checks"))
+        (custom / "AC-1.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        self._commit("builder: loosen")
+        self._assert_tampered("M qa/checks/AC-1.sh")
+
+    def test_unknown_checks_commit_is_a_gate_error(self) -> None:
+        self._set_job(checks_commit="0" * 40)
+        res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("checks_commit", res.stderr)
+
+    # AC-3
+    def test_failing_security_checks_fail_the_gate(self) -> None:
+        self._security("echo 'secret found'; exit 1")
+        code, md = self._gate()
+        self.assertEqual(code, 1, md)
+        self.assertTrue(md.startswith("GATE: FAIL"), md)
+        self.assertIn("SECURITY: FAIL", md)
+        self.assertIn("secret found", md)
+
+    def test_passing_security_checks_report_pass(self) -> None:
+        self._security("echo clean")
+        code, md = self._gate()
+        self.assertEqual(code, 0, md)
+        self.assertTrue(md.startswith("GATE: PASS"), md)
+        self.assertIn("SECURITY: PASS", md)
+
+    def test_security_checks_run_in_worktree_without_exec_bit(self) -> None:
+        self._security("test -f protected.txt", executable=False)
+        code, md = self._gate()
+        self.assertEqual(code, 0, md)
+        self.assertIn("SECURITY: PASS", md)
+
+    def test_security_checks_time_out_and_fail(self) -> None:
+        self._set_cfg(checks_timeout=1)
+        self._security("sleep 30")
+        start = time.monotonic()
+        code, md = self._gate()
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(code, 1, md)
+        self.assertIn("SECURITY: FAIL", md)
+        self.assertIn("timed out after 1s", md)
+
+    def test_missing_security_checks_script_is_a_gate_error(self) -> None:
+        self._set_cfg(security_checks="nope.sh")
+        res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("security_checks", res.stderr)
+        self.assertFalse((self.job_dir / "round-1" / "checks.md").exists())
+
+    def test_security_checks_outside_projects_is_a_gate_error(self) -> None:
+        self._set_cfg(security_checks="../bin/gate")
+        res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("projects/", res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
