@@ -420,7 +420,8 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         before = (len(self._calls()), job)
         res = self.fx.run_bin("fabrikmsta", "resume", f"demo/{job['id']}")
         self.assertEqual(res.returncode, 1)
-        self.assertIn("waits for approval: build", res.stderr)
+        # Refused by the driver before it touches the worktree, not only by bin/job.
+        self.assertIn("waits for approval: build, not a resume", res.stderr)
         self.assertIn(f"`fabrikmsta approve demo/{job['id']}`", res.stderr)
         self.assertEqual((len(self._calls()), self._job_by_id(job["id"])), before)
 
