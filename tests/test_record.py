@@ -195,6 +195,26 @@ class TestCommitStage(RecordCase):
         self.assertEqual(git(self.records, "diff", "--cached", "--name-only"), "")
         self.assertEqual(notes.read_text(), "clean\n")
 
+    def test_secret_in_file_name_refuses_with_masked_path(self) -> None:
+        """AC-8: the staged path is scanned too, and the error masks the value."""
+        self.add_secret_account()
+        _record.ensure_records_repo(self.hub, "demo", "")
+        _record.commit_stage(self.hub, "demo", "001-x", "first")
+        head = git(self.records, "rev-parse", "HEAD")
+        (self.job_dir / f"n-{SECRET}.md").write_text("harmless\n")
+        with (
+            mock.patch.dict(os.environ, {"FAKE_SECRET": SECRET}),
+            self.assertRaises(FabrikmstaError) as ctx,
+        ):
+            _record.commit_stage(self.hub, "demo", "001-x", "001-x build r1 -> gate")
+        text = str(ctx.exception)
+        self.assertNotIn(SECRET, text)
+        self.assertIn(
+            "path jobs/001-x/n-<FAKE_SECRET>.md contains the value of FAKE_SECRET", text
+        )
+        self.assertEqual(git(self.records, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.records, "diff", "--cached", "--name-only"), "")
+
     def test_refusal_before_first_commit_leaves_index_empty(self) -> None:
         self.add_secret_account()
         _record.ensure_records_repo(self.hub, "demo", "")

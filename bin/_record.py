@@ -94,9 +94,13 @@ def commit_stage(hub: Path, project: str, job_id: str, message: str) -> dict[str
     """Commit state/<project>/ to its records repo and push if origin is set.
 
     Raises FabrikmstaError, naming files and variables but never values, if a
-    file to be committed holds a secret value; nothing is staged in that case.
-    A failed push does not raise. Returns {"commit", "pushed", "push_error"}:
-    commit is None when nothing changed; pushed is None when no remote is set.
+    staged file's content or path holds a secret value; nothing is left staged
+    in that case. A failed push does not raise. Returns {"commit", "pushed",
+    "push_error"}: commit is None when nothing changed; pushed is None when no
+    remote is set.
+
+    Known limits: the scan matches the literal value only. A value split across
+    lines, or encoded (base64, URL-encoded, JSON-escaped), is not found.
     """
     repo = _records_dir(hub, project)
     if not (jobs_dir(hub, project) / job_id).is_dir():
@@ -112,6 +116,13 @@ def commit_stage(hub: Path, project: str, job_id: str, message: str) -> dict[str
             repo, "diff", "--cached", "--name-only", "--diff-filter=d", "-z"
         ).stdout
         for rel in sorted(filter(None, staged.split("\0"))):
+            # The path goes into the error, so mask any value it holds by variable name.
+            shown = rel
+            for var, value in secrets.items():
+                shown = shown.replace(value, f"<{var}>")
+            in_path = sorted(v for v, value in secrets.items() if value in rel)
+            if in_path:
+                hits.append(f"path {shown} contains the value of {', '.join(in_path)}")
             blob = subprocess.run(
                 ["git", "cat-file", "blob", f":{rel}"], cwd=repo, capture_output=True
             )
@@ -119,7 +130,7 @@ def commit_stage(hub: Path, project: str, job_id: str, message: str) -> dict[str
                 continue
             names = [v for v, value in secrets.items() if value.encode() in blob.stdout]
             if names:
-                hits.append(f"{rel} ({', '.join(sorted(names))})")
+                hits.append(f"{shown} ({', '.join(sorted(names))})")
     if hits:
         # Index only: the working files are left as they are.
         if _git(repo, "rev-parse", "-q", "--verify", "HEAD", check=False).returncode:
@@ -129,7 +140,7 @@ def commit_stage(hub: Path, project: str, job_id: str, message: str) -> dict[str
         raise FabrikmstaError(
             "refusing to commit records: secret values found in "
             + "; ".join(hits)
-            + ". Remove them from the files, then commit the stage again."
+            + ". Remove them from the files and file names, then commit the stage again."
         )
 
     commit = None
