@@ -1,0 +1,17 @@
+# Ruff 0.17.6 (pinned in the CI workflow). Development tool only; the project
+# itself stays standard library only.
+target-version = "py310"
+line-length = 88
+
+# These scripts have no .py extension, so Ruff skips them unless listed.
+extend-include = [
+    "bin/fabrikmsta",
+    "bin/job",
+    "bin/run-agent",
+    "bin/gate",
+    "bin/route",
+    "bin/doctor",
+]
+
+[lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "C4", "RUF"]
