@@ -22,7 +22,7 @@ If an issue and the design disagree, stop and report it. Do not pick one.
 | `bin/` | `fabrikmsta` (CLI and driver), `job` (state machine), `run-agent` (provider calls), `gate`, `route`, `doctor`, and helpers `_common.py`, `_skills.py`, `_board.py` |
 | `prompts/` | Role prompt templates |
 | `projects/` | `_template.json`, then `<name>.json` and `<name>.checks.sh` per registered repo |
-| `tests/` | `unittest` suite; `helpers.py` has `HubFixture` with fake `gh`, `claude`, `codex` |
+| `tests/` | `unittest` suite. `helpers.py` has `HubFixture` and a fake `gh`; the fake `claude` and `codex` live in `test_fabrikmsta_loop.py` and `test_run_agent.py` |
 | `docs/` | `plan.md`, `decisions.md`, `designs/`, `reviews/` |
 | `state/`, `worktrees/` | Runtime data, ignored by git. Never commit or edit by hand |
 
@@ -32,15 +32,23 @@ If an issue and the design disagree, stop and report it. Do not pick one.
    `requirements.txt`, no build step.
 2. **Tests make no network calls and spend nothing.** Use `HubFixture` and the
    fake binaries. Never call a real `claude`, `codex` or `gh` from a test.
+   `HubFixture` and the loop tests copy a fixed list of `bin/` files: add every
+   new `bin/` module to those lists, or fixture tests fail on import. The real
+   `config.json` and `projects/_template.json` are copied into every test, so
+   a change to either affects the whole suite.
 3. **Stay inside your issue.** Change only the files the issue names. If you
    need another file, say so in the PR description and explain why.
 4. **Never weaken a check to make it pass.** Do not delete, skip or loosen a
-   test, and do not edit `projects/*.checks.sh` unless the issue says to.
+   test unless the issue names that test (some issues remove behaviour, and
+   its tests go with it). Do not edit `projects/*.checks.sh` unless the issue
+   says to.
 5. **No secrets in the repo.** Keys stay in the operator's shell. Configuration
    stores the *names* of variables, never their values.
 6. **Never merge, never push to `main`, never force-push.** The owner merges.
 7. **Do not touch other repositories** or anything under `~/.claude*`,
    `~/.codex`, `~/.agents`.
+8. **Never add or remove issue labels.** `a-chambear` means the owner has
+   reviewed the ticket; only he sets it.
 
 ## Workflow for one issue
 
@@ -51,7 +59,7 @@ If an issue and the design disagree, stop and report it. Do not pick one.
 4. Run all three, and paste the real output in the PR:
    ```bash
    python3 -m unittest discover -s tests -v
-   python3 -m py_compile bin/*.py bin/fabrikmsta bin/job bin/run-agent bin/gate bin/route bin/doctor
+   for f in bin/*; do [ -f "$f" ] && python3 -m py_compile "$f"; done
    git diff --stat origin/main
    ```
 5. Run each "Steps to verify" line from the issue and record what happened.
@@ -64,10 +72,10 @@ If an issue and the design disagree, stop and report it. Do not pick one.
 ## Definition of done
 
 - Every acceptance criterion in the issue has executed proof in the PR.
-- The full test suite passes (currently 47 tests, about 30 seconds).
+- The full test suite passes (all tests, about 30 seconds).
 - New modules have a test for each public function.
-- `README.md` and `docs/plan.md` still describe what the code does, when the
-  issue changes behaviour a user can see.
+- Docs: update `README.md` or `docs/plan.md` only when the issue lists them in
+  its scope. The full rewrite of both is its own issue (#34).
 
 ## Tools for understanding the code
 
@@ -117,6 +125,8 @@ ocr review --preview --from main --to <branch>   # dry run, no model call
 ## When to stop and ask
 
 - The issue is unclear, or two acceptance criteria conflict.
+- The issue has an "Open question for the owner" that touches what you are
+  about to build and it has no answer yet.
 - A test fails that your change did not touch.
 - The change needs a new dependency, a new top-level directory, or a change to
   the safety model in `README.md`.
