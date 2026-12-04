@@ -48,7 +48,14 @@ TRANSITIONS: dict[str, set[str]] = {
     "merging": {"merged", "needs-human"},
     "needs-human": {"build", "rejected"},
     # Only back to the stage it left (`paused_from`); `advance` enforces that.
-    "paused": {"build", "gate", "review"},
+    "paused": {"build", "gate", "review", "approve"},
+}
+# (from, to) -> the stop it passes. The job waits paused at the start of `to`
+# until `job approve`: after a gate PASS for build, after every review round for review.
+APPROVAL_STOPS = {
+    ("gate", "review"): "build",
+    ("review", "approve"): "review",
+    ("review", "build"): "review",
 }
 
 TERMINAL = {"merged", "rejected"}
@@ -329,6 +336,7 @@ class JobContext:
         stage: str,
         reason: str | None = None,
         handoff: str | None = None,
+        approved: bool = False,
     ) -> dict[str, Any]:
         old = job["stage"]
         require(
@@ -385,6 +393,16 @@ class JobContext:
             require(
                 stage == left,
                 f"{job['id']} paused while in {left}; it can only return to {left}",
+            )
+            waits = (job.get("stop_reason") or "").startswith("approval: ")
+            target = f"{self.project}/{job['id']}"
+            require(
+                waits == approved,
+                f"{target} waits for {job['stop_reason']}; continue it with "
+                f"`fabrikmsta approve {target}`"
+                if waits
+                else f"{target} is paused ({job['stop_reason']}), not waiting for "
+                f"approval; continue it with `fabrikmsta resume {target}`",
             )
             self.require_slot(job["id"])
 
@@ -597,6 +615,12 @@ class JobContext:
 
         if old in {"build", "gate"} and Path(job["worktree"]).exists():
             job["stage_commit"] = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
+        stop = APPROVAL_STOPS.get((old, stage))
+        # A job made before stops existed has no list: the project's current one is used.
+        if stop and stop in job.get("stops_in_force", self.pcfg["stops"]):
+            job["paused_from"], job["stop_reason"] = stage, f"approval: {stop}"
+            job["handoff"] = None
+            stage = "paused"
         if stage == "ready":
             end = end_in_force(job, self.pcfg)
             job["stop_reason"] = "pr-draft" if end == "draft-pr" else "pr-ready"
@@ -721,7 +745,12 @@ class JobContext:
                         ("wait", n, j["id"], j["stage"], "waiting for author")
                     )
             elif j["stage"] == "paused":
-                note = f"{j.get('stop_reason')}: fabrikmsta resume {self.project}/{j['id']}"
+                verb = (
+                    "approve"
+                    if (j.get("stop_reason") or "").startswith("approval: ")
+                    else "resume"
+                )
+                note = f"{j.get('stop_reason')}: fabrikmsta {verb} {self.project}/{j['id']}"
                 other_rows.append(("wait", n, j["id"], j["stage"], note))
             elif j["stage"] in {"needs-human", "ready"}:
                 note = (

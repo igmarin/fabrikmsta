@@ -243,6 +243,102 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
         self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
 
+    def _roles_run(self, job: dict) -> list[str]:
+        return [a["role"] for a in job["attempts"]]
+
+    def test_project_review_stop_waits_for_approval(self) -> None:
+        # AC-2, first half: the job stops after review, before the approver runs.
+        self._set_project(stops=["review"])
+        job = self._run_one(46, "Review stop")
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"]),
+            ("paused", "approval: review", "approve"),
+        )
+        self.assertEqual(job["stops_in_force"], ["review"])
+        self.assertNotIn("approve", self._roles_run(job))
+        self.assertTrue(self._pr()["isDraft"])
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(log[0], f"{job['id']} review r1 -> paused")
+
+    def _assert_build_stop(self, job: dict) -> None:
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"]),
+            ("paused", "approval: build", "review"),
+        )
+        self.assertEqual(job["gate"], "PASS")  # stopped with its checks green
+        self.assertNotIn("review-code", self._roles_run(job))
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(log[0], f"{job['id']} gate r1 -> paused")
+
+    def test_issue_label_adds_a_build_stop(self) -> None:
+        # AC-3: project stops [], the label adds build.
+        self.fx.set_issue(
+            47, title="Label stop", labels=["a-chambear", "a-chambear:stop-build"]
+        )
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("fabrikmsta approve demo/001-label-stop", res.stdout)
+        job = json.loads(
+            (self.fx.hub / "state/demo/jobs/001-label-stop/job.json").read_text()
+        )
+        self.assertEqual(job["stops_in_force"], ["build"])
+        self._assert_build_stop(job)
+
+    def test_project_build_stop_without_label_also_stops(self) -> None:
+        # AC-3: the project's stop holds with no label (labels add, never remove).
+        self._set_project(stops=["build"])
+        self._assert_build_stop(self._run_one(48, "File stop"))
+
+    def test_editing_project_stops_after_create_does_not_move_the_stop(self) -> None:
+        # AC-4, both directions.
+        for before, after, title in (
+            (["build"], [], "Keeps its stop"),
+            ([], ["build"], "Gains no stop"),
+        ):
+            with self.subTest(before=before, after=after):
+                if (self.fx.hub / "state").exists():
+                    shutil.rmtree(self.fx.hub / "state")
+                state = json.loads(self.fx.gh_state.read_text())
+                state["prs"] = []
+                self.fx.gh_state.write_text(json.dumps(state))
+                self._set_project(stops=before)
+                self.fx.set_issue(49, title=title)
+                res = self.fx.run_bin("job", "create", "--project", "demo", "49")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self._set_project(stops=after)
+                res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                (job_dir,) = (self.fx.hub / "state" / "demo" / "jobs").iterdir()
+                job = json.loads((job_dir / "job.json").read_text())
+                self.assertEqual(job["stops_in_force"], before)
+                if before:
+                    self._assert_build_stop(job)
+                else:
+                    self.assertEqual(job["stage"], "ready")
+                    self.assertIn("review-code", self._roles_run(job))
+
+    def test_run_does_not_pick_up_a_job_waiting_for_approval(self) -> None:
+        # Comment of 2026-12-04: run leaves an approval stop alone, in both modes.
+        self._set_project(stops=["build"])
+        job = self._run_one(50, "Wait for me")
+        before = len(self._calls())
+        for args in ([], ["--issue", "50"]):
+            res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", *args)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(len(self._calls()), before)
+        again = json.loads(
+            (self.fx.hub / "state/demo/jobs" / job["id"] / "job.json").read_text()
+        )
+        self.assertEqual(
+            (again["stage"], again["stop_reason"]), ("paused", "approval: build")
+        )
+        q = self.fx.run_bin("job", "queue", "--project", "demo").stdout
+        self.assertIn(
+            f"wait\t50\t{job['id']}\tpaused\tapproval: build: "
+            f"fabrikmsta approve demo/{job['id']}",
+            q,
+        )
+
     def _start_fake_rapid_mlx(self) -> list[str]:
         """Serve /v1/models on a free port and make it the only candidate port.
 

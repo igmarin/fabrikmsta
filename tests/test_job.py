@@ -310,6 +310,36 @@ class TestJobSpine(unittest.TestCase):
             (job["stops_in_force"], job["end"]), (["build", "review"], "ready-pr")
         )
 
+    def test_review_stop_also_holds_a_round_that_asks_for_changes(self) -> None:
+        # A review round that sends the job back to build stops for approval too.
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["stops"] = ["review"]
+        cfg_path.write_text(json.dumps(cfg))
+        job_id, job_dir, wt = self._job_in_build()
+        self._commit(wt, "a.txt", push=True)
+        self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        run = self.fx.run_bin
+        for step in ("gate", "review"):
+            if step == "review":
+                self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
+            res = run("job", "advance", "--project", "demo", job_id, step)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        (job_dir / "round-1" / "review-code.md").write_text("VERDICT: CHANGES\n")
+        res = run("job", "advance", "--project", "demo", job_id, "build")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job = self._job(job_id)
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"], job["round"]),
+            ("paused", "approval: review", "build", 2),
+        )
+        # `job advance` cannot leave an approval stop; only `job approve` does.
+        res = run("job", "advance", "--project", "demo", job_id, "build")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(f"`fabrikmsta approve demo/{job_id}`", res.stderr)
+        self.assertEqual(self._job(job_id)["stage"], "paused")
+
     def test_create_refuses_when_config_has_no_stop_labels(self) -> None:
         cfg_path = self.fx.hub / "config.json"
         gcfg = json.loads(cfg_path.read_text())

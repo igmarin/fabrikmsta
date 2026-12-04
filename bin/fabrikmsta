@@ -583,6 +583,13 @@ def drive_job(
         job = load_json(job_dir / "job.json")
         stage = job["stage"]
         if stage in TERMINAL_OR_WAIT:
+            reason = job.get("stop_reason") or ""
+            if reason.startswith("approval: "):
+                print(
+                    f"[{project}/{job_id}] waiting for {reason}; continue with "
+                    f"`fabrikmsta approve {project}/{job_id}`",
+                    flush=True,
+                )
             return stage
 
         print(f"[{project}/{job_id}] stage={stage} round={job['round']}", flush=True)
