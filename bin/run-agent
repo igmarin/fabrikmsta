@@ -26,7 +26,14 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _accounts import classify, resolve, role_env
+from _accounts import (
+    EFFORTS,
+    GATEWAY_URL_PREFIXES,
+    SELECTING_VARS,
+    classify,
+    resolve,
+    role_env,
+)
 from _common import (
     FabrikmstaError,
     hub_root,
@@ -38,9 +45,6 @@ from _common import (
 
 # Providers that run through the claude CLI.
 CLAUDE_CLI = {"claude", "rapid-mlx", "claude-compatible"}
-# Variables that select an account's login folder. A relative one would be
-# resolved inside the job's worktree: a new, logged-out folder, not an error.
-SELECTING_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
 EXIT_CODES = {"quota": 3, "model-unavailable": 4}
 
 
@@ -140,9 +144,7 @@ def build_invocation(
             env["ANTHROPIC_API_KEY"] = "local"
         elif provider == "claude-compatible":
             base = account.get("base_url")
-            if not isinstance(base, str) or not base.startswith(
-                ("https://", "http://")
-            ):
+            if not isinstance(base, str) or not base.startswith(GATEWAY_URL_PREFIXES):
                 raise FabrikmstaError(
                     f"{where}.base_url must be an http(s) URL, got {base!r}"
                 )
@@ -474,7 +476,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--worktree", required=True)
     p.add_argument("--round", type=int, default=0)
     p.add_argument("--timeout", type=int, default=1800)
-    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    p.add_argument("--effort", choices=EFFORTS)
     args = p.parse_args(argv)
     try:
         info = run_agent(
