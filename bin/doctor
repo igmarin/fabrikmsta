@@ -42,7 +42,9 @@ def profile_checks(gcfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
     profiles = gcfg.get("profiles", {})
     if not isinstance(profiles, dict):
         return [("profiles", False, f"must be a JSON object, got {profiles!r}")]
-    accounts = gcfg.get("accounts", {})
+    accounts = gcfg.get("accounts")
+    if not isinstance(accounts, dict):
+        accounts = {}  # every profile then reports its account as not defined
     rows = []
     for name, profile in sorted(profiles.items()):
         label = f"profile:{name}"

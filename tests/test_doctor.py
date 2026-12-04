@@ -84,6 +84,9 @@ class TestDoctorProfiles(unittest.TestCase):
         self.assertEqual(
             mod.profile_checks({"profiles": 3})[0][:2], ("profiles", False)
         )
+        # An accounts section of the wrong type must not crash the report.
+        broken = {"accounts": None, "profiles": gcfg["profiles"]}
+        self.assertTrue(all(not ok for _, ok, _ in mod.profile_checks(broken)))
 
     def test_doctor_output_lists_profiles_and_reports_undefined_account(self) -> None:
         fx = HubFixture()
