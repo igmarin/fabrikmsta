@@ -27,6 +27,7 @@ class HubFixture:
             "_accounts.py",
             "_skills.py",
             "_board.py",
+            "_record.py",
             "job",
             "gate",
             "route",

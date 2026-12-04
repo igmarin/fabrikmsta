@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -95,6 +96,11 @@ class TestJobSpine(unittest.TestCase):
         job = json.loads((job_dir / "job.json").read_text())
         wt = Path(job["worktree"])
         self.assertTrue(wt.exists())
+        # The base commit, so save_wip can reset even during round 1's build.
+        self.assertEqual(job["stage_commit"], self._head(wt))
+        self.assertEqual(
+            (job["stop_reason"], job["paused_from"], job["attempts"]), (None, None, [])
+        )
 
         # Commit, push, open draft PR, write build.md
         (wt / "health.txt").write_text("ok\n")
@@ -118,6 +124,7 @@ class TestJobSpine(unittest.TestCase):
             ).returncode,
             0,
         )
+        self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))  # AC-6
         self.assertEqual(
             self.fx.run_bin("gate", "--project", "demo", job_id).returncode, 0
         )
@@ -127,6 +134,7 @@ class TestJobSpine(unittest.TestCase):
             ).returncode,
             0,
         )
+        self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))  # AC-6
 
         (job_dir / "round-1" / "review-code.md").write_text(
             "VERDICT: PASS\n\n## Summary\n- Looks clean.\n"
@@ -152,6 +160,153 @@ class TestJobSpine(unittest.TestCase):
         job_after = json.loads((job_dir / "job.json").read_text())
         self.assertEqual(job_after["stage"], "ready")
         self.assertEqual(job_after["pr"], 99)
+
+    def _head(self, wt: Path) -> str:
+        return subprocess.run(
+            ["git", "-C", str(wt), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def _job(self, job_id: str) -> dict:
+        path = self.fx.hub / "state" / "demo" / "jobs" / job_id / "job.json"
+        return json.loads(path.read_text())
+
+    def _job_in_build(self) -> tuple[str, Path, Path]:
+        self.fx.set_issue(8, title="Pause and resume")
+        job_id = self.fx.run_bin(
+            "job", "create", "--project", "demo", "8"
+        ).stdout.strip()
+        job_dir = self.fx.hub / "state" / "demo" / "jobs" / job_id
+        (job_dir / "intake.md").write_text(
+            "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n"
+        )
+        self.fx.run_bin("route", "--project", "demo", job_id)
+        self.fx.run_bin("job", "advance", "--project", "demo", job_id, "spec")
+        (job_dir / "spec.md").write_text("# Spec\n")
+        adv = self.fx.run_bin("job", "advance", "--project", "demo", job_id, "build")
+        self.assertEqual(adv.returncode, 0, adv.stderr)
+        return job_id, job_dir, Path(self._job(job_id)["worktree"])
+
+    def _commit(self, wt: Path, name: str, push: bool = False) -> None:
+        (wt / name).write_text(name + "\n")
+        subprocess.run(["git", "-C", str(wt), "add", name], check=True)
+        subprocess.run(
+            ["git", "-C", str(wt), "commit", "-m", name],
+            check=True,
+            capture_output=True,
+        )
+        if push:
+            subprocess.run(
+                ["git", "-C", str(wt), "push", "-u", "origin", "HEAD"],
+                check=True,
+                capture_output=True,
+            )
+
+    def test_pause_returns_only_to_the_stage_it_left(self) -> None:
+        job_id, _, wt = self._job_in_build()
+        run = self.fx.run_bin
+        no_reason = run("job", "advance", "--project", "demo", job_id, "paused")
+        self.assertNotEqual(no_reason.returncode, 0)
+        self.assertIn("pause needs a stop reason", no_reason.stderr)
+
+        res = run(
+            "job", "pause", "--project", "demo", job_id, "quota-paused",
+            "--handoff", "handoff-1.md",
+        )  # fmt: skip
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job = self._job(job_id)
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"], job["handoff"]),
+            ("paused", "quota-paused", "build", "handoff-1.md"),
+        )
+        self.assertEqual(job["stage_commit"], self._head(wt))  # AC-6: out of build
+        self.assertIsNotNone(job["ended"])
+        q = run("job", "queue", "--project", "demo").stdout
+        self.assertIn(
+            f"wait\t8\t{job_id}\tpaused\tquota-paused: fabrikmsta resume demo/{job_id}",
+            q,
+        )
+        self.assertNotIn("resume\t8", q)
+        rej = run("job", "reject", "--project", "demo", job_id, stdin_text="no")
+        self.assertNotEqual(rej.returncode, 0)
+
+        wrong = run("job", "advance", "--project", "demo", job_id, "gate")
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("can only return to build", wrong.stderr)
+
+        # A paused job frees its slot, so returning needs one again (concurrency 1).
+        self.fx.set_issue(9, title="Takes the slot")
+        other = run("job", "create", "--project", "demo", "9")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        full = run("job", "advance", "--project", "demo", job_id, "build")
+        self.assertNotEqual(full.returncode, 0)
+        self.assertIn("concurrency 1 reached", full.stderr)
+        self.assertEqual(self._job(job_id)["stage"], "paused")
+        shutil.rmtree(self.fx.hub / "state" / "demo" / "jobs" / other.stdout.strip())
+
+        back = run("job", "advance", "--project", "demo", job_id, "build")
+        self.assertEqual(back.returncode, 0, back.stderr)
+        job = self._job(job_id)
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"], job["handoff"]),
+            ("build", None, None, "handoff-1.md"),  # the resumed stage still sees it
+        )
+
+        # AC-6 on every other transition out of build and gate.
+        self._commit(wt, "a.txt", push=True)
+        self.fx.add_pr(99, job["branch"], draft=True)
+        job_dir = self.fx.hub / "state" / "demo" / "jobs" / job_id
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        self.assertEqual(
+            run("job", "advance", "--project", "demo", job_id, "gate").returncode, 0
+        )
+        job = self._job(job_id)
+        self.assertEqual(job["stage_commit"], self._head(wt))
+        self.assertIsNone(job["handoff"])  # cleared when the resumed stage ended
+
+        checks = self.fx.hub / "projects" / "demo.checks.sh"
+        checks.write_text("#!/usr/bin/env bash\nexit 1\n")
+        self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 1)
+        res = run("job", "advance", "--project", "demo", job_id, "build")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))
+
+        self._commit(wt, "b.txt")
+        (job_dir / "build.md").write_text("STATUS: BLOCKED\n\n## Blocked\nNo.\n")
+        res = run("job", "advance", "--project", "demo", job_id, "needs-human")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))
+
+    def test_attempt_appends_one_entry_and_refuses_other_shapes(self) -> None:
+        job_id, _, _ = self._job_in_build()
+        entry = {
+            "role": "build",
+            "account": "codex-a",
+            "provider": "codex",
+            "model": "gpt-6.1-terra",
+            "reported_model": None,
+            "start": "2026-12-04T00:00:00Z",
+            "end": "2026-12-04T00:01:00Z",
+            "outcome": "quota",
+            "error_class": "quota",
+        }
+        res = self.fx.run_bin(
+            "job", "attempt", "--project", "demo", job_id, json.dumps(entry)
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["attempts"], [entry])
+        bad = self.fx.run_bin(
+            "job", "attempt", "--project", "demo", job_id, json.dumps({"role": "x"})
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("exactly these keys", bad.stderr)
+        broken = self.fx.run_bin("job", "attempt", "--project", "demo", job_id, "{")
+        self.assertNotEqual(broken.returncode, 0)
+        self.assertIn("job: attempt entry is not valid JSON", broken.stderr)
+        self.assertNotIn("Traceback", broken.stderr)
+        self.assertEqual(len(self._job(job_id)["attempts"]), 1)
 
 
 if __name__ == "__main__":
