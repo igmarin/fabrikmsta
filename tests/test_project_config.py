@@ -113,6 +113,33 @@ class TestLoadProjectConfig(unittest.TestCase):
         self.assertIn('surface_reviewers.ui.ux: no "account" set', msg)
         self.assertIn("surface_reviewers.security: must be a JSON object", msg)
 
+    def test_env_allow_refuses_provider_variables(self) -> None:
+        # AC-10: these would override the named account's folder, token or URL.
+        for var in (
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CODEX_HOME",
+            "OPENAI_API_KEY",
+        ):
+            with self.subTest(var=var):
+                self._edit(env_allow=[var])
+                with self.assertRaises(FabrikmstaError) as cm:
+                    self._load()
+                self.assertIn(
+                    f"env_allow: {var} selects or authenticates", str(cm.exception)
+                )
+        self._edit(env_allow=["DATABASE_URL", "SSH_AUTH_SOCK"])
+        self.assertEqual(self._load()["env_allow"], ["DATABASE_URL", "SSH_AUTH_SOCK"])
+
+    def test_project_name_must_be_plain(self) -> None:
+        # AC-11: refused before any file is read; projects/demo.json exists.
+        for name in ("x/../demo", "../projects/demo", ".", "..", "", "demo/"):
+            with self.subTest(name=name):
+                with self.assertRaises(FabrikmstaError) as cm:
+                    self._load(name)
+                self.assertIn("invalid project name", str(cm.exception))
+        self.assertEqual(self._load("demo")["name"], "demo")
+
 
 if __name__ == "__main__":
     unittest.main()

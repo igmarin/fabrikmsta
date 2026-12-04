@@ -53,6 +53,10 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
     """
     from _accounts import validate_project  # _accounts imports this module
 
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", project) or project in (".", ".."):
+        raise FabrikmstaError(
+            f"invalid project name {project!r}: use letters, digits, '.', '_' and '-' only"
+        )
     where = f"projects/{project}.json"
     cfg = load_json(hub / "projects" / f"{project}.json")
     if not isinstance(cfg, dict):
