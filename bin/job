@@ -883,6 +883,23 @@ class JobContext:
         self.save(self.advance(self.sync(job), "paused", reason, handoff))
         print(f"{job['id']}: paused ({reason}) from {job['paused_from']}")
 
+    def cmd_approve(self, job: dict[str, Any]) -> None:
+        reason = job.get("stop_reason") or ""
+        target = f"{self.project}/{job['id']}"
+        require(
+            job["stage"] == "paused" and reason.startswith("approval: "),
+            f"{target} is in {job['stage']}"
+            + (f" ({reason})" if reason else "")
+            + ", not waiting for approval"
+            + (
+                f"; continue it with `fabrikmsta resume {target}`"
+                if job["stage"] == "paused"
+                else ""
+            ),
+        )
+        self.save(self.advance(self.sync(job), job["paused_from"], approved=True))
+        print(f"{job['id']}: {reason} given, on to {job['stage']}")
+
     def cmd_attempt(self, job: dict[str, Any], entry_json: str) -> None:
         try:
             entry = json.loads(entry_json)
@@ -968,6 +985,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("job")
     sp.add_argument("reason", choices=sorted(STOP_REASONS))
     sp.add_argument("--handoff", help="the handoff file name in the job folder")
+    sp = sub.add_parser("approve", help="continue a job stopped for approval")
+    add_proj(sp)
+    sp.add_argument("job")
     sp = sub.add_parser("attempt")
     add_proj(sp)
     sp.add_argument("job")
@@ -1002,6 +1022,8 @@ def main(argv: list[str] | None = None) -> None:
             ctx.cmd_reject(ctx.resolve(args.job), sys.stdin.read())
         elif args.cmd == "pause":
             ctx.cmd_pause(ctx.resolve(args.job), args.reason, args.handoff)
+        elif args.cmd == "approve":
+            ctx.cmd_approve(ctx.resolve(args.job))
         elif args.cmd == "attempt":
             ctx.cmd_attempt(ctx.resolve(args.job), args.entry)
         elif args.cmd == "agents":

@@ -986,27 +986,66 @@ def _follow_remote_branch(hub: Path, project: str, job: dict[str, Any]) -> None:
     )
 
 
-def cmd_resume(
-    hub: Path, target: str, account: str | None, reviewer: str | None
-) -> int:
-    """Return a paused job to the stage it left and drive it; refuse before any model call."""
+def _split_target(hub: Path, cmd: str, target: str) -> tuple[str, str]:
+    """Check `<project>/<job>` names a registered project and an existing job."""
     project, sep, job_id = target.partition("/")
     if not sep or not project or not job_id or "/" in job_id:
         raise FabrikmstaError(
-            f"resume takes <project>/<job>, got {target!r}; see `fabrikmsta status`"
+            f"{cmd} takes <project>/<job>, got {target!r}; see `fabrikmsta status`"
         )
-    pcfg = load_project_config(hub, project)
-    gcfg = load_global_config(hub)
-    _detect_interrupted(hub, project)
+    load_project_config(hub, project)
     job_file = jobs_dir(hub, project) / job_id / "job.json"
     if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id) or not job_file.exists():
         raise FabrikmstaError(
             f"no job {job_id!r} in project '{project}'; see `fabrikmsta status`"
         )
-    job = load_json(job_file)
+    return project, job_id
+
+
+def _drive_and_report(
+    hub: Path, project: str, job_id: str, override: dict[str, Any] | None = None
+) -> int:
+    try:
+        final = drive_job(hub, project, job_id, override)
+    except FabrikmstaError as exc:
+        print(f"{project}/{job_id}: ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
+    print(f"{project}/{job_id}: finished at {final}")
+    print(_py_bin(hub, "job", "summary", "--project", project, job_id).stdout.strip())
+    return 0
+
+
+def cmd_approve(hub: Path, target: str) -> int:
+    """Move a job past the approval stop it waits at, then drive it; nothing else."""
+    project, job_id = _split_target(hub, "approve", target)
+    res = _py_bin(hub, "job", "approve", "--project", project, job_id, check=False)
+    if res.returncode:
+        raise FabrikmstaError(res.stderr.strip().removeprefix("job: "))
+    print(res.stdout.strip(), flush=True)
+    job = load_json(jobs_dir(hub, project) / job_id / "job.json")
+    _commit_stage(
+        hub, project, job_id, f"{job_id} paused r{job['round']} -> {job['stage']}"
+    )
+    return _drive_and_report(hub, project, job_id)
+
+
+def cmd_resume(
+    hub: Path, target: str, account: str | None, reviewer: str | None
+) -> int:
+    """Return a paused job to the stage it left and drive it; refuse before any model call."""
+    project, job_id = _split_target(hub, "resume", target)
+    pcfg = load_project_config(hub, project)
+    gcfg = load_global_config(hub)
+    _detect_interrupted(hub, project)
+    job = load_json(jobs_dir(hub, project) / job_id / "job.json")
     if job["stage"] != "paused":
         raise FabrikmstaError(
             f"{project}/{job_id} is in {job['stage']}, not paused; only a paused job resumes"
+        )
+    if (job.get("stop_reason") or "").startswith("approval: "):
+        raise FabrikmstaError(
+            f"{project}/{job_id} waits for {job['stop_reason']}, not a resume; "
+            f"continue it with `fabrikmsta approve {project}/{job_id}`"
         )
     stage = job["paused_from"]
     override = None
@@ -1053,14 +1092,7 @@ def cmd_resume(
     _follow_remote_branch(hub, project, job)
     _py_bin(hub, "job", "advance", "--project", project, job_id, stage)
     _commit_stage(hub, project, job_id, f"{job_id} paused r{job['round']} -> {stage}")
-    try:
-        final = drive_job(hub, project, job_id, override)
-    except FabrikmstaError as exc:
-        print(f"{project}/{job_id}: ERROR: {exc}", file=sys.stderr, flush=True)
-        return 1
-    print(f"{project}/{job_id}: finished at {final}")
-    print(_py_bin(hub, "job", "summary", "--project", project, job_id).stdout.strip())
-    return 0
+    return _drive_and_report(hub, project, job_id, override)
 
 
 def _records_unpushed(hub: Path, project: str) -> str | None:
@@ -1232,6 +1264,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--reviewer", help="with --account, for a paused review: whose account changes"
     )
 
+    sp = sub.add_parser("approve", help="continue a job stopped for approval")
+    sp.add_argument("target", metavar="PROJECT/JOB")
+
     sp = sub.add_parser("status")
     sp.add_argument("--project")
 
@@ -1265,6 +1300,8 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(cmd_run(hub, args.project, args.issue))
         elif args.cmd == "resume":
             sys.exit(cmd_resume(hub, args.target, args.account, args.reviewer))
+        elif args.cmd == "approve":
+            sys.exit(cmd_approve(hub, args.target))
         elif args.cmd == "status":
             sys.exit(cmd_status(hub, args.project))
         elif args.cmd == "init":

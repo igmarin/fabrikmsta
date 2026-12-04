@@ -339,6 +339,91 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             q,
         )
 
+    def _approve(self, job_id: str) -> subprocess.CompletedProcess[str]:
+        return self.fx.run_bin("fabrikmsta", "approve", f"demo/{job_id}")
+
+    def _job_by_id(self, job_id: str) -> dict:
+        return json.loads(
+            (self.fx.hub / "state/demo/jobs" / job_id / "job.json").read_text()
+        )
+
+    def test_approve_continues_a_review_stop_to_pr_ready(self) -> None:
+        # AC-2
+        self._set_project(stops=["review"])
+        job = self._run_one(51, "Approve review")
+        res = self._approve(job["id"])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job_by_id(job["id"])
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        self.assertEqual(self._roles_run(job)[-1], "approve")
+        self.assertIn(["pr", "ready", "42"], self._gh_calls())
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(
+            log[:3],
+            [
+                f"{job['id']} approve r1 -> ready",
+                f"{job['id']} paused r1 -> approve",
+                f"{job['id']} review r1 -> paused",
+            ],
+        )
+        again = self._approve(job["id"])  # AC-7: nothing left to approve
+        self.assertEqual(again.returncode, 1)
+        self.assertIn(f"demo/{job['id']} is in ready (pr-ready)", again.stderr)
+        self.assertIn("not waiting for approval", again.stderr)
+
+    def test_approve_each_stop_in_turn(self) -> None:
+        self._set_project(stops=["build", "review"])
+        job = self._run_one(52, "Two stops")
+        self.assertEqual(job["stop_reason"], "approval: build")
+        res = self._approve(job["id"])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job_by_id(job["id"])
+        self.assertEqual(job["stop_reason"], "approval: review")
+        self.assertIn("review-code", self._roles_run(job))
+        self.assertNotIn("approve", self._roles_run(job))
+        res = self._approve(job["id"])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job_by_id(job["id"])["stop_reason"], "pr-ready")
+
+    def test_approve_refuses_a_job_paused_for_another_reason(self) -> None:
+        # AC-7 and the comment of 2026-12-04: approve does not resume.
+        self._run_until_paused()
+        before = (len(self._calls()), self._job())
+        res = self._approve(self.JOB)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(f"demo/{self.JOB} is in paused (quota-paused)", res.stderr)
+        self.assertIn(f"`fabrikmsta resume demo/{self.JOB}`", res.stderr)
+        self.assertEqual((len(self._calls()), self._job()), before)
+        res = self.fx.run_bin("job", "approve", "--project", "demo", self.JOB)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(self._job(), before[1])
+
+    def test_approve_refuses_a_running_or_unknown_job(self) -> None:
+        # AC-7 for a job that is not waiting at all.
+        self.fx.set_issue(53, title="Not waiting")
+        job_id = self.fx.run_bin(
+            "job", "create", "--project", "demo", "53"
+        ).stdout.strip()
+        res = self._approve(job_id)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(
+            f"demo/{job_id} is in intake, not waiting for approval", res.stderr
+        )
+        self.assertEqual(self._calls(), [])
+        res = self._approve("no-such-job")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("no job 'no-such-job'", res.stderr)
+
+    def test_resume_refuses_an_approval_stop(self) -> None:
+        self._set_project(stops=["build"])
+        job = self._run_one(54, "Resume no")
+        before = (len(self._calls()), job)
+        res = self.fx.run_bin("fabrikmsta", "resume", f"demo/{job['id']}")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("waits for approval: build", res.stderr)
+        self.assertIn(f"`fabrikmsta approve demo/{job['id']}`", res.stderr)
+        self.assertEqual((len(self._calls()), self._job_by_id(job["id"])), before)
+
     def _start_fake_rapid_mlx(self) -> list[str]:
         """Serve /v1/models on a free port and make it the only candidate port.
 
