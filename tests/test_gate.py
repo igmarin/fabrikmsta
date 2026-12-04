@@ -294,6 +294,60 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         md = (self.job_dir / "round-1" / "merge-checks.md").read_text()
         self.assertTrue(md.startswith("GATE: FAIL"), md)
         self.assertIn("- M .fabrikmsta/checks/AC-1.sh", md)
+    # #47: an error that is not a failed check exits 2, never 1, and writes no report.
+    def _assert_gate_error(self, *needles: str) -> None:
+        res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        for needle in needles:
+            self.assertIn(needle, res.stderr)
+        self.assertEqual(list(self.job_dir.glob("round-*/checks.md")), [])
+
+    def test_bad_checks_timeout_is_a_gate_error_naming_the_field(self) -> None:
+        for value in ("1800s", None, 0, -5, True, 1.5):
+            with self.subTest(value=value):
+                self._set_cfg(checks_timeout=value)
+                self._assert_gate_error("checks_timeout", "demo.json")
+
+    def test_job_without_worktree_is_a_gate_error(self) -> None:
+        job = self._job()
+        del job["worktree"]
+        (self.job_dir / "job.json").write_text(json.dumps(job))
+        self._assert_gate_error("worktree")
+
+    def test_unexpected_exception_exits_2_with_internal_error(self) -> None:
+        (self.job_dir / "job.json").write_text("{not json")
+        self._assert_gate_error("internal error")
+
+    def test_unexpected_exception_prints_type_message_and_traceback(self) -> None:
+        job = self._job()
+        job["round"] = "one"
+        (self.job_dir / "job.json").write_text(json.dumps(job))
+        res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("gate: internal error: TypeError: ", res.stderr)
+        self.assertIn("Traceback", res.stderr)
+
+    def test_reports_keep_non_ascii_under_the_c_locale(self) -> None:
+        checks = self.fx.hub / "projects" / "demo.checks.sh"
+        checks.write_bytes("#!/usr/bin/env bash\necho '\u2192 caf\u00e9'\n".encode())
+        os.chmod(checks, 0o755)
+        self._security("echo '\u2192 sec'")
+        env = dict(self.fx.env, LC_ALL="C", PYTHONUTF8="0")
+        env.pop("LANG", None)
+        res = subprocess.run(
+            ["python3", str(self.fx.hub / "bin" / "gate"), "--project", "demo", self.job_id],
+            env=env,
+            capture_output=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr.decode(errors="replace"))
+        rd = self.job_dir / "round-1"
+        for name, needle in (
+            ("checks.log", "\u2192 caf\u00e9"),
+            ("checks.md", "\u2192 caf\u00e9"),
+            ("security.log", "\u2192 sec"),
+            ("checks.md", "\u2192 sec"),
+        ):
+            self.assertIn(needle, (rd / name).read_bytes().decode("utf-8"), name)
 
     # AC-3
     def test_failing_security_checks_fail_the_gate(self) -> None:
