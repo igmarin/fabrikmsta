@@ -263,6 +263,38 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertIn("checks_commit", res.stderr)
 
+    # AC-6
+    def _assert_rejected_checks_commit(self, value: str) -> None:
+        self._set_job(checks_commit=value)
+        (self.checks / "AC-1.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        self._commit("builder: loosen AC-1")
+        res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
+        self.assertEqual(res.returncode, 2, res.stdout)
+        self.assertIn("must be a full commit SHA", res.stderr)
+        self.assertFalse((self.job_dir / "round-1" / "checks.md").exists())
+
+    def test_checks_commit_head_is_a_gate_error(self) -> None:
+        self._verifier_commit()
+        self._assert_rejected_checks_commit("HEAD")
+
+    def test_checks_commit_branch_name_is_a_gate_error(self) -> None:
+        self._verifier_commit()
+        self._assert_rejected_checks_commit(self._git("branch", "--show-current"))
+
+    def test_checks_commit_abbreviated_sha_is_a_gate_error(self) -> None:
+        sha = self._verifier_commit()
+        self._assert_rejected_checks_commit(sha[:7])
+
+    def test_merge_mode_fails_on_a_changed_check(self) -> None:
+        self._verifier_commit()
+        (self.checks / "AC-1.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        self._commit("builder: loosen AC-1")
+        res = self.fx.run_bin("gate", "--project", "demo", self.job_id, "--merge")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        md = (self.job_dir / "round-1" / "merge-checks.md").read_text()
+        self.assertTrue(md.startswith("GATE: FAIL"), md)
+        self.assertIn("- M .fabrikmsta/checks/AC-1.sh", md)
+
     # AC-3
     def test_failing_security_checks_fail_the_gate(self) -> None:
         self._security("echo 'secret found'; exit 1")

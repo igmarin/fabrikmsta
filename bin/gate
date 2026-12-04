@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from _common import (
 )
 
 TAIL_LINES = 80
+FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def protected_changes(
@@ -60,7 +62,16 @@ def checks_dir_changes(
     changes; --no-renames splits a rename into its delete and add, and
     --no-replace-objects stops a refs/replace entry from making HEAD read as
     another commit.
+
+    Only a full SHA is accepted: a ref such as HEAD or a branch name would be
+    resolved now, after the builder's commits, and compare HEAD with itself.
     """
+    if not isinstance(checks_commit, str) or not FULL_SHA.fullmatch(checks_commit):
+        raise FabrikmstaError(
+            f"checks_commit {checks_commit!r} must be a full commit SHA "
+            "(40 or 64 lowercase hex characters), not a ref or an abbreviated "
+            "SHA; fix job.json or re-run the verifier"
+        )
     found = run_cmd(
         ["git", "rev-parse", "--verify", "--quiet", f"{checks_commit}^{{commit}}"],
         cwd=worktree,
