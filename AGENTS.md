@@ -80,6 +80,32 @@ Try these before a plain text search:
 - `graphify-out/GRAPH_REPORT.md`: a map of the repository.
 - `gh` for issues and pull requests on `igmarin/fabrikmsta`.
 
+## Code review with ocr
+
+Every PR is reviewed by a provider other than the one that built it. The
+default reviewer is ocr (Open Code Review) on OpenAI `gpt-6.1-sol`, medium
+effort. Reviewer agents follow `~/.agents/skills/open-code-review/SKILL.md`.
+
+```bash
+# The key only exists in interactive shells on this Mac, so wrap the call.
+zsh -ic 'ocr review --audience agent --from main --to <branch> --format json --output <file>'
+zsh -ic 'ocr review --audience agent --commit <sha> --format json --output <file>'
+ocr review --preview --from main --to <branch>   # dry run, no model call
+```
+
+- Run from the repo root. Read the whole output file; do not pipe it through
+  `head` or `tail`.
+- `status` is `complete`, `partial`, `failed` or `skipped`. `comments[]` holds
+  the findings. Zero comments with `status: complete` is a clean review.
+- Each comment is a claim to check against the code, not a verdict. Report it
+  as reproduced (with how) or uncertain.
+- ocr skips Markdown and, by default, `tests/`. A docs-only or tests-only diff
+  returns nothing, so those need a reviewer agent reading the diff.
+- Never print the key, and never write it into a file.
+- Model settings: `~/.opencodereview/config.json` (per user). On GitHub:
+  `.github/workflows/ocr-review.yml`; comment `/open-code-review` on a PR to
+  run it again.
+
 ## Code style
 
 - Follow the file you are editing: `argparse` subcommands, small functions,
