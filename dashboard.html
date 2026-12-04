@@ -153,7 +153,7 @@
       if (p.error) return `<details class="roles" open><summary>${esc(proj)} · config error</summary><div class="err">${esc(p.error)}</div></details>`;
       const rows = (p.roles || []).map(r => `<tr>
         <td class="role">${esc(r.role)}</td>
-        <td>${esc(engineText(r))}</td>
+        <td>${esc([r.account, r.model, r.effort].filter(Boolean).join(' · '))}${r.profile ? ` <span class="muted">(${esc(r.profile)})</span>` : ''}</td>
         <td class="muted">${r.fallback && r.fallback.length ? '→ fallback ' + esc(r.fallback.join(', ')) : ''}</td>
         <td class="skills muted">skills: ${r.skills && r.skills.length ? esc(r.skills.join(', ')) : '—'}</td></tr>`).join('');
       const key = `roles-open:${proj}`;
