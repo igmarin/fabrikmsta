@@ -57,16 +57,16 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
     cfg = load_json(hub / "projects" / f"{project}.json")
     if not isinstance(cfg, dict):
         raise FabrikmstaError(f"{where} must hold a JSON object")
-    if cfg.setdefault("name", project) != project:
-        raise FabrikmstaError(
-            f'{where} says "name": {cfg["name"]!r}; a project file must carry its '
-            f'own file name, so set "name" to "{project}" or remove it'
-        )
     missing = [k for k in ("allowed_accounts", "records_remote") if k not in cfg]
     if missing:
         raise FabrikmstaError(
             f"{where} is missing {', '.join(missing)}; add them (allowed_accounts "
             f'lists the config.json accounts this project may use; records_remote may be "")'
+        )
+    if cfg.setdefault("name", project) != project:
+        raise FabrikmstaError(
+            f'{where} says "name": {cfg["name"]!r}; a project file must carry its '
+            f'own file name, so set "name" to "{project}" or remove it'
         )
     cfg.setdefault("env_allow", [])
     repo = cfg.get("repo_path")
