@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _accounts import profile_problem
 from _common import (
     FabrikmstaError,
     checks_script,
@@ -33,6 +34,37 @@ def _check_cli(name: str, cmd: list[str]) -> tuple[bool, str]:
         return False, lines[0] if lines else f"exit {res.returncode}"
     out = res.stdout.strip().splitlines()
     return True, out[0] if out else "ok"
+
+
+def profile_checks(gcfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
+    """One (label, ok, detail) per config.json profile: its account, model and
+    effort, failing when the profile is malformed or names an undefined account."""
+    profiles = gcfg.get("profiles", {})
+    if not isinstance(profiles, dict):
+        return [("profiles", False, f"must be a JSON object, got {profiles!r}")]
+    accounts = gcfg.get("accounts")
+    if not isinstance(accounts, dict):
+        accounts = {}  # every profile then reports its account as not defined
+    rows = []
+    for name, profile in sorted(profiles.items()):
+        label = f"profile:{name}"
+        problem = profile_problem(profile)
+        if problem:
+            rows.append((label, False, f"{problem}; fix it in config.json profiles"))
+            continue
+        detail = f"{profile['account']} {profile['model']} {profile.get('effort', '-')}"
+        if profile["account"] not in accounts:
+            rows.append(
+                (
+                    label,
+                    False,
+                    f"{detail}: account '{profile['account']}' is not defined in "
+                    "config.json accounts; define it or pick a defined account",
+                )
+            )
+        else:
+            rows.append((label, True, detail))
+    return rows
 
 
 def used_providers(pcfgs: list[dict[str, Any]], accounts: dict[str, Any]) -> set[str]:
@@ -126,6 +158,8 @@ def run_doctor() -> int:
                 f"unsupported provider(s) in projects: {', '.join(sorted(unknown))}",
             )
         )
+
+    checks += profile_checks(gcfg)
 
     for label, ok, detail in checks:
         tag = "[ok]" if ok else "[fail]"

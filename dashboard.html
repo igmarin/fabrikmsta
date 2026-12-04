@@ -112,8 +112,10 @@
     }
     const timer = ts => `<span class="since" data-since="${esc(ts)}">${esc(since(ts))}</span>`;
 
+    const parts = (...xs) => xs.filter(Boolean).join(' · ');
+
     function engineText(e) {
-      return e ? [e.provider, e.model, e.effort].filter(Boolean).join(' · ') : '';
+      return e ? parts(e.provider, e.model, e.effort) : '';
     }
 
     function stateLine(j) {
@@ -153,7 +155,7 @@
       if (p.error) return `<details class="roles" open><summary>${esc(proj)} · config error</summary><div class="err">${esc(p.error)}</div></details>`;
       const rows = (p.roles || []).map(r => `<tr>
         <td class="role">${esc(r.role)}</td>
-        <td>${esc(engineText(r))}</td>
+        <td>${esc(parts(r.account, r.provider, r.model, r.effort))}${r.profile ? ` <span class="muted">(${esc(r.profile)})</span>` : ''}</td>
         <td class="muted">${r.fallback && r.fallback.length ? '→ fallback ' + esc(r.fallback.join(', ')) : ''}</td>
         <td class="skills muted">skills: ${r.skills && r.skills.length ? esc(r.skills.join(', ')) : '—'}</td></tr>`).join('');
       const key = `roles-open:${proj}`;

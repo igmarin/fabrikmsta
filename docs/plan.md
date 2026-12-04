@@ -168,6 +168,7 @@ Each project explicitly defines how roles map to engines and models:
 }
 ```
 
+- `profiles` (in `config.json`): `{"<name>": {"account": "<account>", "model": "<model>", "effort": "<optional>"}}`. Wherever an entry above is allowed (a role, a reviewer, a `routing` or `surface_reviewers` entry, a `fallback` item) a project may write the profile name as a string (`"build": "builder"`), a full object (used as written), or an object with `"profile": "<name>"` plus keys that override it. `_accounts.expand_profiles` expands these inside `load_project_config`, before `validate_project`, so a profile's account is checked against `allowed_accounts` and `only_projects` like a spelled-out one. An unknown name is an error naming the path and the defined profiles. A profile holds only `account`, `model` and `effort`.
 - `worktree_mode`: `"hub"` puts worktrees under `worktrees/<project>/<job-id>` (leaves target repo untouched); `"repo"` uses `<repo>/.worktrees/<job-id>` if a stack requires local paths inside the repo.
 - `auto_merge`: `false` (default) stops at `ready` (`PR ready` + `a-chambear:ready` label); `true` runs `sync origin/<base>` + re-gate + `gh pr merge`.
 

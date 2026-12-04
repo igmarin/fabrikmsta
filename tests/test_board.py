@@ -15,6 +15,7 @@ from unittest import mock
 from tests.helpers import REAL_HUB
 
 sys.path.insert(0, str(REAL_HUB / "bin"))
+import _accounts
 import _board
 
 T0 = "2026-12-02T10:00:00Z"
@@ -38,6 +39,9 @@ class TestBoard(unittest.TestCase):
         self.pcfg.update({"name": "demo", "repo_path": str(self.hub), "concurrency": 3})
         self.pcfg["roles"]["build"]["skills"] = ["~/.agents/skills/rust-best-practices"]
         (self.hub / "projects" / "demo.json").write_text(json.dumps(self.pcfg))
+        # The loader hands the board expanded entries; do the same for the raw template.
+        gcfg = json.loads((self.hub / "config.json").read_text())
+        self.pcfg = _accounts.expand_profiles(gcfg, self.pcfg)
         self.jobs = self.hub / "state" / "demo" / "jobs"
 
     def tearDown(self) -> None:
@@ -272,6 +276,18 @@ class TestBoard(unittest.TestCase):
         self.assertIn("review:low", roles)
         self.assertIn("ui→ux", roles)
         self.assertIn("security→security", roles)
+
+    def test_state_roles_carry_resolved_values_and_profile_name(self) -> None:
+        # AC-8: through the loader, as /api/state does.
+        state = _board.build_state(self.hub)
+        rows = {r["role"]: r for r in state["projects"]["demo"]["roles"]}
+        build = rows["build"]
+        self.assertEqual(
+            (build["account"], build["model"], build["effort"], build["profile"]),
+            ("codex-a", "gpt-6.1-terra", "medium", "builder"),
+        )
+        self.assertEqual(rows["spec"]["profile"], None)  # spelled out, no profile
+        self.assertEqual(rows["spec"]["model"], "sonnet")
 
     def test_build_state_skips_unreadable_jobs(self) -> None:
         self._job("001-ok")

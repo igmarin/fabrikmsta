@@ -19,13 +19,10 @@
   "records_remote": "",
   "roles": {
     "intake": {
-      "account": "claude-a",
-      "model": "fable",
-      "effort": "medium",
+      "profile": "orchestrator",
       "fallback": [
         {
-          "account": "claude-a",
-          "model": "opus",
+          "profile": "reviewer-cross",
           "effort": "high"
         }
       ]
@@ -35,21 +32,16 @@
       "model": "sonnet"
     },
     "build": {
-      "account": "codex-a",
-      "model": "gpt-6.1-terra",
-      "effort": "medium",
+      "profile": "builder",
       "skills": [
         "~/.agents/skills/rust-best-practices"
       ]
     },
     "approver": {
-      "account": "claude-a",
-      "model": "fable",
-      "effort": "medium",
+      "profile": "orchestrator",
       "fallback": [
         {
-          "account": "claude-a",
-          "model": "opus",
+          "profile": "reviewer-cross",
           "effort": "high"
         }
       ]
@@ -58,21 +50,17 @@
   "routing": {
     "low": {
       "code": {
-        "account": "mlx-local",
-        "model": "qwen3.6-35b-4bit"
+        "profile": "local-small"
       }
     },
     "medium": {
       "code": {
-        "account": "codex-a",
-        "model": "gpt-6.1-terra",
-        "effort": "medium"
+        "profile": "builder"
       }
     },
     "high": {
       "code": {
-        "account": "claude-a",
-        "model": "opus",
+        "profile": "reviewer-cross",
         "skills": [
           "~/.agents/skills/rust-review"
         ]
@@ -92,8 +80,7 @@
     },
     "security": {
       "security": {
-        "account": "claude-a",
-        "model": "opus",
+        "profile": "reviewer-security",
         "skills": [
           "~/.agents/skills/rust-review"
         ]
