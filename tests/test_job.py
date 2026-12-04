@@ -340,6 +340,37 @@ class TestJobSpine(unittest.TestCase):
         self.assertIn(f"`fabrikmsta approve demo/{job_id}`", res.stderr)
         self.assertEqual(self._job(job_id)["stage"], "paused")
 
+    def test_job_made_before_stops_uses_project_stops_and_never_merges(self) -> None:
+        # A job.json without stops_in_force or end (the real rs-nightshift job 001).
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg.update(stops=["build"], end="merge", review_mode="blocking")
+        cfg_path.write_text(json.dumps(cfg))
+        job_id, job_dir, wt = self._job_in_build()
+        job = self._job(job_id)
+        del job["stops_in_force"], job["end"]
+        (job_dir / "job.json").write_text(json.dumps(job))
+        self._commit(wt, "a.txt", push=True)
+        self.fx.add_pr(99, job["branch"], draft=True)
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        run = self.fx.run_bin
+        self.assertEqual(
+            run("job", "advance", "--project", "demo", job_id, "gate").returncode, 0
+        )
+        self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
+        res = run("job", "advance", "--project", "demo", job_id, "review")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["stop_reason"], "approval: build")
+        res = run("job", "approve", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        (job_dir / "round-1" / "review-code.md").write_text("VERDICT: PASS\n")
+        res = run("job", "advance", "--project", "demo", job_id, "approve")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        (job_dir / "decision.md").write_text("APPROVE\n\n## Summary\n- Ok.\n")
+        res = run("job", "advance", "--project", "demo", job_id, "merging")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("ends at ready-pr, not merge", res.stderr)
+
     def test_create_refuses_when_config_has_no_stop_labels(self) -> None:
         cfg_path = self.fx.hub / "config.json"
         gcfg = json.loads(cfg_path.read_text())

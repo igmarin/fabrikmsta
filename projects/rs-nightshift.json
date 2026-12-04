@@ -3,7 +3,6 @@
   "repo_path": "/Users/igmarin/Developer/Personal/rs-nightshift",
   "base_branch": "main",
   "merge_method": "squash",
-  "auto_merge": false,
   "stops": [],
   "end": "ready-pr",
   "client": false,

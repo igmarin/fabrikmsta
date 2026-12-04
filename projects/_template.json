@@ -3,7 +3,6 @@
   "repo_path": "/ABS/PATH/TO/REPO",
   "base_branch": "main",
   "merge_method": "squash",
-  "auto_merge": false,
   "_stops_note": "stops lists where a job waits for your `fabrikmsta approve`: any of plan, build (after its checks pass), review, or [] for none. An issue label a-chambear:stop-<stage> adds one for that job; nothing removes one. end is where a job finishes: draft-pr, ready-pr or merge. merge needs review_mode blocking, and on a client project (client: true) also client_allows_merge: true.",
   "stops": [],
   "end": "ready-pr",

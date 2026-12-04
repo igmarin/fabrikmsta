@@ -151,7 +151,6 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
     cfg["repo_path"] = str(Path(repo).expanduser().resolve())
     cfg.setdefault("base_branch", "main")
     cfg.setdefault("merge_method", "squash")
-    cfg.setdefault("auto_merge", False)
     cfg.setdefault("concurrency", 2)
     cfg.setdefault("max_rounds", 3)
     cfg.setdefault("checks_timeout", 1800)
