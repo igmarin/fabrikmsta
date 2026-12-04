@@ -70,7 +70,8 @@ class TestBoard(unittest.TestCase):
 
     def _view(self, job_id: str = "001-ok") -> dict:
         job = json.loads((self.jobs / job_id / "job.json").read_text())
-        return _board.job_view(self.hub, "demo", self.pcfg, job)
+        accounts = json.loads((self.hub / "config.json").read_text())["accounts"]
+        return _board.job_view(self.hub, "demo", self.pcfg, job, accounts)
 
     def test_is_alive_checks_command_line_marker(self) -> None:
         self.assertTrue(_board.is_alive(os.getpid(), marker="python"))

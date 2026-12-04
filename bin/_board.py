@@ -176,9 +176,16 @@ def _review_status(job_dir: Path, job: dict[str, Any]) -> dict[str, str]:
 
 
 def job_view(
-    hub: Path, project: str, pcfg: dict[str, Any], job: dict[str, Any]
+    hub: Path,
+    project: str,
+    pcfg: dict[str, Any],
+    job: dict[str, Any],
+    accounts: dict[str, Any],
 ) -> dict[str, Any]:
-    """job.json plus what the board needs: liveness, timing, engine, error, waiting reason."""
+    """job.json plus what the board needs: liveness, timing, engine, error, waiting reason.
+
+    `accounts` is config.json "accounts", only to show each account's provider.
+    """
     job_dir = jobs_dir(hub, project) / job["id"]
     running_file = _read_json(job_dir / "running.json")
     running = bool(
@@ -197,7 +204,6 @@ def job_view(
             "%Y-%m-%dT%H:%M:%SZ"
         )
 
-    accounts = load_global_config(hub).get("accounts", {})
     if stage == "review":
         engine: Any = {
             r: _engine(s, accounts)
@@ -273,6 +279,9 @@ def roles_summary(
 
 def build_state(hub: Path) -> dict[str, Any]:
     """The /api/state payload for every registered project."""
+    # Read once per render for display. load_project_config still reads and
+    # validates against its own fresh copy on every load.
+    accounts = load_global_config(hub).get("accounts", {})
     projects: dict[str, Any] = {}
     for project in list_projects(hub):
         try:
@@ -291,11 +300,11 @@ def build_state(hub: Path) -> dict[str, Any]:
         for jd in sorted(pdir.iterdir()) if pdir.exists() else []:
             job = _read_json(jd / "job.json")
             if job and "id" in job and "stage" in job:
-                views.append(job_view(hub, project, pcfg, job))
+                views.append(job_view(hub, project, pcfg, job, accounts))
         projects[project] = {
             "concurrency": int(pcfg.get("concurrency", 0)),
             "running_count": sum(1 for v in views if v["running"]),
-            "roles": roles_summary(pcfg, load_global_config(hub).get("accounts", {})),
+            "roles": roles_summary(pcfg, accounts),
             "jobs": views,
         }
     return {"projects": projects}
