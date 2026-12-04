@@ -28,7 +28,7 @@ class TestFabrikmstaLoop(unittest.TestCase):
     def _install_fake_providers(self) -> None:
         # Fake claude handles intake + approver (fable), spec-writer, and any claude reviewer
         claude_bin = self.fx.fake_bin / "claude"
-        claude_bin.write_text(f'''#!/usr/bin/env python3
+        claude_bin.write_text(f"""#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
 prompt = sys.argv[-1]
@@ -44,12 +44,12 @@ elif "**spec-writer**" in prompt:
     print(json.dumps({{"result": "# Spec\\n\\n## Summary\\n- Add hello.txt\\n\\n## Acceptance Criteria\\n1. hello.txt exists.\\n"}}))
 else:
     print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Local MLX review ok.\\n"}}))
-''')
+""")
         os.chmod(claude_bin, 0o755)
 
         # Fake codex handles builder: commits, pushes branch, creates draft PR in gh_state, writes build.md
         codex_bin = self.fx.fake_bin / "codex"
-        codex_bin.write_text(f'''#!/usr/bin/env python3
+        codex_bin.write_text(f"""#!/usr/bin/env python3
 import json, subprocess, sys
 from pathlib import Path
 
@@ -70,7 +70,7 @@ gh_state_path.write_text(json.dumps(gh_state))
 
 Path(out_file).write_text("STATUS: READY\\n\\n# Build: Round 1\\n\\n## Summary\\n- Added hello.txt.\\n")
 print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
-''')
+""")
         os.chmod(codex_bin, 0o755)
 
         # Update demo project's low reviewer to use codex or claude so rapid-mlx live server isn't required
@@ -94,11 +94,22 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
 
     def test_parallel_reviewers_reach_ready(self) -> None:
         claude = self.fx.fake_bin / "claude"
-        claude.write_text(claude.read_text().replace("SURFACES: none", "SURFACES: ui, security"))
+        claude.write_text(
+            claude.read_text().replace("SURFACES: none", "SURFACES: ui, security")
+        )
         self.fx.set_issue(16, title="Multi review")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        job = json.loads((self.fx.hub / "state" / "demo" / "jobs" / "001-multi-review" / "job.json").read_text())
+        job = json.loads(
+            (
+                self.fx.hub
+                / "state"
+                / "demo"
+                / "jobs"
+                / "001-multi-review"
+                / "job.json"
+            ).read_text()
+        )
         self.assertEqual(job["stage"], "ready", res.stdout)
         self.assertEqual(set(job["reviews"]), {"code", "ux", "ui", "security"})
 
@@ -106,7 +117,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         real = self.fx.fake_bin / "claude-real"
         (self.fx.fake_bin / "claude").rename(real)
         calls = self.fx.hub / "claude-calls.log"
-        (self.fx.fake_bin / "claude").write_text(f'''#!/usr/bin/env python3
+        (self.fx.fake_bin / "claude").write_text(f"""#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
 model, effort = args[args.index("--model") + 1], (args[args.index("--effort") + 1] if "--effort" in args else "-")
@@ -115,7 +126,7 @@ with open({str(calls)!r}, "a") as f:
 if model == "fable":
     sys.exit(1)
 os.execv({str(real)!r}, [{str(real)!r}, *args])
-''')
+""")
         os.chmod(self.fx.fake_bin / "claude", 0o755)
         self.fx.set_issue(17, title="Fallback intake")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
@@ -130,7 +141,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         (self.fx.fake_bin / "claude").rename(real)
         seen = self.fx.tmp / "seen-running.jsonl"
         jobs = self.fx.hub / "state" / "demo" / "jobs"
-        (self.fx.fake_bin / "claude").write_text(f'''#!/usr/bin/env python3
+        (self.fx.fake_bin / "claude").write_text(f"""#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
 args = sys.argv[1:]
@@ -140,7 +151,7 @@ with open({str(seen)!r}, "a") as f:
 if {fail_fable!r} and args[args.index("--model") + 1] == "fable":
     sys.exit(1)
 os.execv({str(real)!r}, [{str(real)!r}, *args])
-''')
+""")
         os.chmod(self.fx.fake_bin / "claude", 0o755)
         return seen
 
@@ -155,7 +166,9 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.assertEqual(intake["round"], 0)
         self.assertIsInstance(intake["pid"], int)
         self.assertTrue(intake["started"].endswith("Z"))
-        self.assertFalse(list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json")))
+        self.assertFalse(
+            list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json"))
+        )
 
     def test_fallback_updates_running_engine(self) -> None:
         seen = self._wrap_claude_recording_running(fail_fable=True)
@@ -167,15 +180,24 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.assertEqual(records[1]["engine"]["effort"], "high")
 
     def test_issue_mode_logs_error_event_and_clears_running_file(self) -> None:
-        (self.fx.fake_bin / "claude").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
+        (self.fx.fake_bin / "claude").write_text(
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n"
+        )
         os.chmod(self.fx.fake_bin / "claude", 0o755)
         self.fx.set_issue(18, title="Issue mode error")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", "--issue", "18")
         self.assertEqual(res.returncode, 1)
         self.assertIn("ERROR:", res.stderr)
-        events = [json.loads(l) for l in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()]
-        self.assertEqual([e["stage"] for e in events if e["event"] == "error"], ["intake"])
-        self.assertFalse(list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json")))
+        events = [
+            json.loads(l)
+            for l in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual(
+            [e["stage"] for e in events if e["event"] == "error"], ["intake"]
+        )
+        self.assertFalse(
+            list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json"))
+        )
 
     def _set_build_skills(self, skills: list[str]) -> None:
         cfg_path = self.fx.hub / "projects" / "demo.json"
@@ -186,14 +208,21 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
     def test_build_prompt_includes_skill(self) -> None:
         skill = self.fx.tmp / "demo-skill"
         skill.mkdir()
-        (skill / "SKILL.md").write_text("---\nname: demo-skill\n---\nAlways add a test.\n")
+        (skill / "SKILL.md").write_text(
+            "---\nname: demo-skill\n---\nAlways add a test.\n"
+        )
         self._set_build_skills([str(skill)])
         self.fx.set_issue(19, title="Skill build")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        prompt = (self.fx.hub / "state/demo/jobs/001-skill-build/logs/build-r1.prompt.md").read_text()
+        prompt = (
+            self.fx.hub / "state/demo/jobs/001-skill-build/logs/build-r1.prompt.md"
+        ).read_text()
         self.assertIn("## Skill: demo-skill", prompt)
-        self.assertLess(prompt.index("Write your final build report to"), prompt.index("Always add a test."))
+        self.assertLess(
+            prompt.index("Write your final build report to"),
+            prompt.index("Always add a test."),
+        )
 
     def test_missing_skill_fails_build_before_model_call(self) -> None:
         self._set_build_skills(["/nonexistent"])
@@ -201,10 +230,16 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 1)
         self.assertIn("skill not found", res.stderr)
-        self.assertFalse((self.fx.hub / "state/demo/jobs/001-missing-skill/logs/build-r1.json").exists())
+        self.assertFalse(
+            (
+                self.fx.hub / "state/demo/jobs/001-missing-skill/logs/build-r1.json"
+            ).exists()
+        )
 
     def test_fabrikmsta_run_exits_nonzero_without_looping_on_stage_error(self) -> None:
-        (self.fx.fake_bin / "claude").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
+        (self.fx.fake_bin / "claude").write_text(
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n"
+        )
         os.chmod(self.fx.fake_bin / "claude", 0o755)
         self.fx.set_issue(16, title="Failing intake")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")

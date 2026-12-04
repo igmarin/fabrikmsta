@@ -34,25 +34,39 @@ def route_job(project: str, job_id: str) -> dict[str, dict[str, str]]:
     risk = intake.get("risk")
     routing_map = pcfg.get("routing", {})
     if risk not in routing_map:
-        raise FabrikmstaError(f"risk {risk!r} missing from projects/{project}.json routing")
+        raise FabrikmstaError(
+            f"risk {risk!r} missing from projects/{project}.json routing"
+        )
 
     reviewers = dict(routing_map[risk])
     surface_map = pcfg.get("surface_reviewers", {})
     for surface in intake.get("surfaces", []):
         if surface not in surface_map:
-            raise FabrikmstaError(f"surface {surface!r} missing from projects/{project}.json surface_reviewers")
+            raise FabrikmstaError(
+                f"surface {surface!r} missing from projects/{project}.json surface_reviewers"
+            )
         reviewers.update(surface_map[surface])
 
     agents = {"reviewers": reviewers}
     res2 = subprocess.run(
-        [sys.executable, str(job_bin), "agents", "--project", project, job_id, json.dumps(agents)],
+        [
+            sys.executable,
+            str(job_bin),
+            "agents",
+            "--project",
+            project,
+            job_id,
+            json.dumps(agents),
+        ],
         capture_output=True,
         text=True,
     )
     if res2.returncode != 0:
         raise FabrikmstaError(res2.stderr.strip())
 
-    desc = ", ".join(f"{r}={spec['provider']}:{spec['model']}" for r, spec in reviewers.items())
+    desc = ", ".join(
+        f"{r}={spec['provider']}:{spec['model']}" for r, spec in reviewers.items()
+    )
     print(f"{project}/{job_id}: reviewers {desc}")
     return reviewers
 

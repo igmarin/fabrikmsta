@@ -21,7 +21,11 @@ T0 = "2026-12-02T10:00:00Z"
 
 
 def _epoch(ts: str) -> float:
-    return datetime.fromisoformat(ts.replace("Z", "+00:00")).replace(tzinfo=timezone.utc).timestamp()
+    return (
+        datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        .replace(tzinfo=timezone.utc)
+        .timestamp()
+    )
 
 
 class TestBoard(unittest.TestCase):
@@ -39,11 +43,23 @@ class TestBoard(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
-    def _job(self, job_id: str = "001-ok", stage: str = "build", rnd: int = 1, **extra) -> Path:
+    def _job(
+        self, job_id: str = "001-ok", stage: str = "build", rnd: int = 1, **extra
+    ) -> Path:
         d = self.jobs / job_id
         (d / "logs").mkdir(parents=True, exist_ok=True)
-        job = {"id": job_id, "issue": 1, "title": "Add flag", "stage": stage, "round": rnd, "round_limit": 3,
-               "pr": None, "cost_usd": 0.0, "agents": {}, **extra}
+        job = {
+            "id": job_id,
+            "issue": 1,
+            "title": "Add flag",
+            "stage": stage,
+            "round": rnd,
+            "round_limit": 3,
+            "pr": None,
+            "cost_usd": 0.0,
+            "agents": {},
+            **extra,
+        }
         (d / "job.json").write_text(json.dumps(job))
         return d
 
@@ -64,8 +80,17 @@ class TestBoard(unittest.TestCase):
     def test_running_only_with_live_pid(self) -> None:
         d = self._job()
         engine = {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"}
-        (d / "running.json").write_text(json.dumps(
-            {"pid": os.getpid(), "stage": "build", "round": 1, "started": T0, "engine": engine}))
+        (d / "running.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "stage": "build",
+                    "round": 1,
+                    "started": T0,
+                    "engine": engine,
+                }
+            )
+        )
         with mock.patch.object(_board, "is_alive", lambda *a, **k: True):
             v = self._view()
         self.assertTrue(v["running"])
@@ -74,16 +99,33 @@ class TestBoard(unittest.TestCase):
         with mock.patch.object(_board, "is_alive", lambda *a, **k: False):
             v = self._view()
         self.assertFalse(v["running"])
-        self.assertEqual(v["current_engine"], {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"})
+        self.assertEqual(
+            v["current_engine"],
+            {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
+        )
 
     def test_current_engine_for_review_is_per_reviewer(self) -> None:
-        reviewers = {"code": {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
-                     "security": {"provider": "claude", "model": "opus", "skills": ["x"]}}
+        reviewers = {
+            "code": {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
+            "security": {"provider": "claude", "model": "opus", "skills": ["x"]},
+        }
         d = self._job(stage="review", agents={"reviewers": reviewers})
         v = self._view()
-        self.assertEqual(v["current_engine"]["security"], {"provider": "claude", "model": "opus", "effort": None})
-        (d / "running.json").write_text(json.dumps({"pid": 1, "stage": "review", "round": 1, "started": T0,
-                                                    "engine": {"provider": "codex", "model": "gpt-6.1-terra"}}))
+        self.assertEqual(
+            v["current_engine"]["security"],
+            {"provider": "claude", "model": "opus", "effort": None},
+        )
+        (d / "running.json").write_text(
+            json.dumps(
+                {
+                    "pid": 1,
+                    "stage": "review",
+                    "round": 1,
+                    "started": T0,
+                    "engine": {"provider": "codex", "model": "gpt-6.1-terra"},
+                }
+            )
+        )
         with mock.patch.object(_board, "is_alive", lambda *a, **k: True):
             v = self._view()
         self.assertTrue(v["running"])
@@ -91,21 +133,71 @@ class TestBoard(unittest.TestCase):
 
     def test_last_error_from_telemetry_newer_than_stage_start(self) -> None:
         d = self._job()
-        self._event(json.dumps({"ts": T0, "job": "001-ok", "stage": "build", "round": 1, "event": "stage_start"}))
+        self._event(
+            json.dumps(
+                {
+                    "ts": T0,
+                    "job": "001-ok",
+                    "stage": "build",
+                    "round": 1,
+                    "event": "stage_start",
+                }
+            )
+        )
         tel = d / "logs" / "build-r1.json"
-        tel.write_text(json.dumps({"stage": "build", "exit_code": 1, "error": "model not supported"}))
+        tel.write_text(
+            json.dumps(
+                {"stage": "build", "exit_code": 1, "error": "model not supported"}
+            )
+        )
         os.utime(tel, (_epoch(T0) + 300, _epoch(T0) + 300))
-        self.assertEqual(self._view()["last_error"], {"stage": "build", "error": "model not supported"})
+        self.assertEqual(
+            self._view()["last_error"],
+            {"stage": "build", "error": "model not supported"},
+        )
         os.utime(tel, (_epoch(T0) - 300, _epoch(T0) - 300))
         self.assertIsNone(self._view()["last_error"])
 
     def test_last_error_from_error_event_after_stage_start(self) -> None:
         self._job()
-        self._event(json.dumps({"ts": T0, "job": "001-ok", "stage": "build", "round": 1, "event": "stage_start"}))
-        self._event(json.dumps({"ts": T0, "job": "001-ok", "stage": "build", "round": 1, "event": "error",
-                                "detail": "skill not found: /x/SKILL.md\nmore"}))
-        self.assertEqual(self._view()["last_error"], {"stage": "build", "error": "skill not found: /x/SKILL.md"})
-        self._event(json.dumps({"ts": T0, "job": "001-ok", "stage": "build", "round": 1, "event": "stage_start"}))
+        self._event(
+            json.dumps(
+                {
+                    "ts": T0,
+                    "job": "001-ok",
+                    "stage": "build",
+                    "round": 1,
+                    "event": "stage_start",
+                }
+            )
+        )
+        self._event(
+            json.dumps(
+                {
+                    "ts": T0,
+                    "job": "001-ok",
+                    "stage": "build",
+                    "round": 1,
+                    "event": "error",
+                    "detail": "skill not found: /x/SKILL.md\nmore",
+                }
+            )
+        )
+        self.assertEqual(
+            self._view()["last_error"],
+            {"stage": "build", "error": "skill not found: /x/SKILL.md"},
+        )
+        self._event(
+            json.dumps(
+                {
+                    "ts": T0,
+                    "job": "001-ok",
+                    "stage": "build",
+                    "round": 1,
+                    "event": "stage_start",
+                }
+            )
+        )
         self.assertIsNone(self._view()["last_error"])
 
     def test_waiting_stage_started_from_job_json_mtime(self) -> None:
@@ -115,30 +207,50 @@ class TestBoard(unittest.TestCase):
 
     def test_waiting_reasons(self) -> None:
         d = self._job(stage="needs-info")
-        (d / "intake.md").write_text("DECISION: NEEDS-INFO\n\n## Questions\n- Which DB?\n")
+        (d / "intake.md").write_text(
+            "DECISION: NEEDS-INFO\n\n## Questions\n- Which DB?\n"
+        )
         self.assertEqual(self._view()["waiting_reason"], "Which DB?")
         d = self._job(stage="needs-human")
-        (d / "decision.md").write_text("ESCALATE\n\n## Why\nRisky.\n\n## For the Human\nApprove the CI change.\n")
+        (d / "decision.md").write_text(
+            "ESCALATE\n\n## Why\nRisky.\n\n## For the Human\nApprove the CI change.\n"
+        )
         self.assertEqual(self._view()["waiting_reason"], "Approve the CI change.")
         (d / "decision.md").write_text("ESCALATE\n\n## Why\nTouches billing.\n")
         self.assertEqual(self._view()["waiting_reason"], "Touches billing.")
         (d / "decision.md").unlink()
-        (d / "build.md").write_text("STATUS: BLOCKED\n\n## Summary\n- Needs a product decision on output format.\n")
-        self.assertEqual(self._view()["waiting_reason"], "Needs a product decision on output format.")
-        (d / "build.md").write_text("STATUS: BLOCKED\n\n## Summary\n- Tried two formats.\n\n## Blocked\n- No schema for --json.\n")
+        (d / "build.md").write_text(
+            "STATUS: BLOCKED\n\n## Summary\n- Needs a product decision on output format.\n"
+        )
+        self.assertEqual(
+            self._view()["waiting_reason"], "Needs a product decision on output format."
+        )
+        (d / "build.md").write_text(
+            "STATUS: BLOCKED\n\n## Summary\n- Tried two formats.\n\n## Blocked\n- No schema for --json.\n"
+        )
         self.assertEqual(self._view()["waiting_reason"], "No schema for --json.")
 
     def test_review_status_from_files(self) -> None:
-        reviewers = {"code": {"provider": "codex", "model": "m"}, "security": {"provider": "claude", "model": "opus"}}
+        reviewers = {
+            "code": {"provider": "codex", "model": "m"},
+            "security": {"provider": "claude", "model": "opus"},
+        }
         d = self._job(stage="review", agents={"reviewers": reviewers})
         (d / "round-1").mkdir()
-        (d / "round-1" / "review-code.md").write_text("VERDICT: PASS\n\n## Summary\n- ok\n")
-        self.assertEqual(self._view()["review_status"], {"code": "PASS", "security": "pending"})
+        (d / "round-1" / "review-code.md").write_text(
+            "VERDICT: PASS\n\n## Summary\n- ok\n"
+        )
+        self.assertEqual(
+            self._view()["review_status"], {"code": "PASS", "security": "pending"}
+        )
 
     def test_roles_summary_lists_fallback_and_skill_names(self) -> None:
         rows = _board.roles_summary(self.pcfg)
         intake = next(r for r in rows if r["role"] == "intake")
-        self.assertEqual((intake["model"], intake["effort"], intake["fallback"]), ("fable", "medium", ["opus"]))
+        self.assertEqual(
+            (intake["model"], intake["effort"], intake["fallback"]),
+            ("fable", "medium", ["opus"]),
+        )
         build = next(r for r in rows if r["role"] == "build")
         self.assertEqual(build["skills"], ["rust-best-practices"])
         roles = [r["role"] for r in rows]
@@ -161,7 +273,17 @@ class TestBoard(unittest.TestCase):
 
     def test_stage_started_ignores_malformed_event_lines(self) -> None:
         self._job()
-        self._event(json.dumps({"ts": T0, "job": "001-ok", "stage": "build", "round": 1, "event": "stage_start"}))
+        self._event(
+            json.dumps(
+                {
+                    "ts": T0,
+                    "job": "001-ok",
+                    "stage": "build",
+                    "round": 1,
+                    "event": "stage_start",
+                }
+            )
+        )
         self._event('{"job": "001-ok", "ev')
         self.assertEqual(self._view()["stage_started"], T0)
 
@@ -169,14 +291,29 @@ class TestBoard(unittest.TestCase):
         self.assertEqual(_board.serve_route("/./"), "/")
         self.assertEqual(_board.serve_route("/#x"), "/")
         self.assertEqual(_board.serve_route("/api/state?x=1"), "/api/state")
-        self.assertEqual(_board.serve_route("/state/demo/a/../b.md"), "/state/demo/b.md")
+        self.assertEqual(
+            _board.serve_route("/state/demo/a/../b.md"), "/state/demo/b.md"
+        )
         self.assertIsNone(_board.serve_route("/projects/demo.json#/../../state/x"))
 
     def test_serve_path_allowed(self) -> None:
-        for ok in ("/", "/dashboard.html", "/api/state", "/state/demo/jobs/001/intake.md"):
+        for ok in (
+            "/",
+            "/dashboard.html",
+            "/api/state",
+            "/state/demo/jobs/001/intake.md",
+        ):
             self.assertTrue(_board.serve_path_allowed(ok), ok)
-        for bad in ("/projects/demo.json", "/bin/job", "/state/../projects/demo.json",
-                    "/state/%2e%2e/config.json", "/projects/demo.json#/../../state/x", "/.git/config", "/README.md", "/state"):
+        for bad in (
+            "/projects/demo.json",
+            "/bin/job",
+            "/state/../projects/demo.json",
+            "/state/%2e%2e/config.json",
+            "/projects/demo.json#/../../state/x",
+            "/.git/config",
+            "/README.md",
+            "/state",
+        ):
             self.assertFalse(_board.serve_path_allowed(bad), bad)
 
 

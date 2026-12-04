@@ -32,18 +32,29 @@ class TestSkills(unittest.TestCase):
         return d
 
     def test_load_skill_strips_frontmatter_and_reads_name(self) -> None:
-        d = self._skill("rr", "---\nname: rust-review\ndescription: x\n---\n# Review\nCheck unwraps.\n")
-        self.assertEqual(_skills.load_skill(str(d), self.hub), ("rust-review", "# Review\nCheck unwraps."))
+        d = self._skill(
+            "rr",
+            "---\nname: rust-review\ndescription: x\n---\n# Review\nCheck unwraps.\n",
+        )
+        self.assertEqual(
+            _skills.load_skill(str(d), self.hub),
+            ("rust-review", "# Review\nCheck unwraps."),
+        )
 
     def test_load_skill_without_frontmatter_uses_directory_name(self) -> None:
         d = self._skill("plain-skill", "Just text\n")
-        self.assertEqual(_skills.load_skill(str(d / "SKILL.md"), self.hub), ("plain-skill", "Just text"))
+        self.assertEqual(
+            _skills.load_skill(str(d / "SKILL.md"), self.hub),
+            ("plain-skill", "Just text"),
+        )
 
     def test_relative_entry_resolves_against_hub(self) -> None:
         d = self.hub / "skills" / "local"
         d.mkdir(parents=True)
         (d / "SKILL.md").write_text("Local rule.\n")
-        self.assertEqual(_skills.resolve_skill_path("skills/local", self.hub), d / "SKILL.md")
+        self.assertEqual(
+            _skills.resolve_skill_path("skills/local", self.hub), d / "SKILL.md"
+        )
 
     def test_skills_block_order_and_intro(self) -> None:
         a = self._skill("a", "---\nname: a\n---\nRule A.\n")
@@ -56,20 +67,39 @@ class TestSkills(unittest.TestCase):
         self.assertEqual(_skills.skills_block([], self.hub), "")
 
     def test_missing_skill_raises_with_path(self) -> None:
-        with self.assertRaisesRegex(_skills.FabrikmstaError, r"skill not found: .*nope/SKILL\.md"):
+        with self.assertRaisesRegex(
+            _skills.FabrikmstaError, r"skill not found: .*nope/SKILL\.md"
+        ):
             _skills.load_skill(str(self.tmp / "nope"), self.hub)
 
     def test_attempt_skills_inherits_unless_overridden(self) -> None:
         primary = {"model": "fable", "skills": ["s1"]}
         self.assertEqual(_skills.attempt_skills({"model": "opus"}, primary), ["s1"])
-        self.assertEqual(_skills.attempt_skills({"model": "opus", "skills": []}, primary), [])
+        self.assertEqual(
+            _skills.attempt_skills({"model": "opus", "skills": []}, primary), []
+        )
         self.assertEqual(_skills.attempt_skills(primary, primary), ["s1"])
 
     def test_missing_skills_walks_nested_fallbacks(self) -> None:
-        pcfg = {"roles": {"intake": {"provider": "claude", "model": "fable",
-                                     "fallback": [{"provider": "claude", "model": "opus",
-                                                   "skills": [str(self.tmp / "gone")]}]}}}
-        self.assertEqual(_skills.missing_skills(pcfg, self.hub), [str(self.tmp / "gone" / "SKILL.md")])
+        pcfg = {
+            "roles": {
+                "intake": {
+                    "provider": "claude",
+                    "model": "fable",
+                    "fallback": [
+                        {
+                            "provider": "claude",
+                            "model": "opus",
+                            "skills": [str(self.tmp / "gone")],
+                        }
+                    ],
+                }
+            }
+        }
+        self.assertEqual(
+            _skills.missing_skills(pcfg, self.hub),
+            [str(self.tmp / "gone" / "SKILL.md")],
+        )
 
 
 if __name__ == "__main__":

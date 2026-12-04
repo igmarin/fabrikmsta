@@ -42,7 +42,11 @@ PARENT_SESSION_VARS = (
 
 def probe_rapid_mlx(gcfg: dict[str, Any], desired_model: str) -> str:
     """Return the active rapid-mlx base URL (without /v1) that serves models."""
-    ports = gcfg.get("providers", {}).get("rapid-mlx", {}).get("candidate_ports", [8101, 8000])
+    ports = (
+        gcfg.get("providers", {})
+        .get("rapid-mlx", {})
+        .get("candidate_ports", [8101, 8000])
+    )
     fallback_url: str | None = None
     for port in ports:
         base = f"http://127.0.0.1:{port}"
@@ -86,7 +90,9 @@ def build_invocation(
             env.pop(var, None)
         if mode == "read-only":
             # Writes only inside the job dir (where every output file lives); git inspection only.
-            git_ro = ",".join(f"Bash(git {c}:*)" for c in ("diff", "log", "show", "status"))
+            git_ro = ",".join(
+                f"Bash(git {c}:*)" for c in ("diff", "log", "show", "status")
+            )
             tools = f"Read,Grep,Glob,Edit(/{job_dir}/**),{git_ro}"
             perm = "default"
         else:
@@ -143,7 +149,9 @@ def build_invocation(
     raise FabrikmstaError(f"unsupported provider: {provider}")
 
 
-def _extract_result_text(provider: str, stdout: str, last_msg_file: Path) -> tuple[str | None, dict[str, int], float]:
+def _extract_result_text(
+    provider: str, stdout: str, last_msg_file: Path
+) -> tuple[str | None, dict[str, int], float]:
     """Extract fallback response text, token counts, and USD cost if reported."""
     tokens: dict[str, int] = {}
     cost = 0.0
@@ -182,7 +190,9 @@ def _extract_result_text(provider: str, stdout: str, last_msg_file: Path) -> tup
     return text, tokens, cost
 
 
-def _extract_error(provider: str, stdout: str, stderr: str, returncode: int) -> str | None:
+def _extract_error(
+    provider: str, stdout: str, stderr: str, returncode: int
+) -> str | None:
     """One-line cause of a failed agent run, taken from the provider's own output."""
     if returncode == 0:
         return None
@@ -192,7 +202,11 @@ def _extract_error(provider: str, stdout: str, stderr: str, returncode: int) -> 
             payload = json.loads(stdout)
         except json.JSONDecodeError:
             payload = None
-        if isinstance(payload, dict) and payload.get("is_error") and isinstance(payload.get("result"), str):
+        if (
+            isinstance(payload, dict)
+            and payload.get("is_error")
+            and isinstance(payload.get("result"), str)
+        ):
             msg = payload["result"]
     elif provider == "codex":
         for line in stdout.splitlines():
@@ -249,10 +263,14 @@ def run_agent(
     )
 
     start = time.monotonic()
-    res = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout)
+    res = subprocess.run(
+        argv, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout
+    )
     duration_ms = int((time.monotonic() - start) * 1000)
 
-    text, tokens, reported_cost = _extract_result_text(provider, res.stdout, last_msg_file)
+    text, tokens, reported_cost = _extract_result_text(
+        provider, res.stdout, last_msg_file
+    )
     if res.returncode == 0 and not output_file.exists() and text:
         output_file.write_text(text + "\n")
 
@@ -270,15 +288,21 @@ def run_agent(
         "cost_usd": cost_usd,
         "error": _extract_error(provider, res.stdout, res.stderr, res.returncode),
     }
-    (logs_dir / f"{stage}-r{round_num}.json").write_text(json.dumps(telemetry, indent=2) + "\n")
+    (logs_dir / f"{stage}-r{round_num}.json").write_text(
+        json.dumps(telemetry, indent=2) + "\n"
+    )
     if res.returncode != 0:
         # Keep both streams: codex reports model/auth errors as JSON events on stdout.
         (logs_dir / f"{stage}-r{round_num}.stderr.log").write_text(
             f"--- stderr ---\n{res.stderr}\n--- stdout ---\n{res.stdout}"
         )
-        raise FabrikmstaError(f"{provider}/{model} failed on {stage} (exit {res.returncode})")
+        raise FabrikmstaError(
+            f"{provider}/{model} failed on {stage} (exit {res.returncode})"
+        )
     if not output_file.exists():
-        raise FabrikmstaError(f"{provider}/{model} finished {stage} without writing {output_file}")
+        raise FabrikmstaError(
+            f"{provider}/{model} finished {stage} without writing {output_file}"
+        )
     return telemetry
 
 
@@ -312,7 +336,9 @@ def main(argv: list[str] | None = None) -> None:
             timeout=args.timeout,
             effort=args.effort,
         )
-        print(f"{args.stage}: {info['provider']}:{info['model']} ok ({info['duration_ms']}ms)")
+        print(
+            f"{args.stage}: {info['provider']}:{info['model']} ok ({info['duration_ms']}ms)"
+        )
     except FabrikmstaError as exc:
         print(f"run-agent: {exc}", file=sys.stderr)
         sys.exit(1)

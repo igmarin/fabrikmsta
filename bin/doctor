@@ -67,23 +67,41 @@ def run_doctor() -> int:
         except FabrikmstaError:
             pass  # reported in the per-project section below
     # Fresh install: check every engine. Otherwise only what registered projects use.
-    needed = used_providers(list(pcfgs.values())) if pcfgs else {"claude", "codex", "rapid-mlx"}
+    needed = (
+        used_providers(list(pcfgs.values()))
+        if pcfgs
+        else {"claude", "codex", "rapid-mlx"}
+    )
     if "rapid-mlx" in needed:
         needed.add("claude")  # rapid-mlx runs through the claude CLI
 
     checks: list[tuple[str, bool, str]] = []
     checks.append(("gh auth", *_check_cli("gh", ["gh", "auth", "status"])))
     if "claude" in needed:
-        checks.append(("claude", *_check_cli("claude", [gcfg["providers"]["claude"]["cmd"], "--version"])))
+        checks.append(
+            (
+                "claude",
+                *_check_cli(
+                    "claude", [gcfg["providers"]["claude"]["cmd"], "--version"]
+                ),
+            )
+        )
     if "codex" in needed:
-        checks.append(("codex", *_check_cli("codex", [gcfg["providers"]["codex"]["cmd"], "--version"])))
+        checks.append(
+            (
+                "codex",
+                *_check_cli("codex", [gcfg["providers"]["codex"]["cmd"], "--version"]),
+            )
+        )
 
     if "rapid-mlx" in needed:
         ports = gcfg["providers"]["rapid-mlx"].get("candidate_ports", [8101, 8000])
         mlx_found = []
         for port in ports:
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as resp:
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/v1/models", timeout=2
+                ) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     ids = [m.get("id", "?") for m in data.get("data", [])]
                     if ids:
@@ -93,11 +111,19 @@ def run_doctor() -> int:
         if mlx_found:
             checks.append(("rapid-mlx", True, "; ".join(mlx_found)))
         else:
-            checks.append(("rapid-mlx", False, f"no model server responding on ports {ports}"))
+            checks.append(
+                ("rapid-mlx", False, f"no model server responding on ports {ports}")
+            )
 
     unknown = needed - {"claude", "codex", "rapid-mlx"}
     if unknown:
-        checks.append(("providers", False, f"unsupported provider(s) in projects: {', '.join(sorted(unknown))}"))
+        checks.append(
+            (
+                "providers",
+                False,
+                f"unsupported provider(s) in projects: {', '.join(sorted(unknown))}",
+            )
+        )
 
     for label, ok, detail in checks:
         tag = "[ok]" if ok else "[fail]"
@@ -106,7 +132,9 @@ def run_doctor() -> int:
             ok_all = False
 
     if not projects:
-        print("[warn]  projects       none registered yet (run: fabrikmsta init <repo_path>)")
+        print(
+            "[warn]  projects       none registered yet (run: fabrikmsta init <repo_path>)"
+        )
     for proj in projects:
         try:
             pcfg = load_project_config(hub, proj)

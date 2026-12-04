@@ -69,9 +69,7 @@ def list_projects(hub: Path) -> list[str]:
     if not projects_dir.exists():
         return []
     return sorted(
-        p.stem
-        for p in projects_dir.glob("*.json")
-        if not p.name.startswith("_")
+        p.stem for p in projects_dir.glob("*.json") if not p.name.startswith("_")
     )
 
 

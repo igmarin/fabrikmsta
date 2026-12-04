@@ -13,7 +13,9 @@ class TestRoute(unittest.TestCase):
         self.fx = HubFixture()
         self.fx.register_project("demo")
         self.fx.set_issue(5, title="Auth UI")
-        self.job_id = self.fx.run_bin("job", "create", "--project", "demo", "5").stdout.strip()
+        self.job_id = self.fx.run_bin(
+            "job", "create", "--project", "demo", "5"
+        ).stdout.strip()
         self.job_dir = self.fx.hub / "state" / "demo" / "jobs" / self.job_id
 
     def tearDown(self) -> None:
@@ -29,7 +31,11 @@ class TestRoute(unittest.TestCase):
         self.assertEqual(
             job["agents"]["reviewers"],
             {
-                "code": {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
+                "code": {
+                    "provider": "codex",
+                    "model": "gpt-6.1-terra",
+                    "effort": "medium",
+                },
                 "ux": {"provider": "claude", "model": "sonnet"},
                 "ui": {"provider": "rapid-mlx", "model": "gemma-4-31b-4bit"},
                 "security": {"provider": "claude", "model": "opus"},

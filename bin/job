@@ -124,7 +124,9 @@ class JobContext:
         return [j for j in jobs if j["stage"] not in TERMINAL | WAITING]
 
     def require_slot(self, job_id: str | None) -> None:
-        busy = [j["id"] for j in self.running_jobs(self.all_jobs()) if j["id"] != job_id]
+        busy = [
+            j["id"] for j in self.running_jobs(self.all_jobs()) if j["id"] != job_id
+        ]
         require(
             len(busy) < self.concurrency,
             f"concurrency {self.concurrency} reached; running: {', '.join(busy)}",
@@ -185,7 +187,11 @@ class JobContext:
             lines += ["", "## Comments"]
             for c in comments:
                 body_raw = c["body"]
-                who = "fabrikmsta" if body_raw.startswith(MARKER) else f"@{c['author']['login']}"
+                who = (
+                    "fabrikmsta"
+                    if body_raw.startswith(MARKER)
+                    else f"@{c['author']['login']}"
+                )
                 body = body_raw.removeprefix(MARKER)
                 lines += ["", f"### {who}, {c['createdAt']}", "", quote(body)]
         (self.job_dir(job["id"]) / "issue.md").write_text("\n".join(lines) + "\n")
@@ -273,11 +279,15 @@ class JobContext:
 
     # ---- Transitions -------------------------------------------------------
 
-    def _git_wt(self, job: dict[str, Any], *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def _git_wt(
+        self, job: dict[str, Any], *args: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
         return run_cmd(["git", *args], cwd=Path(job["worktree"]), check=check)
 
     def _escalate_doc(self, job: dict[str, Any], why: str) -> None:
-        (self.job_dir(job["id"]) / "decision.md").write_text(f"ESCALATE\n\n## Why\n{why}\n")
+        (self.job_dir(job["id"]) / "decision.md").write_text(
+            f"ESCALATE\n\n## Why\n{why}\n"
+        )
 
     def _next_round(self, job: dict[str, Any]) -> None:
         job["round"] += 1
@@ -289,7 +299,9 @@ class JobContext:
         rd = self.round_dir(job)
         revs = list(job["agents"]["reviewers"])
         missing = [r for r in revs if not (rd / f"review-{r}.md").exists()]
-        require(not missing, f"round {job['round']} missing reviews: {', '.join(missing)}")
+        require(
+            not missing, f"round {job['round']} missing reviews: {', '.join(missing)}"
+        )
         bad = [r for r, v in job["reviews"].items() if v not in {"PASS", "CHANGES"}]
         require(not bad, f"invalid first line in review-{bad[0]}.md" if bad else "")
 
@@ -305,11 +317,18 @@ class JobContext:
         if stage == "merged":
             require(job["pr"] and self.pr_state(job) == "MERGED", "PR is not merged")
             if old in {"needs-human", "ready"}:
-                rem = self.labels["needs_human"] if old == "needs-human" else self.labels["ready"]
+                rem = (
+                    self.labels["needs_human"]
+                    if old == "needs-human"
+                    else self.labels["ready"]
+                )
                 self.label("issue", job["issue"], remove=rem)
 
         elif stage == "rejected" and old in WAITING:
-            require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
+            require(
+                (d / "rejection.md").exists(),
+                "use `job reject` to reject a waiting job",
+            )
             reason = (d / "rejection.md").read_text().split("\n", 1)[1].strip()
             self.comment("issue", job["issue"], f"### fabrikmsta: rejected\n\n{reason}")
             waiting_lbl = {
@@ -317,19 +336,32 @@ class JobContext:
                 "needs-human": self.labels["needs_human"],
                 "ready": self.labels["ready"],
             }[old]
-            self.label("issue", job["issue"], remove=f"{self.labels['queue']},{waiting_lbl}")
+            self.label(
+                "issue", job["issue"], remove=f"{self.labels['queue']},{waiting_lbl}"
+            )
             if job["pr"]:
                 self.gh("pr", "close", str(job["pr"]))
-                run_cmd(["git", "push", "origin", "--delete", job["branch"]], cwd=self.repo, check=False)
+                run_cmd(
+                    ["git", "push", "origin", "--delete", job["branch"]],
+                    cwd=self.repo,
+                    check=False,
+                )
 
         elif old == "intake":
             decision = parse_header(d / "intake.md").get("DECISION")
-            want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[stage]
-            require(decision == want, f"intake.md says DECISION: {decision}, not {want}")
+            want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[
+                stage
+            ]
+            require(
+                decision == want, f"intake.md says DECISION: {decision}, not {want}"
+            )
             body = "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
             title = f"### fabrikmsta intake: {decision}"
             if stage == "spec":
-                require(job["agents"], f"route job first: bin/route --project {self.project} {job['id']}")
+                require(
+                    job["agents"],
+                    f"route job first: bin/route --project {self.project} {job['id']}",
+                )
                 i = job["intake"]
                 title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
             self.comment("issue", job["issue"], f"{title}\n\n{body}")
@@ -342,7 +374,15 @@ class JobContext:
                 wt = Path(job["worktree"])
                 wt.parent.mkdir(parents=True, exist_ok=True)
                 run_cmd(
-                    ["git", "worktree", "add", "-b", job["branch"], str(wt), f"origin/{self.base}"],
+                    [
+                        "git",
+                        "worktree",
+                        "add",
+                        "-b",
+                        job["branch"],
+                        str(wt),
+                        f"origin/{self.base}",
+                    ],
                     cwd=self.repo,
                 )
 
@@ -360,34 +400,65 @@ class JobContext:
 
         elif old == "build" and stage == "gate":
             status = first_line(d / "build.md")
-            require(status == "STATUS: READY", f"build.md starts with {status!r}, not STATUS: READY")
+            require(
+                status == "STATUS: READY",
+                f"build.md starts with {status!r}, not STATUS: READY",
+            )
             require(
                 not self._git_wt(job, "status", "--porcelain").stdout.strip(),
                 "worktree has uncommitted changes",
             )
-            ahead = int(self._git_wt(job, "rev-list", "--count", f"origin/{self.base}..HEAD").stdout)
-            require(ahead > 0, f"{job['branch']} has no commits over origin/{self.base}")
+            ahead = int(
+                self._git_wt(
+                    job, "rev-list", "--count", f"origin/{self.base}..HEAD"
+                ).stdout
+            )
+            require(
+                ahead > 0, f"{job['branch']} has no commits over origin/{self.base}"
+            )
             self._git_wt(job, "fetch", "origin", job["branch"], check=False)
             head = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
             rem = self._git_wt(job, "rev-parse", f"origin/{job['branch']}", check=False)
             remote_sha = rem.stdout.strip() if rem.returncode == 0 else ""
-            require(head == remote_sha, f"{job['branch']} not pushed: local {head[:7]} != origin {remote_sha[:7] or 'missing'}")
+            require(
+                head == remote_sha,
+                f"{job['branch']} not pushed: local {head[:7]} != origin {remote_sha[:7] or 'missing'}",
+            )
             if not job["pr"]:
-                prs = self.gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
-                require(len(prs) == 1, f"expected 1 open PR from {job['branch']}, found {len(prs)}")
+                prs = self.gh_json(
+                    "pr",
+                    "list",
+                    "--head",
+                    job["branch"],
+                    "--state",
+                    "open",
+                    "--json",
+                    "number,url",
+                )
+                require(
+                    len(prs) == 1,
+                    f"expected 1 open PR from {job['branch']}, found {len(prs)}",
+                )
                 job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
 
         elif old == "build":  # -> needs-human
             status = first_line(d / "build.md")
-            require(status == "STATUS: BLOCKED", f"build.md starts with {status!r}, not STATUS: BLOCKED")
+            require(
+                status == "STATUS: BLOCKED",
+                f"build.md starts with {status!r}, not STATUS: BLOCKED",
+            )
             self._escalate_doc(
                 job,
-                "The builder is blocked:\n\n" + (parse_section(d / "build.md", "Blocked") or "(no Blocked section)"),
+                "The builder is blocked:\n\n"
+                + (parse_section(d / "build.md", "Blocked") or "(no Blocked section)"),
             )
 
         elif old == "gate":
             checks = self.round_dir(job) / "checks.md"
-            require(checks.exists(), f"run gate first: bin/gate --project {self.project} {job['id']}")
+            require(
+                checks.exists(),
+                f"run gate first: bin/gate --project {self.project} {job['id']}",
+            )
             h = parse_header(checks)
             head = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
             require(h.get("COMMIT") == head, "checks.md commit mismatch; re-run gate")
@@ -397,9 +468,15 @@ class JobContext:
             else:
                 require(h.get("GATE") == "FAIL", "gate PASSED")
                 last = job["round"] >= job["round_limit"]
-                require(last == (stage == "needs-human"), f"round {job['round']}/{job['round_limit']}")
+                require(
+                    last == (stage == "needs-human"),
+                    f"round {job['round']}/{job['round_limit']}",
+                )
                 if last:
-                    self._escalate_doc(job, f"Gate failed in final round {job['round']}. See round-{job['round']}/checks.md.")
+                    self._escalate_doc(
+                        job,
+                        f"Gate failed in final round {job['round']}. See round-{job['round']}/checks.md.",
+                    )
                 else:
                     self._next_round(job)
 
@@ -411,9 +488,15 @@ class JobContext:
             else:
                 require(changes, "all reviews passed")
                 last = job["round"] >= job["round_limit"]
-                require(last == (stage == "needs-human"), f"round {job['round']}/{job['round_limit']}")
+                require(
+                    last == (stage == "needs-human"),
+                    f"round {job['round']}/{job['round_limit']}",
+                )
                 if last:
-                    self._escalate_doc(job, f"Review rounds exhausted. CHANGES from: {', '.join(changes)}.")
+                    self._escalate_doc(
+                        job,
+                        f"Review rounds exhausted. CHANGES from: {', '.join(changes)}.",
+                    )
                 else:
                     self._next_round(job)
 
@@ -422,25 +505,41 @@ class JobContext:
             line = first_line(d / "decision.md")
             require(line == want, f"decision.md starts with {line!r}, not {want}")
             if stage == "merging":
-                require(self.pcfg["auto_merge"], "auto_merge is false; advance to `ready` instead")
+                require(
+                    self.pcfg["auto_merge"],
+                    "auto_merge is false; advance to `ready` instead",
+                )
 
         elif old in {"needs-human", "ready"} and stage == "build":
             feedback = sorted(d.glob("feedback-*.md"))
             require(
-                feedback and feedback[-1].stat().st_mtime > (d / "decision.md").stat().st_mtime,
+                feedback
+                and feedback[-1].stat().st_mtime > (d / "decision.md").stat().st_mtime,
                 "use `job feedback` to send a waiting job back to build",
             )
             job["round_limit"] = job["round"] + int(self.pcfg["max_rounds"])
             self._next_round(job)
-            rem = self.labels["needs_human"] if old == "needs-human" else self.labels["ready"]
+            rem = (
+                self.labels["needs_human"]
+                if old == "needs-human"
+                else self.labels["ready"]
+            )
             self.label("issue", job["issue"], remove=rem)
 
         if stage in {"needs-human", "ready"}:
-            heading = "### fabrikmsta: ready to merge" if stage == "ready" else "### fabrikmsta: needs a human"
-            lbl = self.labels["ready"] if stage == "ready" else self.labels["needs_human"]
+            heading = (
+                "### fabrikmsta: ready to merge"
+                if stage == "ready"
+                else "### fabrikmsta: needs a human"
+            )
+            lbl = (
+                self.labels["ready"] if stage == "ready" else self.labels["needs_human"]
+            )
             body = f"{heading}\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
             if job["pr"]:
-                if self.gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
+                if self.gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")[
+                    "isDraft"
+                ]:
                     self.gh("pr", "ready", str(job["pr"]))
                 self.comment("pr", job["pr"], body)
             else:
@@ -448,7 +547,9 @@ class JobContext:
             self.label("issue", job["issue"], add=lbl)
 
         if stage in TERMINAL and Path(job["worktree"]).exists():
-            run_cmd(["git", "worktree", "remove", "--force", job["worktree"]], cwd=self.repo)
+            run_cmd(
+                ["git", "worktree", "remove", "--force", job["worktree"]], cwd=self.repo
+            )
             run_cmd(["git", "branch", "-D", job["branch"]], cwd=self.repo, check=False)
 
         job["stage"] = stage
@@ -460,15 +561,23 @@ class JobContext:
     def cmd_create(self, number: int) -> None:
         existing = [j for j in self.all_jobs() if j["issue"] == number]
         if existing:
-            raise FabrikmstaError(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
+            raise FabrikmstaError(
+                f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})"
+            )
         self.require_slot(None)
         issue = self.fetch_issue(number)
         if issue["state"] != "OPEN":
             raise FabrikmstaError(f"issue #{number} is {issue['state'].lower()}")
         if self.labels["queue"] not in {l["name"] for l in issue["labels"]}:
-            raise FabrikmstaError(f"issue #{number} is not labeled {self.labels['queue']}")
+            raise FabrikmstaError(
+                f"issue #{number} is not labeled {self.labels['queue']}"
+            )
         self.jobs_root.mkdir(parents=True, exist_ok=True)
-        nums = [int(p.name.split("-")[0]) for p in self.jobs_root.iterdir() if p.name[:3].isdigit()]
+        nums = [
+            int(p.name.split("-")[0])
+            for p in self.jobs_root.iterdir()
+            if p.name[:3].isdigit()
+        ]
         slug = "-".join(re.findall(r"[a-z0-9]+", issue["title"].lower())[:4]) or "issue"
         job_id = f"{max(nums, default=0) + 1:03d}-{slug}"
         self.job_dir(job_id).mkdir(parents=True, exist_ok=True)
@@ -504,8 +613,16 @@ class JobContext:
             if j["stage"] not in TERMINAL and j["pr"] and self.pr_state(j) == "MERGED":
                 self.save(self.advance(self.sync(j), "merged"))
         issues = self.gh_json(
-            "issue", "list", "--label", self.labels["queue"], "--state", "open",
-            "--limit", "200", "--json", "number,title",
+            "issue",
+            "list",
+            "--label",
+            self.labels["queue"],
+            "--state",
+            "open",
+            "--limit",
+            "200",
+            "--json",
+            "number,title",
         )
         open_nums = {i["number"] for i in issues}
         running_rows, replied_rows, new_rows, other_rows = [], [], [], []
@@ -516,19 +633,37 @@ class JobContext:
                 new_rows.append(("new", n, "-", "-", issue["title"]))
             elif j["stage"] == "needs-info":
                 if self.replied_since_question(self.fetch_issue(n)):
-                    replied_rows.append(("resume", n, j["id"], j["stage"], "author replied"))
+                    replied_rows.append(
+                        ("resume", n, j["id"], j["stage"], "author replied")
+                    )
                 else:
-                    other_rows.append(("wait", n, j["id"], j["stage"], "waiting for author"))
+                    other_rows.append(
+                        ("wait", n, j["id"], j["stage"], "waiting for author")
+                    )
             elif j["stage"] in {"needs-human", "ready"}:
-                note = f"merge PR #{j['pr']}, or give feedback" if j["pr"] else "give feedback"
+                note = (
+                    f"merge PR #{j['pr']}, or give feedback"
+                    if j["pr"]
+                    else "give feedback"
+                )
                 other_rows.append(("wait", n, j["id"], j["stage"], note))
             elif j["stage"] in TERMINAL:
                 other_rows.append(("skip", n, j["id"], j["stage"], j["stage"]))
             else:
-                running_rows.append(("resume", n, j["id"], j["stage"], f"round {j['round']}"))
+                running_rows.append(
+                    ("resume", n, j["id"], j["stage"], f"round {j['round']}")
+                )
         for n, j in sorted(jobs.items()):
             if n not in open_nums and j["stage"] not in TERMINAL | WAITING:
-                other_rows.append(("skip", n, j["id"], j["stage"], f"issue closed or unlabeled {self.labels['queue']}"))
+                other_rows.append(
+                    (
+                        "skip",
+                        n,
+                        j["id"],
+                        j["stage"],
+                        f"issue closed or unlabeled {self.labels['queue']}",
+                    )
+                )
         slots = self.concurrency - len(self.running_jobs(list(jobs.values())))
         rows = list(running_rows)
         for row in replied_rows + new_rows:
@@ -536,7 +671,9 @@ class JobContext:
                 rows.append(row)
                 slots -= 1
             else:
-                rows.append(("hold",) + row[1:4] + (f"concurrency {self.concurrency} reached",))
+                rows.append(
+                    ("hold",) + row[1:4] + (f"concurrency {self.concurrency} reached",)
+                )
         for row in rows + other_rows:
             print("\t".join(str(c) for c in row))
 
@@ -545,7 +682,9 @@ class JobContext:
         if job["stage"] == "approve":
             self.save(self.advance(job, "merging"))
         if job["stage"] not in {"merging", "ready"}:
-            raise FabrikmstaError(f"{job['id']} is in {job['stage']}, not approve/merging/ready")
+            raise FabrikmstaError(
+                f"{job['id']} is in {job['stage']}, not approve/merging/ready"
+            )
         if job["pr"] and self.pr_state(job) == "MERGED":
             self.save(self.advance(self.sync(job), "merged"))
             print(f"{job['id']}: merged PR #{job['pr']}")
@@ -557,34 +696,56 @@ class JobContext:
             print(f"{job['id']}: needs-human: {why.splitlines()[0]}")
 
         self._git_wt(job, "fetch", "origin", self.base)
-        merged = self._git_wt(job, "merge", "--no-edit", f"origin/{self.base}", check=False)
+        merged = self._git_wt(
+            job, "merge", "--no-edit", f"origin/{self.base}", check=False
+        )
         if merged.returncode != 0:
             self._git_wt(job, "merge", "--abort", check=False)
-            fail(f"Branch conflicts with {self.base}:\n\n```\n{merged.stdout.strip()}\n```")
+            fail(
+                f"Branch conflicts with {self.base}:\n\n```\n{merged.stdout.strip()}\n```"
+            )
             return
         gate_bin = self.hub / "bin" / "gate"
         gate = subprocess.run(
-            [sys.executable, str(gate_bin), "--project", self.project, job["id"], "--merge"],
+            [
+                sys.executable,
+                str(gate_bin),
+                "--project",
+                self.project,
+                job["id"],
+                "--merge",
+            ],
             capture_output=True,
             text=True,
         )
         if gate.returncode != 0:
-            fail(f"Gate failed after syncing with {self.base}:\n\n{gate.stdout.strip()}")
+            fail(
+                f"Gate failed after syncing with {self.base}:\n\n{gate.stdout.strip()}"
+            )
             return
         try:
             self._git_wt(job, "push", "origin", job["branch"])
-            if self.gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
+            if self.gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")[
+                "isDraft"
+            ]:
                 self.gh("pr", "ready", str(job["pr"]))
             self.gh("pr", "merge", str(job["pr"]), f"--{self.pcfg['merge_method']}")
         except FabrikmstaError as exc:
             fail(f"Merge failed:\n\n```\n{exc}\n```")
             return
-        run_cmd(["git", "push", "origin", "--delete", job["branch"]], cwd=self.repo, check=False)
+        run_cmd(
+            ["git", "push", "origin", "--delete", job["branch"]],
+            cwd=self.repo,
+            check=False,
+        )
         self.save(self.advance(self.sync(job), "merged"))
         print(f"{job['id']}: merged PR #{job['pr']}")
 
     def cmd_feedback(self, job: dict[str, Any], text: str) -> None:
-        require(job["stage"] in {"needs-human", "ready"}, f"{job['id']} is in {job['stage']}, not waiting on PR")
+        require(
+            job["stage"] in {"needs-human", "ready"},
+            f"{job['id']} is in {job['stage']}, not waiting on PR",
+        )
         require(text.strip(), "no feedback on stdin")
         d = self.job_dir(job["id"])
         k = len(list(d.glob("feedback-*.md"))) + 1
@@ -595,7 +756,9 @@ class JobContext:
         print(f"{job['id']}: feedback-{k}.md, round {job['round']}")
 
     def cmd_reject(self, job: dict[str, Any], text: str) -> None:
-        require(job["stage"] in WAITING, f"{job['id']} is in {job['stage']}, not waiting")
+        require(
+            job["stage"] in WAITING, f"{job['id']} is in {job['stage']}, not waiting"
+        )
         require(text.strip(), "no reason on stdin")
         (self.job_dir(job["id"]) / "rejection.md").write_text(
             f"REJECTED\n\nBy @{self.operator()} while {job['stage']}.\n\n{text.strip()}\n"
@@ -605,7 +768,8 @@ class JobContext:
 
     def cmd_agents(self, job: dict[str, Any], spec_json: str) -> None:
         require(
-            job["stage"] == "intake" and (job["intake"] or {}).get("decision") == "ACCEPT",
+            job["stage"] == "intake"
+            and (job["intake"] or {}).get("decision") == "ACCEPT",
             f"{job['id']}: route only an ACCEPTed intake job",
         )
         job["agents"] = json.loads(spec_json)
@@ -617,18 +781,24 @@ class JobContext:
         for j in jobs:
             self.sync(j)
             start = datetime.fromisoformat(j["started"].replace("Z", "+00:00"))
-            end = datetime.fromisoformat(j["ended"].replace("Z", "+00:00")) if j["ended"] else datetime.now(timezone.utc)
+            end = (
+                datetime.fromisoformat(j["ended"].replace("Z", "+00:00"))
+                if j["ended"]
+                else datetime.now(timezone.utc)
+            )
             mins = int((end - start).total_seconds() // 60)
             elapsed = f"{mins // 60}h{mins % 60:02d}m" if mins >= 60 else f"{mins}m"
-            rows.append((
-                j["id"],
-                f"#{j['issue']}",
-                j["stage"],
-                str(j["round"]),
-                f"#{j['pr']}" if j["pr"] else "-",
-                f"${j['cost_usd']:.2f}",
-                elapsed,
-            ))
+            rows.append(
+                (
+                    j["id"],
+                    f"#{j['issue']}",
+                    j["stage"],
+                    str(j["round"]),
+                    f"#{j['pr']}" if j["pr"] else "-",
+                    f"${j['cost_usd']:.2f}",
+                    elapsed,
+                )
+            )
         widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
         for r in rows:
             print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
@@ -642,14 +812,32 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--project", required=True)
 
     add_proj(sub.add_parser("queue"))
-    sp = sub.add_parser("create"); add_proj(sp); sp.add_argument("issue", type=int)
-    sp = sub.add_parser("advance"); add_proj(sp); sp.add_argument("job"); sp.add_argument("stage")
-    sp = sub.add_parser("merge"); add_proj(sp); sp.add_argument("job")
-    sp = sub.add_parser("feedback"); add_proj(sp); sp.add_argument("job")
-    sp = sub.add_parser("reject"); add_proj(sp); sp.add_argument("job")
-    sp = sub.add_parser("agents"); add_proj(sp); sp.add_argument("job"); sp.add_argument("spec")
-    sp = sub.add_parser("sync"); add_proj(sp); sp.add_argument("job")
-    sp = sub.add_parser("summary"); add_proj(sp); sp.add_argument("jobs", nargs="*")
+    sp = sub.add_parser("create")
+    add_proj(sp)
+    sp.add_argument("issue", type=int)
+    sp = sub.add_parser("advance")
+    add_proj(sp)
+    sp.add_argument("job")
+    sp.add_argument("stage")
+    sp = sub.add_parser("merge")
+    add_proj(sp)
+    sp.add_argument("job")
+    sp = sub.add_parser("feedback")
+    add_proj(sp)
+    sp.add_argument("job")
+    sp = sub.add_parser("reject")
+    add_proj(sp)
+    sp.add_argument("job")
+    sp = sub.add_parser("agents")
+    add_proj(sp)
+    sp.add_argument("job")
+    sp.add_argument("spec")
+    sp = sub.add_parser("sync")
+    add_proj(sp)
+    sp.add_argument("job")
+    sp = sub.add_parser("summary")
+    add_proj(sp)
+    sp.add_argument("jobs", nargs="*")
     return p
 
 
@@ -678,7 +866,9 @@ def main(argv: list[str] | None = None) -> None:
             job = ctx.sync(ctx.resolve(args.job))
             ctx.save(job)
             revs = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())
-            print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {revs}".rstrip())
+            print(
+                f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {revs}".rstrip()
+            )
         elif args.cmd == "summary":
             ctx.cmd_summary(args.jobs)
     except FabrikmstaError as exc:

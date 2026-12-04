@@ -32,7 +32,9 @@ class TestRunAgent(unittest.TestCase):
         shutil.copy(REAL_HUB / "bin" / "run-agent", self.fx.hub / "bin" / "run-agent")
         os.chmod(self.fx.hub / "bin" / "run-agent", 0o755)
         self.fx.set_issue(10, title="Runner test")
-        self.job_id = self.fx.run_bin("job", "create", "--project", "demo", "10").stdout.strip()
+        self.job_id = self.fx.run_bin(
+            "job", "create", "--project", "demo", "10"
+        ).stdout.strip()
         self.job_dir = self.fx.hub / "state" / "demo" / "jobs" / self.job_id
         self.mod = load_run_agent_mod()
 
@@ -45,7 +47,15 @@ class TestRunAgent(unittest.TestCase):
         last = self.job_dir / "last.txt"
 
         argv_c, env_c, _ = self.mod.build_invocation(
-            "claude", "fable", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last
+            "claude",
+            "fable",
+            "read-only",
+            "hi",
+            self.fx.repo,
+            self.job_dir,
+            out,
+            gcfg,
+            last,
         )
         self.assertEqual(argv_c[:4], ["claude", "-p", "--model", "fable"])
         self.assertNotIn("ANTHROPIC_BASE_URL", env_c)
@@ -59,16 +69,42 @@ class TestRunAgent(unittest.TestCase):
         self.assertEqual(argv_c[argv_c.index("--permission-mode") + 1], "default")
 
         argv_x, _, _ = self.mod.build_invocation(
-            "codex", "gpt-6.1-terra", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last
+            "codex",
+            "gpt-6.1-terra",
+            "workspace-write",
+            "hi",
+            self.fx.repo,
+            self.job_dir,
+            out,
+            gcfg,
+            last,
         )
         self.assertEqual(argv_x[:5], ["codex", "exec", "-C", str(self.fx.repo), "-s"])
         self.assertIn("workspace-write", argv_x)
 
         with self.assertRaises(self.mod.FabrikmstaError):
-            self.mod.build_invocation("gemini", "x", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last)
+            self.mod.build_invocation(
+                "gemini",
+                "x",
+                "read-only",
+                "hi",
+                self.fx.repo,
+                self.job_dir,
+                out,
+                gcfg,
+                last,
+            )
 
         argv_m, env_m, _ = self.mod.build_invocation(
-            "rapid-mlx", "qwen3.6-35b-4bit", "workspace-write", "hi", self.fx.repo, self.job_dir, out, gcfg, last,
+            "rapid-mlx",
+            "qwen3.6-35b-4bit",
+            "workspace-write",
+            "hi",
+            self.fx.repo,
+            self.job_dir,
+            out,
+            gcfg,
+            last,
             rapid_base_url="http://127.0.0.1:8101",
         )
         self.assertEqual(argv_m[0], "claude")
@@ -78,36 +114,79 @@ class TestRunAgent(unittest.TestCase):
     def test_claude_workers_skip_user_config_and_parent_session_env(self) -> None:
         gcfg = json.loads((REAL_HUB / "config.json").read_text())
         parent = {
-            "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "abc", "CLAUDE_EFFORT": "high",
-            "CLAUDE_CODE_MESSAGING_TOKEN": "secret", "CLAUDE_CONFIG_DIR": "/cfg", "CLAUDE_CODE_OAUTH_TOKEN": "tok",
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_SESSION_ID": "abc",
+            "CLAUDE_EFFORT": "high",
+            "CLAUDE_CODE_MESSAGING_TOKEN": "secret",
+            "CLAUDE_CONFIG_DIR": "/cfg",
+            "CLAUDE_CODE_OAUTH_TOKEN": "tok",
         }
         with mock.patch.dict(os.environ, parent):
             argv, env, _ = self.mod.build_invocation(
-                "claude", "fable", "read-only", "hi", self.fx.repo, self.job_dir, self.job_dir / "o.md", gcfg, self.job_dir / "l"
+                "claude",
+                "fable",
+                "read-only",
+                "hi",
+                self.fx.repo,
+                self.job_dir,
+                self.job_dir / "o.md",
+                gcfg,
+                self.job_dir / "l",
             )
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "project,local")
-        for k in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_EFFORT", "CLAUDE_CODE_MESSAGING_TOKEN"):
+        for k in (
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_EFFORT",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+        ):
             self.assertNotIn(k, env)
         # auth location and unattended token must survive
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "/cfg")
         self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "tok")
 
     def test_extract_error_claude_uses_result_when_is_error(self) -> None:
-        out = json.dumps({"is_error": True, "result": "Fable 5.2 requires usage credits. Switch to another model."})
-        self.assertEqual(self.mod._extract_error("claude", out, "", 1),
-                         "Fable 5.2 requires usage credits. Switch to another model.")
+        out = json.dumps(
+            {
+                "is_error": True,
+                "result": "Fable 5.2 requires usage credits. Switch to another model.",
+            }
+        )
+        self.assertEqual(
+            self.mod._extract_error("claude", out, "", 1),
+            "Fable 5.2 requires usage credits. Switch to another model.",
+        )
 
     def test_extract_error_codex_uses_last_error_event(self) -> None:
-        out = "\n".join([
-            json.dumps({"type": "thread.started"}),
-            json.dumps({"type": "error", "message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."}),
-            json.dumps({"type": "turn.failed", "error": {"message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."}}),
-        ])
-        self.assertEqual(self.mod._extract_error("codex", out, "rmcp noise\n", 1),
-                         "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.")
+        out = "\n".join(
+            [
+                json.dumps({"type": "thread.started"}),
+                json.dumps(
+                    {
+                        "type": "error",
+                        "message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "turn.failed",
+                        "error": {
+                            "message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."
+                        },
+                    }
+                ),
+            ]
+        )
+        self.assertEqual(
+            self.mod._extract_error("codex", out, "rmcp noise\n", 1),
+            "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.",
+        )
 
     def test_extract_error_falls_back_to_last_stderr_line_then_exit_code(self) -> None:
-        self.assertEqual(self.mod._extract_error("claude", "not json", "warn\nboom: disk full\n", 2), "boom: disk full")
+        self.assertEqual(
+            self.mod._extract_error("claude", "not json", "warn\nboom: disk full\n", 2),
+            "boom: disk full",
+        )
         self.assertEqual(self.mod._extract_error("codex", "", "", 3), "exit 3")
         self.assertIsNone(self.mod._extract_error("claude", "", "", 0))
 
@@ -116,15 +195,41 @@ class TestRunAgent(unittest.TestCase):
         out = self.job_dir / "intake.md"
         last = self.job_dir / "last.txt"
         argv_c, _, _ = self.mod.build_invocation(
-            "claude", "fable", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last, effort="medium"
+            "claude",
+            "fable",
+            "read-only",
+            "hi",
+            self.fx.repo,
+            self.job_dir,
+            out,
+            gcfg,
+            last,
+            effort="medium",
         )
         self.assertEqual(argv_c[argv_c.index("--effort") + 1], "medium")
         argv_x, _, _ = self.mod.build_invocation(
-            "codex", "gpt-6.1-terra", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last, effort="high"
+            "codex",
+            "gpt-6.1-terra",
+            "read-only",
+            "hi",
+            self.fx.repo,
+            self.job_dir,
+            out,
+            gcfg,
+            last,
+            effort="high",
         )
         self.assertIn("model_reasoning_effort=high", argv_x)
         argv_n, _, _ = self.mod.build_invocation(
-            "claude", "sonnet", "read-only", "hi", self.fx.repo, self.job_dir, out, gcfg, last
+            "claude",
+            "sonnet",
+            "read-only",
+            "hi",
+            self.fx.repo,
+            self.job_dir,
+            out,
+            gcfg,
+            last,
         )
         self.assertNotIn("--effort", argv_n)
 
@@ -147,16 +252,26 @@ class TestRunAgent(unittest.TestCase):
         spec_out = self.job_dir / "spec.md"
         res1 = self.fx.run_bin(
             "run-agent",
-            "--project", "demo",
-            "--job", self.job_id,
-            "--stage", "spec",
-            "--provider", "claude",
-            "--model", "opus",
-            "--effort", "high",
-            "--mode", "read-only",
-            "--prompt-file", str(prompt_file),
-            "--output-file", str(spec_out),
-            "--worktree", str(self.fx.repo),
+            "--project",
+            "demo",
+            "--job",
+            self.job_id,
+            "--stage",
+            "spec",
+            "--provider",
+            "claude",
+            "--model",
+            "opus",
+            "--effort",
+            "high",
+            "--mode",
+            "read-only",
+            "--prompt-file",
+            str(prompt_file),
+            "--output-file",
+            str(spec_out),
+            "--worktree",
+            str(self.fx.repo),
         )
         self.assertEqual(res1.returncode, 0, res1.stderr)
         self.assertIn("Built by claude", spec_out.read_text())
@@ -168,16 +283,26 @@ class TestRunAgent(unittest.TestCase):
         rev_out = self.job_dir / "round-1" / "review-code.md"
         res2 = self.fx.run_bin(
             "run-agent",
-            "--project", "demo",
-            "--job", self.job_id,
-            "--stage", "review-code",
-            "--provider", "codex",
-            "--model", "gpt-6.1-terra",
-            "--mode", "read-only",
-            "--prompt-file", str(prompt_file),
-            "--output-file", str(rev_out),
-            "--worktree", str(self.fx.repo),
-            "--round", "1",
+            "--project",
+            "demo",
+            "--job",
+            self.job_id,
+            "--stage",
+            "review-code",
+            "--provider",
+            "codex",
+            "--model",
+            "gpt-6.1-terra",
+            "--mode",
+            "read-only",
+            "--prompt-file",
+            str(prompt_file),
+            "--output-file",
+            str(rev_out),
+            "--worktree",
+            str(self.fx.repo),
+            "--round",
+            "1",
         )
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertTrue(rev_out.read_text().startswith("VERDICT: PASS"))
@@ -188,7 +313,10 @@ class TestRunAgent(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"data": [{"id": "qwen3.6-35b-4bit"}]}).encode())
+                self.wfile.write(
+                    json.dumps({"data": [{"id": "qwen3.6-35b-4bit"}]}).encode()
+                )
+
             def log_message(self, *args) -> None:
                 pass
 

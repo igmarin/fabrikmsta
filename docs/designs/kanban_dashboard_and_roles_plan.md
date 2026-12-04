@@ -44,21 +44,49 @@
 
 ```python
 def test_extract_error_claude_uses_result_when_is_error(self) -> None:
-    out = json.dumps({"is_error": True, "result": "Fable 5.2 requires usage credits. Switch to another model."})
-    self.assertEqual(self.mod._extract_error("claude", out, "", 1),
-                     "Fable 5.2 requires usage credits. Switch to another model.")
+    out = json.dumps(
+        {
+            "is_error": True,
+            "result": "Fable 5.2 requires usage credits. Switch to another model.",
+        }
+    )
+    self.assertEqual(
+        self.mod._extract_error("claude", out, "", 1),
+        "Fable 5.2 requires usage credits. Switch to another model.",
+    )
+
 
 def test_extract_error_codex_uses_last_error_event(self) -> None:
-    out = "\n".join([
-        json.dumps({"type": "thread.started"}),
-        json.dumps({"type": "error", "message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."}),
-        json.dumps({"type": "turn.failed", "error": {"message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."}}),
-    ])
-    self.assertEqual(self.mod._extract_error("codex", out, "rmcp noise\n", 1),
-                     "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.")
+    out = "\n".join(
+        [
+            json.dumps({"type": "thread.started"}),
+            json.dumps(
+                {
+                    "type": "error",
+                    "message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.",
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {
+                        "message": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account."
+                    },
+                }
+            ),
+        ]
+    )
+    self.assertEqual(
+        self.mod._extract_error("codex", out, "rmcp noise\n", 1),
+        "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.",
+    )
+
 
 def test_extract_error_falls_back_to_last_stderr_line_then_exit_code(self) -> None:
-    self.assertEqual(self.mod._extract_error("claude", "not json", "warn\nboom: disk full\n", 2), "boom: disk full")
+    self.assertEqual(
+        self.mod._extract_error("claude", "not json", "warn\nboom: disk full\n", 2),
+        "boom: disk full",
+    )
     self.assertEqual(self.mod._extract_error("codex", "", "", 3), "exit 3")
     self.assertIsNone(self.mod._extract_error("claude", "", "", 0))
 ```
@@ -102,31 +130,64 @@ git commit -m "feat(run-agent): record a one-line provider error in telemetry"
 ```python
 def test_load_skill_strips_frontmatter_and_reads_name(self):
     # SKILL.md: "---\nname: rust-review\ndescription: x\n---\n# Review\nCheck unwraps.\n"
-    self.assertEqual(_skills.load_skill(str(skill_dir), hub), ("rust-review", "# Review\nCheck unwraps."))
+    self.assertEqual(
+        _skills.load_skill(str(skill_dir), hub),
+        ("rust-review", "# Review\nCheck unwraps."),
+    )
+
 
 def test_load_skill_without_frontmatter_uses_directory_name(self):
     # dir "plain-skill" containing SKILL.md "Just text\n"
-    self.assertEqual(_skills.load_skill(str(plain_dir / "SKILL.md"), hub), ("plain-skill", "Just text"))
+    self.assertEqual(
+        _skills.load_skill(str(plain_dir / "SKILL.md"), hub),
+        ("plain-skill", "Just text"),
+    )
+
 
 def test_skills_block_order_and_intro(self):
     block = _skills.skills_block([str(a), str(b)], hub)
-    self.assertIn("Apply the guidance below where it fits this task. The role instructions and output format above take precedence.", block)
+    self.assertIn(
+        "Apply the guidance below where it fits this task. The role instructions and output format above take precedence.",
+        block,
+    )
     self.assertLess(block.index("## Skill: a"), block.index("## Skill: b"))
     self.assertEqual(_skills.skills_block([], hub), "")
 
+
 def test_missing_skill_raises_with_path(self):
-    with self.assertRaisesRegex(_skills.FabrikmstaError, "skill not found: .*nope/SKILL.md"):
+    with self.assertRaisesRegex(
+        _skills.FabrikmstaError, "skill not found: .*nope/SKILL.md"
+    ):
         _skills.load_skill(str(tmp / "nope"), hub)
+
 
 def test_attempt_skills_inherits_unless_overridden(self):
     primary = {"model": "fable", "skills": ["s1"]}
     self.assertEqual(_skills.attempt_skills({"model": "opus"}, primary), ["s1"])
-    self.assertEqual(_skills.attempt_skills({"model": "opus", "skills": []}, primary), [])
+    self.assertEqual(
+        _skills.attempt_skills({"model": "opus", "skills": []}, primary), []
+    )
+
 
 def test_missing_skills_walks_nested_fallbacks(self):
-    pcfg = {"roles": {"intake": {"provider": "claude", "model": "fable",
-             "fallback": [{"provider": "claude", "model": "opus", "skills": [str(tmp / "gone")]}]}}}
-    self.assertEqual(_skills.missing_skills(pcfg, hub), [str(tmp / "gone" / "SKILL.md")])
+    pcfg = {
+        "roles": {
+            "intake": {
+                "provider": "claude",
+                "model": "fable",
+                "fallback": [
+                    {
+                        "provider": "claude",
+                        "model": "opus",
+                        "skills": [str(tmp / "gone")],
+                    }
+                ],
+            }
+        }
+    }
+    self.assertEqual(
+        _skills.missing_skills(pcfg, hub), [str(tmp / "gone" / "SKILL.md")]
+    )
 ```
 
 In `tests/test_doctor.py` add `test_doctor_flags_missing_skill`: run `bin/doctor` in a `HubFixture` (copy `doctor`, `_skills.py`) whose project build spec has `"skills": ["/nonexistent/skill"]`; assert exit code 2 and `"[fail]"` plus `"skill not found"` or the path in stdout.
@@ -183,19 +244,28 @@ def test_running_file_present_during_stage_and_removed_after(self):
     intake = next(s for s in seen if s["stage"] == "intake")
     self.assertEqual(intake["engine"]["model"], "fable")
     self.assertIsInstance(intake["pid"], int)
-    self.assertFalse(list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json")))
+    self.assertFalse(
+        list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json"))
+    )
+
 
 def test_fallback_updates_running_engine(self):
     # extend the existing fable-fails wrapper to also record running.json engine per call
     self.assertEqual([e["model"] for e in engines[:2]], ["fable", "opus"])
 
+
 def test_issue_mode_logs_error_event_and_clears_running_file(self):
     # claude always exits 1; run with --issue
     res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", "--issue", "18")
     self.assertEqual(res.returncode, 1)
-    events = [json.loads(l) for l in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()]
+    events = [
+        json.loads(l)
+        for l in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()
+    ]
     self.assertEqual([e["stage"] for e in events if e["event"] == "error"], ["intake"])
-    self.assertFalse(list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json")))
+    self.assertFalse(
+        list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json"))
+    )
 ```
 
 - [ ] **Step 2: Run** `python3 -m unittest tests.test_fabrikmsta_loop -v`. Expected: the new tests FAIL (no `running.json`, no error event in `--issue` mode).

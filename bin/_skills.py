@@ -61,7 +61,9 @@ def missing_skills(pcfg: dict[str, Any], hub: Path) -> list[str]:
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
-            for entry in node.get("skills", []) if isinstance(node.get("skills"), list) else []:
+            for entry in (
+                node.get("skills", []) if isinstance(node.get("skills"), list) else []
+            ):
                 path = resolve_skill_path(entry, hub)
                 if not path.is_file() and str(path) not in missing:
                     missing.append(str(path))

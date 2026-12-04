@@ -33,16 +33,25 @@ class TestDoctor(unittest.TestCase):
     def test_used_providers_walks_roles_routing_and_fallbacks(self) -> None:
         pcfg = {
             "roles": {
-                "intake": {"provider": "claude", "model": "fable",
-                           "fallback": [{"provider": "claude", "model": "opus"}]},
+                "intake": {
+                    "provider": "claude",
+                    "model": "fable",
+                    "fallback": [{"provider": "claude", "model": "opus"}],
+                },
                 "build": {"provider": "codex", "model": "gpt-6.1-terra"},
             },
             "routing": {"low": {"code": {"provider": "rapid-mlx", "model": "q"}}},
-            "surface_reviewers": {"ui": {"ux": {"provider": "claude", "model": "sonnet"}}},
+            "surface_reviewers": {
+                "ui": {"ux": {"provider": "claude", "model": "sonnet"}}
+            },
         }
-        self.assertEqual(self.mod.used_providers([pcfg]), {"claude", "codex", "rapid-mlx"})
         self.assertEqual(
-            self.mod.used_providers([{"roles": {"intake": {"provider": "claude", "model": "fable"}}}]),
+            self.mod.used_providers([pcfg]), {"claude", "codex", "rapid-mlx"}
+        )
+        self.assertEqual(
+            self.mod.used_providers(
+                [{"roles": {"intake": {"provider": "claude", "model": "fable"}}}]
+            ),
             {"claude"},
         )
 
@@ -63,6 +72,7 @@ class TestDoctorSkills(unittest.TestCase):
             self.assertIn("skill not found: /nonexistent/skill/SKILL.md", res.stdout)
         finally:
             fx.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
