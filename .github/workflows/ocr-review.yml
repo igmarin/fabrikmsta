@@ -5,8 +5,9 @@
 # Runs on PR opened/synchronize/reopened, and on a PR comment from the owner or
 # a collaborator that starts with '/open-code-review' or '@open-code-review'.
 #
-# Model: OpenAI gpt-6.1-sol over the Responses API, medium reasoning effort,
-# medium review effort (2 rounds). The only secret used is OPENAI_API_KEY.
+# Model: glm-5.3-flash through the owner's Cline account (cline-pass), medium
+# reasoning effort, medium review effort (2 rounds). The only secret used is
+# CLINE_API_KEY.
 # Both triggers run the copy of this file on the default branch.
 
 name: OpenCodeReview PR Review
@@ -111,14 +112,15 @@ jobs:
         uses: alibaba/open-code-review@8cabd5732ba1090ea3aebf10251be1629333c660 # v1.14.8
         with:
           ocr_version: '1.14.8'
-          llm_url: https://api.openai.com/v1
-          llm_auth_token: ${{ secrets.OPENAI_API_KEY }}
-          llm_model: gpt-6.1-sol
+          llm_url: https://api.cline.bot/api/v1
+          llm_auth_token: ${{ secrets.CLINE_API_KEY }}
+          # Cline needs the cline-pass/ prefix; the bare model name is rejected.
+          llm_model: cline-pass/glm-5.3-flash
           llm_use_anthropic: 'false'
-          # gpt-6.1-sol rejects tools plus reasoning effort on chat
-          # completions, so use the Responses API and its reasoning field.
-          llm_protocol: openai-responses
-          llm_extra_body: '{"reasoning": {"effort": "medium"}}'
+          llm_protocol: openai
+          # stream must be true: without it Cline wraps the reply in a way ocr
+          # reads as empty, and the review loops without producing anything.
+          llm_extra_body: '{"reasoning_effort": "medium", "stream": true}'
           effort: medium
           # For issue_comment triggers, pass the resolved refs; for
           # pull_request_target the action resolves them from the event.
