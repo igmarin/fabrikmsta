@@ -16,6 +16,73 @@ class FabrikmstaError(Exception):
     """Raised on refused state transitions, config errors, or failed commands."""
 
 
+# Stages a project or an issue label can stop a job after, for the owner's approval.
+STOP_STAGES = ("plan", "build", "review")
+# Where a job ends, most cautious first; end_in_force relies on this order.
+ENDS = ("draft-pr", "ready-pr", "merge")
+REVIEW_MODES = ("advice", "blocking")
+
+
+def end_in_force(job: dict[str, Any], pcfg: dict[str, Any]) -> str:
+    """The job's end, or the project's current one if that is more cautious.
+
+    A job keeps the end it was created with, but an edit to the project file
+    can only make it stop earlier, never let it merge when the file says not to.
+    """
+    end = job.get("end") or "ready-pr"  # a job created before ends existed
+    if end not in ENDS:
+        raise FabrikmstaError(
+            f"{job.get('id')}: job.json has end {end!r}; set it to one of {', '.join(ENDS)}"
+        )
+    return min(end, pcfg["end"], key=ENDS.index)
+
+
+def _check_stops(where: str, cfg: dict[str, Any]) -> None:
+    """Refuse a project without a stop list and end, or one that may merge unsafely."""
+    missing = [k for k in ("stops", "end") if k not in cfg]
+    if missing:
+        raise FabrikmstaError(
+            f"{where} is missing {', '.join(missing)}; add them, e.g. "
+            f'"stops": [] (any of {", ".join(STOP_STAGES)}: where a job waits for '
+            f'your approval) and "end": "ready-pr" (one of {", ".join(ENDS)})'
+        )
+    stops = cfg["stops"]
+    if not isinstance(stops, list) or any(s not in STOP_STAGES for s in stops):
+        raise FabrikmstaError(
+            f"{where} has stops {stops!r}; use a list of {', '.join(STOP_STAGES)} "
+            "([] for none)"
+        )
+    if cfg["end"] not in ENDS:
+        raise FabrikmstaError(
+            f"{where} has end {cfg['end']!r}; use one of {', '.join(ENDS)}"
+        )
+    cfg.setdefault("review_mode", "advice")
+    if cfg["review_mode"] not in REVIEW_MODES:
+        raise FabrikmstaError(
+            f"{where} has review_mode {cfg['review_mode']!r}; use one of "
+            f"{', '.join(REVIEW_MODES)}"
+        )
+    cfg.setdefault("client", False)
+    if not isinstance(cfg["client"], bool):
+        raise FabrikmstaError(
+            f"{where} has client {cfg['client']!r}; use true or false"
+        )
+    if cfg["end"] != "merge":
+        return
+    if cfg["review_mode"] != "blocking":
+        raise FabrikmstaError(
+            f'{where} has "end": "merge" with review_mode {cfg["review_mode"]!r}; '
+            'a job merges only when review blocks: set "review_mode": "blocking" '
+            'or choose "end": "ready-pr"'
+        )
+    if cfg["client"] and cfg.get("client_allows_merge") is not True:
+        raise FabrikmstaError(
+            f'{where} is a client project with "end": "merge"; set '
+            '"client_allows_merge": true only if the client agreed to merges '
+            'without a person, otherwise choose "end": "ready-pr"'
+        )
+
+
 def hub_root() -> Path:
     """Return the fabrikmsta hub directory (overrideable via FABRIKMSTA_HOME)."""
     override = os.environ.get("FABRIKMSTA_HOME")
@@ -76,6 +143,7 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
             f'{where} says "name": {cfg["name"]!r}; a project file must carry its '
             f'own file name, so set "name" to "{project}" or remove it'
         )
+    _check_stops(where, cfg)
     cfg.setdefault("env_allow", [])
     repo = cfg.get("repo_path")
     if not repo:

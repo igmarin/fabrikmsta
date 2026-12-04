@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
-from tests.helpers import HubFixture
+from tests.helpers import REAL_HUB, HubFixture
+
+sys.path.insert(0, str(REAL_HUB / "bin"))
+from _common import load_project_config
 
 
 class TestJobSpine(unittest.TestCase):
@@ -307,6 +311,93 @@ class TestJobSpine(unittest.TestCase):
         self.assertIn("job: attempt entry is not valid JSON", broken.stderr)
         self.assertNotIn("Traceback", broken.stderr)
         self.assertEqual(len(self._job(job_id)["attempts"]), 1)
+
+
+class TestProjectStops(unittest.TestCase):
+    """AC-1: a project file without a stop list, or one that may merge unsafely, does not load."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo")
+        self.path = self.fx.hub / "projects" / "demo.json"
+
+    def _refused(self, **changes) -> str:
+        cfg = json.loads(self.path.read_text())
+        for key, value in changes.items():
+            if value is None:
+                cfg.pop(key, None)
+            else:
+                cfg[key] = value
+        self.path.write_text(json.dumps(cfg))
+        res = self.fx.run_bin("job", "queue", "--project", "demo")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertNotIn("Traceback", res.stderr)
+        return res.stderr
+
+    def test_missing_stops_and_end_are_named(self) -> None:
+        err = self._refused(stops=None, end=None)
+        self.assertIn("projects/demo.json is missing stops, end", err)
+
+    def test_missing_end_alone_is_refused(self) -> None:
+        self.assertIn("is missing end;", self._refused(end=None))
+
+    def test_missing_stops_alone_is_refused(self) -> None:
+        self.assertIn("is missing stops;", self._refused(stops=None))
+
+    def test_merge_with_advice_review_is_refused(self) -> None:
+        err = self._refused(end="merge", review_mode="advice")
+        self.assertIn('"end": "merge" with review_mode \'advice\'', err)
+
+    def test_merge_with_default_review_mode_is_refused(self) -> None:
+        # review_mode defaults to advice, so leaving it out cannot allow a merge.
+        err = self._refused(end="merge", review_mode=None)
+        self.assertIn("review_mode 'advice'", err)
+
+    def test_client_merge_without_client_allows_merge_is_refused(self) -> None:
+        for allows in (None, False, "true"):
+            with self.subTest(client_allows_merge=allows):
+                err = self._refused(
+                    end="merge",
+                    review_mode="blocking",
+                    client=True,
+                    client_allows_merge=allows,
+                )
+                self.assertIn("is a client project", err)
+
+    def test_unknown_values_are_refused(self) -> None:
+        cases = [
+            ({"stops": ["deploy"]}, "has stops ['deploy']"),
+            ({"stops": "build"}, "has stops 'build'"),
+            ({"end": "auto"}, "has end 'auto'"),
+            ({"review_mode": "strict"}, "has review_mode 'strict'"),
+            ({"client": "yes"}, "has client 'yes'"),
+        ]
+        for changes, text in cases:
+            with self.subTest(changes=changes):
+                self.fx.register_project("demo")
+                self.assertIn(text, self._refused(**changes))
+
+    def test_client_merge_with_client_allows_merge_loads(self) -> None:
+        cfg = json.loads(self.path.read_text())
+        cfg.update(
+            end="merge",
+            review_mode="blocking",
+            client=True,
+            client_allows_merge=True,
+            stops=["plan", "build", "review"],
+        )
+        self.path.write_text(json.dumps(cfg))
+        res = self.fx.run_bin("job", "queue", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_defaults_are_advice_and_not_a_client(self) -> None:
+        cfg = json.loads(self.path.read_text())
+        for key in ("review_mode", "client"):
+            cfg.pop(key)
+        self.path.write_text(json.dumps(cfg))
+        loaded = load_project_config(self.fx.hub, "demo")
+        self.assertEqual((loaded["review_mode"], loaded["client"]), ("advice", False))
 
 
 if __name__ == "__main__":
