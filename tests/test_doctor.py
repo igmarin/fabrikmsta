@@ -31,26 +31,34 @@ class TestDoctor(unittest.TestCase):
         self.assertEqual(detail, "exit 1")
 
     def test_used_providers_walks_roles_routing_and_fallbacks(self) -> None:
+        accounts = {
+            "claude-a": {"provider": "claude"},
+            "codex-a": {"provider": "codex"},
+            "mlx-local": {"provider": "rapid-mlx"},
+            "gw": {"provider": "claude-compatible"},
+        }
         pcfg = {
             "roles": {
                 "intake": {
-                    "provider": "claude",
+                    "account": "claude-a",
                     "model": "fable",
-                    "fallback": [{"provider": "claude", "model": "opus"}],
+                    "fallback": [{"account": "gw", "model": "opus"}],
                 },
-                "build": {"provider": "codex", "model": "gpt-6.1-terra"},
+                "build": {"account": "codex-a", "model": "gpt-6.1-terra"},
             },
-            "routing": {"low": {"code": {"provider": "rapid-mlx", "model": "q"}}},
+            "routing": {"low": {"code": {"account": "mlx-local", "model": "q"}}},
             "surface_reviewers": {
-                "ui": {"ux": {"provider": "claude", "model": "sonnet"}}
+                "ui": {"ux": {"account": "claude-a", "model": "sonnet"}}
             },
         }
         self.assertEqual(
-            self.mod.used_providers([pcfg]), {"claude", "codex", "rapid-mlx"}
+            self.mod.used_providers([pcfg], accounts),
+            {"claude", "codex", "rapid-mlx", "claude-compatible"},
         )
         self.assertEqual(
             self.mod.used_providers(
-                [{"roles": {"intake": {"provider": "claude", "model": "fable"}}}]
+                [{"roles": {"intake": {"account": "claude-a", "model": "fable"}}}],
+                accounts,
             ),
             {"claude"},
         )

@@ -45,9 +45,34 @@ def load_global_config(hub: Path) -> dict[str, Any]:
 
 
 def load_project_config(hub: Path, project: str) -> dict[str, Any]:
-    """Load and validate per-project config from projects/<project>.json."""
+    """Load and validate per-project config from projects/<project>.json.
+
+    The file's own name is the project name, so a file cannot claim another
+    project's accounts. Every role, reviewer and fallback account is checked by
+    `_accounts.validate_project` here, so no caller can skip it.
+    """
+    from _accounts import validate_project  # _accounts imports this module
+
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", project) or project in (".", ".."):
+        raise FabrikmstaError(
+            f"invalid project name {project!r}: use letters, digits, '.', '_' and '-' only"
+        )
+    where = f"projects/{project}.json"
     cfg = load_json(hub / "projects" / f"{project}.json")
-    cfg.setdefault("name", project)
+    if not isinstance(cfg, dict):
+        raise FabrikmstaError(f"{where} must hold a JSON object")
+    missing = [k for k in ("allowed_accounts", "records_remote") if k not in cfg]
+    if missing:
+        raise FabrikmstaError(
+            f"{where} is missing {', '.join(missing)}; add them (allowed_accounts "
+            f'lists the config.json accounts this project may use; records_remote may be "")'
+        )
+    if cfg.setdefault("name", project) != project:
+        raise FabrikmstaError(
+            f'{where} says "name": {cfg["name"]!r}; a project file must carry its '
+            f'own file name, so set "name" to "{project}" or remove it'
+        )
+    cfg.setdefault("env_allow", [])
     repo = cfg.get("repo_path")
     if not repo:
         raise FabrikmstaError(f"projects/{project}.json missing repo_path")
@@ -60,6 +85,7 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
     cfg.setdefault("checks_timeout", 1800)
     cfg.setdefault("worktree_mode", "hub")
     cfg.setdefault("protected_paths", [])
+    validate_project(load_global_config(hub), cfg)
     return cfg
 
 

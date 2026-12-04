@@ -35,14 +35,16 @@ def _check_cli(name: str, cmd: list[str]) -> tuple[bool, str]:
     return True, out[0] if out else "ok"
 
 
-def used_providers(pcfgs: list[dict[str, Any]]) -> set[str]:
-    """Collect every `provider` named in project configs, including nested fallbacks."""
+def used_providers(pcfgs: list[dict[str, Any]], accounts: dict[str, Any]) -> set[str]:
+    """Collect the provider of every `account` named in project configs, including
+    nested fallbacks; `accounts` is config.json "accounts"."""
     found: set[str] = set()
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
-            if isinstance(node.get("provider"), str):
-                found.add(node["provider"])
+            account = accounts.get(node.get("account"), {})
+            if isinstance(account.get("provider"), str):
+                found.add(account["provider"])
             for v in node.values():
                 walk(v)
         elif isinstance(node, list):
@@ -68,12 +70,12 @@ def run_doctor() -> int:
             pass  # reported in the per-project section below
     # Fresh install: check every engine. Otherwise only what registered projects use.
     needed = (
-        used_providers(list(pcfgs.values()))
+        used_providers(list(pcfgs.values()), gcfg.get("accounts", {}))
         if pcfgs
         else {"claude", "codex", "rapid-mlx"}
     )
-    if "rapid-mlx" in needed:
-        needed.add("claude")  # rapid-mlx runs through the claude CLI
+    if needed & {"rapid-mlx", "claude-compatible"}:
+        needed.add("claude")  # both run through the claude CLI
 
     checks: list[tuple[str, bool, str]] = []
     checks.append(("gh auth", *_check_cli("gh", ["gh", "auth", "status"])))
@@ -115,7 +117,7 @@ def run_doctor() -> int:
                 ("rapid-mlx", False, f"no model server responding on ports {ports}")
             )
 
-    unknown = needed - {"claude", "codex", "rapid-mlx"}
+    unknown = needed - {"claude", "codex", "rapid-mlx", "claude-compatible"}
     if unknown:
         checks.append(
             (

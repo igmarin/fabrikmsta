@@ -10,25 +10,32 @@
   "protected_paths": [
     ".github/**"
   ],
+  "allowed_accounts": [
+    "claude-a",
+    "codex-a",
+    "mlx-local"
+  ],
+  "env_allow": [],
+  "records_remote": "",
   "roles": {
     "intake": {
-      "provider": "claude",
+      "account": "claude-a",
       "model": "fable",
       "effort": "medium",
       "fallback": [
         {
-          "provider": "claude",
+          "account": "claude-a",
           "model": "opus",
           "effort": "high"
         }
       ]
     },
     "spec": {
-      "provider": "claude",
+      "account": "claude-a",
       "model": "sonnet"
     },
     "build": {
-      "provider": "codex",
+      "account": "codex-a",
       "model": "gpt-6.1-terra",
       "effort": "medium",
       "skills": [
@@ -36,12 +43,12 @@
       ]
     },
     "approver": {
-      "provider": "claude",
+      "account": "claude-a",
       "model": "fable",
       "effort": "medium",
       "fallback": [
         {
-          "provider": "claude",
+          "account": "claude-a",
           "model": "opus",
           "effort": "high"
         }
@@ -51,20 +58,20 @@
   "routing": {
     "low": {
       "code": {
-        "provider": "rapid-mlx",
+        "account": "mlx-local",
         "model": "qwen3.6-35b-4bit"
       }
     },
     "medium": {
       "code": {
-        "provider": "codex",
+        "account": "codex-a",
         "model": "gpt-6.1-terra",
         "effort": "medium"
       }
     },
     "high": {
       "code": {
-        "provider": "claude",
+        "account": "claude-a",
         "model": "opus",
         "skills": [
           "~/.agents/skills/rust-review"
@@ -75,17 +82,17 @@
   "surface_reviewers": {
     "ui": {
       "ux": {
-        "provider": "claude",
+        "account": "claude-a",
         "model": "sonnet"
       },
       "ui": {
-        "provider": "rapid-mlx",
+        "account": "mlx-local",
         "model": "gemma-4-31b-4bit"
       }
     },
     "security": {
       "security": {
-        "provider": "claude",
+        "account": "claude-a",
         "model": "opus",
         "skills": [
           "~/.agents/skills/rust-review"

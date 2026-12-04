@@ -66,14 +66,18 @@ def _write_running(job_dir: Path, **fields: Any) -> None:
     tmp.replace(job_dir / "running.json")
 
 
-def _update_running_engine(job_dir: Path, spec: dict[str, Any]) -> None:
+def _update_running_engine(
+    job_dir: Path, spec: dict[str, Any], gcfg: dict[str, Any]
+) -> None:
     path = job_dir / "running.json"
     try:
         fields = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
         return
+    account = gcfg.get("accounts", {}).get(spec["account"], {})
     fields["engine"] = {
-        "provider": spec["provider"],
+        "account": spec["account"],
+        "provider": account.get("provider"),
         "model": spec["model"],
         "effort": spec.get("effort"),
     }
@@ -124,31 +128,38 @@ def _run_role(
     job: dict[str, Any],
     stage: str,
     template: str,
-    provider_spec: dict[str, Any],
+    role_spec: dict[str, Any],
     mode: str,
     output_file: Path,
     worktree: Path,
 ) -> None:
-    """Run a role, trying each entry of the spec's optional `fallback` list in order on failure."""
+    """Run a role on its account; try the next `fallback` entry only when run-agent
+    exits 4 (model unavailable). Any other failure, quota included, raises."""
     job_dir = jobs_dir(hub, project) / job["id"]
     prompt_file = job_dir / "logs" / f"{stage}-r{job['round']}.prompt.md"
     stage_vars = _stage_vars(job, pcfg, job_dir, output_file)
-    attempts = [provider_spec, *provider_spec.get("fallback", [])]
-    for spec in attempts:  # fail on a missing skill before any model call
-        for entry in attempt_skills(spec, provider_spec):
+    gcfg = load_global_config(hub)
+    attempts = [role_spec, *role_spec.get("fallback", [])]
+    for spec in attempts:  # fail on a missing skill or account before any model call
+        if not isinstance(spec.get("account"), str):
+            raise FabrikmstaError(
+                f"{job['id']} {stage}: an entry has no account ({spec!r}); a job "
+                f"routed before accounts existed needs `bin/route` run again"
+            )
+        for entry in attempt_skills(spec, role_spec):
             load_skill(entry, hub)
     for i, spec in enumerate(attempts):
         if not stage.startswith(
             "review-"
         ):  # reviewers run in parallel; the board shows them per reviewer
-            _update_running_engine(job_dir, spec)
+            _update_running_engine(job_dir, spec, gcfg)
         _render_prompt(
             hub,
             project,
             template,
             stage_vars,
             prompt_file,
-            attempt_skills(spec, provider_spec),
+            attempt_skills(spec, role_spec),
         )
         args = [
             "--project",
@@ -157,8 +168,8 @@ def _run_role(
             job["id"],
             "--stage",
             stage,
-            "--provider",
-            spec["provider"],
+            "--account",
+            spec["account"],
             "--model",
             spec["model"],
             "--mode",
@@ -174,22 +185,22 @@ def _run_role(
         ]
         if spec.get("effort"):
             args += ["--effort", spec["effort"]]
-        try:
-            _py_bin(hub, "run-agent", *args)
+        res = _py_bin(hub, "run-agent", *args, check=False)
+        if res.returncode == 0:
             return
-        except FabrikmstaError as exc:
-            if i == len(attempts) - 1:
-                raise
-            nxt = attempts[i + 1]
-            print(
-                f"[{project}/{job['id']}] {stage}: {spec['provider']}:{spec['model']} failed, "
-                f"falling back to {nxt['provider']}:{nxt['model']} ({exc})",
-                file=sys.stderr,
-                flush=True,
-            )
-            output_file.unlink(
-                missing_ok=True
-            )  # never let a failed attempt's partial output pass as the result
+        detail = (res.stderr or res.stdout).strip()
+        if res.returncode != 4 or i == len(attempts) - 1:
+            raise FabrikmstaError(f"run-agent failed (exit {res.returncode}): {detail}")
+        nxt = attempts[i + 1]
+        print(
+            f"[{project}/{job['id']}] {stage}: {spec['account']}:{spec['model']} "
+            f"model unavailable, falling back to {nxt['account']}:{nxt['model']} "
+            f"({detail})",
+            file=sys.stderr,
+            flush=True,
+        )
+        # never let a failed attempt's partial output pass as the result
+        output_file.unlink(missing_ok=True)
 
 
 def drive_job(hub: Path, project: str, job_id: str) -> str:

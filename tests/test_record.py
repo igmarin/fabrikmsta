@@ -54,13 +54,14 @@ class RecordCase(unittest.TestCase):
     def add_secret_account(self) -> None:
         cfg_path = self.hub / "config.json"
         cfg = json.loads(cfg_path.read_text())
-        cfg["accounts"] = {
-            "gate": {"provider": "claude-compatible", "secrets": ["FAKE_SECRET"]}
+        cfg["accounts"]["gate"] = {
+            "provider": "claude-compatible",
+            "secrets": ["FAKE_SECRET"],
         }
         cfg_path.write_text(json.dumps(cfg))
         proj_path = self.hub / "projects" / "demo.json"
         proj = json.loads(proj_path.read_text())
-        proj["allowed_accounts"] = ["gate"]
+        proj["allowed_accounts"].append("gate")
         proj_path.write_text(json.dumps(proj))
 
 

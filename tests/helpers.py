@@ -22,7 +22,15 @@ class HubFixture:
         (self.hub / "projects").mkdir()
         (self.hub / "bin").mkdir()
         shutil.copy(REAL_HUB / "config.json", self.hub / "config.json")
-        for name in ("_common.py", "_skills.py", "_board.py", "job", "gate", "route"):
+        for name in (
+            "_common.py",
+            "_accounts.py",
+            "_skills.py",
+            "_board.py",
+            "job",
+            "gate",
+            "route",
+        ):
             shutil.copy(REAL_HUB / "bin" / name, self.hub / "bin" / name)
             os.chmod(self.hub / "bin" / name, 0o755)
 
@@ -39,6 +47,10 @@ class HubFixture:
         self.env = os.environ.copy()
         self.env["FABRIKMSTA_HOME"] = str(self.hub)
         self.env["PATH"] = f"{self.fake_bin}:{self.env['PATH']}"
+        # Account folders in config.json start with `~`: keep them inside the test dir.
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.env["HOME"] = str(self.home)
 
     def _init_git(self) -> None:
         subprocess.run(

@@ -5,6 +5,41 @@
     "needs_human": "a-chambear:needs-human",
     "ready": "a-chambear:ready"
   },
+  "accounts": {
+    "claude-a": {
+      "provider": "claude",
+      "env": { "CLAUDE_CONFIG_DIR": "~/.claude-personal" }
+    },
+    "claude-b": {
+      "provider": "claude",
+      "env": { "CLAUDE_CONFIG_DIR": "~/.claude-work" }
+    },
+    "codex-a": { "provider": "codex" },
+    "mlx-local": { "provider": "rapid-mlx" }
+  },
+  "error_patterns": {
+    "_note": "PLACEHOLDER patterns (design Q3): real out-of-quota and auth texts are not captured yet. Case-insensitive regexes; replace them when a real message is seen.",
+    "claude": {
+      "quota": ["usage limit reached", "out of (usage|credits)", "quota exceeded"],
+      "auth": ["invalid api key", "not logged in", "please run /login", "authentication[_ ]error"],
+      "model-unavailable": ["requires usage credits", "model .*not (found|available|supported)", "overloaded"]
+    },
+    "codex": {
+      "quota": ["usage limit", "quota exceeded", "rate limit reached"],
+      "auth": ["not logged in", "unauthorized"],
+      "model-unavailable": ["model .*not supported", "model .*not (found|available)", "model_not_found"]
+    },
+    "rapid-mlx": {
+      "quota": [],
+      "auth": [],
+      "model-unavailable": ["model .*not (found|available|loaded)", "connection refused"]
+    },
+    "claude-compatible": {
+      "quota": ["usage limit", "quota exceeded", "insufficient (quota|credits)"],
+      "auth": ["invalid api key", "unauthorized", "authentication[_ ]error"],
+      "model-unavailable": ["model .*not (found|available|supported)", "overloaded"]
+    }
+  },
   "ports": { "base": 5100, "step": 10 },
   "providers": {
     "claude": { "cmd": "claude" },
