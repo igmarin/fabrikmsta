@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import shutil
+import threading
 import unittest
 from pathlib import Path
 
@@ -91,7 +93,39 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(job["reviews"], {"code": "PASS"})
         self.assertGreater(job["cost_usd"], 0.0)
 
+    def _start_fake_rapid_mlx(self) -> list[str]:
+        """Serve /v1/models on a free port and make it the only candidate port.
+
+        The reviewers below route to rapid-mlx, and run-agent probes candidate
+        ports before it starts one. Without this the test needs a real server.
+        """
+        hits: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps({"data": [{"id": "gemma-4-31b-4bit"}]}).encode()
+                )
+
+            def log_message(self, *args) -> None:
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        cfg_path = self.fx.hub / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["providers"]["rapid-mlx"]["candidate_ports"] = [srv.server_address[1]]
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+        return hits
+
     def test_parallel_reviewers_reach_ready(self) -> None:
+        hits = self._start_fake_rapid_mlx()
         claude = self.fx.fake_bin / "claude"
         claude.write_text(
             claude.read_text().replace("SURFACES: none", "SURFACES: ui, security")
@@ -111,6 +145,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         )
         self.assertEqual(job["stage"], "ready", res.stdout)
         self.assertEqual(set(job["reviews"]), {"code", "ux", "ui", "security"})
+        self.assertIn("/v1/models", hits)  # the fake port, not a real server
 
     def test_orchestrator_falls_back_to_opus_high_when_fable_fails(self) -> None:
         real = self.fx.fake_bin / "claude-real"
