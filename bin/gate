@@ -26,7 +26,9 @@ from _common import (
 TAIL_LINES = 80
 
 
-def protected_changes(worktree: Path, base_branch: str, patterns: list[str]) -> list[str]:
+def protected_changes(
+    worktree: Path, base_branch: str, patterns: list[str]
+) -> list[str]:
     """Return existing protected paths modified, renamed, or deleted vs origin/<base>."""
     if not patterns:
         return []
@@ -85,7 +87,9 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
     round_dir.mkdir(parents=True, exist_ok=True)
 
     commit = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-    protected = protected_changes(wt, pcfg["base_branch"], pcfg.get("protected_paths", []))
+    protected = protected_changes(
+        wt, pcfg["base_branch"], pcfg.get("protected_paths", [])
+    )
     script = checks_script(hub, project)
     code, log, seconds = run_checks(script, wt, int(pcfg["checks_timeout"]))
 
@@ -105,7 +109,9 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
         + f"\n\n## Checks\nExit {code} in {seconds}s. Last {TAIL_LINES} lines of {name}.log:\n\n```\n{tail}\n```\n"
     )
-    print(f"GATE: {verdict} ({project}/{job_id} round {job['round']}, exit {code} in {seconds}s)")
+    print(
+        f"GATE: {verdict} ({project}/{job_id} round {job['round']}, exit {code} in {seconds}s)"
+    )
     return 0 if verdict == "PASS" else 1
 
 

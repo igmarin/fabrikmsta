@@ -12,9 +12,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from _common import FabrikmstaError, first_line, jobs_dir, list_projects, load_project_config, parse_section
+from _common import (
+    FabrikmstaError,
+    first_line,
+    jobs_dir,
+    list_projects,
+    load_project_config,
+    parse_section,
+)
 
-STAGE_ROLE = {"intake": "intake", "spec": "spec", "build": "build", "approve": "approver"}
+STAGE_ROLE = {
+    "intake": "intake",
+    "spec": "spec",
+    "build": "build",
+    "approve": "approver",
+}
 WAITING = {"needs-info", "needs-human"}
 ALLOWED_EXACT = {"/", "/dashboard.html", "/api/state"}
 
@@ -29,7 +41,9 @@ def is_alive(pid: int, marker: str = "fabrikmsta") -> bool:
         pass  # exists, owned by someone else; the command-line check decides
     except OSError:
         return False
-    res = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+    res = subprocess.run(
+        ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True
+    )
     return res.returncode == 0 and marker in res.stdout
 
 
@@ -48,7 +62,11 @@ def _epoch(ts: str) -> float:
 def _engine(spec: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(spec, dict) or "provider" not in spec:
         return None
-    return {"provider": spec["provider"], "model": spec.get("model"), "effort": spec.get("effort")}
+    return {
+        "provider": spec["provider"],
+        "model": spec.get("model"),
+        "effort": spec.get("effort"),
+    }
 
 
 def _first_line_of_section(path: Path, heading: str) -> str | None:
@@ -62,7 +80,9 @@ def _first_line_of_section(path: Path, heading: str) -> str | None:
     return None
 
 
-def _stage_events(hub: Path, project: str, job: dict[str, Any]) -> tuple[str | None, str | None]:
+def _stage_events(
+    hub: Path, project: str, job: dict[str, Any]
+) -> tuple[str | None, str | None]:
     """(ts of the last stage_start for the job's stage, detail of the last error event after it)."""
     started: str | None = None
     error: str | None = None
@@ -75,7 +95,11 @@ def _stage_events(hub: Path, project: str, job: dict[str, Any]) -> tuple[str | N
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(ev, dict) or ev.get("job") != job["id"] or ev.get("stage") != job["stage"]:
+        if (
+            not isinstance(ev, dict)
+            or ev.get("job") != job["id"]
+            or ev.get("stage") != job["stage"]
+        ):
             continue
         if ev.get("event") == "stage_start":
             started, error = ev.get("ts"), None
@@ -84,7 +108,9 @@ def _stage_events(hub: Path, project: str, job: dict[str, Any]) -> tuple[str | N
     return started, error
 
 
-def _last_error(job_dir: Path, job: dict[str, Any], since: str | None, event_error: str | None) -> dict[str, str] | None:
+def _last_error(
+    job_dir: Path, job: dict[str, Any], since: str | None, event_error: str | None
+) -> dict[str, str] | None:
     newest: tuple[float, dict[str, str]] | None = None
     since_epoch = _epoch(since) if since else None
     for tel in job_dir.glob(f"logs/{job['stage']}*-r{job['round']}.json"):
@@ -94,13 +120,19 @@ def _last_error(job_dir: Path, job: dict[str, Any], since: str | None, event_err
         mtime = tel.stat().st_mtime
         if since_epoch is not None and mtime < since_epoch:
             continue
-        err = {"stage": job["stage"], "error": data.get("error") or f"exit {data['exit_code']}"}
+        err = {
+            "stage": job["stage"],
+            "error": data.get("error") or f"exit {data['exit_code']}",
+        }
         if newest is None or mtime > newest[0]:
             newest = (mtime, err)
     if newest:
         return newest[1]
     if event_error:  # failures with no failing telemetry: missing skill, bad output header, gate error, git/gh
-        return {"stage": job["stage"], "error": (event_error.strip().splitlines() or ["error"])[0]}
+        return {
+            "stage": job["stage"],
+            "error": (event_error.strip().splitlines() or ["error"])[0],
+        }
     return None
 
 
@@ -109,38 +141,58 @@ def _waiting_reason(job_dir: Path, stage: str) -> str | None:
         return _first_line_of_section(job_dir / "intake.md", "Questions")
     if stage == "needs-human":
         decision = job_dir / "decision.md"
-        reason = _first_line_of_section(decision, "For the Human") or _first_line_of_section(decision, "Why")
+        reason = _first_line_of_section(
+            decision, "For the Human"
+        ) or _first_line_of_section(decision, "Why")
         if reason:
             return reason
         if first_line(job_dir / "build.md") == "STATUS: BLOCKED":
             build = job_dir / "build.md"
-            return _first_line_of_section(build, "Blocked") or _first_line_of_section(build, "Summary")
+            return _first_line_of_section(build, "Blocked") or _first_line_of_section(
+                build, "Summary"
+            )
     return None
 
 
 def _review_status(job_dir: Path, job: dict[str, Any]) -> dict[str, str]:
     status: dict[str, str] = {}
     for reviewer in (job.get("agents") or {}).get("reviewers", {}):
-        head = first_line(job_dir / f"round-{job['round']}" / f"review-{reviewer}.md") or ""
+        head = (
+            first_line(job_dir / f"round-{job['round']}" / f"review-{reviewer}.md")
+            or ""
+        )
         verdict = head.partition("VERDICT:")[2].strip()
         status[reviewer] = verdict if verdict in {"PASS", "CHANGES"} else "pending"
     return status
 
 
-def job_view(hub: Path, project: str, pcfg: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+def job_view(
+    hub: Path, project: str, pcfg: dict[str, Any], job: dict[str, Any]
+) -> dict[str, Any]:
     """job.json plus what the board needs: liveness, timing, engine, error, waiting reason."""
     job_dir = jobs_dir(hub, project) / job["id"]
     running_file = _read_json(job_dir / "running.json")
-    running = bool(running_file and isinstance(running_file.get("pid"), int) and is_alive(running_file["pid"]))
+    running = bool(
+        running_file
+        and isinstance(running_file.get("pid"), int)
+        and is_alive(running_file["pid"])
+    )
     stage = job["stage"]
     event_started, event_error = _stage_events(hub, project, job)
     started = running_file.get("started") if running and running_file else event_started
-    if not started and stage in WAITING:  # no stage_start is logged for waiting stages; bin/job writes job.json on entry
+    if (
+        not started and stage in WAITING
+    ):  # no stage_start is logged for waiting stages; bin/job writes job.json on entry
         mtime = (job_dir / "job.json").stat().st_mtime
-        started = datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        started = datetime.fromtimestamp(mtime, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
 
     if stage == "review":
-        engine: Any = {r: _engine(s) for r, s in ((job.get("agents") or {}).get("reviewers") or {}).items()}
+        engine: Any = {
+            r: _engine(s)
+            for r, s in ((job.get("agents") or {}).get("reviewers") or {}).items()
+        }
     elif running and running_file and running_file.get("engine"):
         engine = _engine(running_file["engine"])
     elif stage in STAGE_ROLE:
@@ -153,7 +205,9 @@ def job_view(hub: Path, project: str, pcfg: dict[str, Any], job: dict[str, Any])
         "running": running,
         "stage_started": started,
         "current_engine": engine,
-        "last_error": None if running else _last_error(job_dir, job, started, event_error),
+        "last_error": None
+        if running
+        else _last_error(job_dir, job, started, event_error),
         "waiting_reason": _waiting_reason(job_dir, stage),
         "review_status": _review_status(job_dir, job),
     }
@@ -170,18 +224,28 @@ def _role_row(role: str, spec: dict[str, Any]) -> dict[str, Any]:
         "provider": spec.get("provider"),
         "model": spec.get("model"),
         "effort": spec.get("effort"),
-        "fallback": [f.get("model") for f in spec.get("fallback", []) if isinstance(f, dict)],
+        "fallback": [
+            f.get("model") for f in spec.get("fallback", []) if isinstance(f, dict)
+        ],
         "skills": [_skill_name(s) for s in spec.get("skills", [])],
     }
 
 
 def roles_summary(pcfg: dict[str, Any]) -> list[dict[str, Any]]:
     """One row per role, per routing risk, and per surface reviewer, for the roles panel."""
-    rows = [_role_row(r, spec) for r in ("intake", "spec", "build", "approver")
-            if isinstance(spec := (pcfg.get("roles") or {}).get(r), dict)]
+    rows = [
+        _role_row(r, spec)
+        for r in ("intake", "spec", "build", "approver")
+        if isinstance(spec := (pcfg.get("roles") or {}).get(r), dict)
+    ]
     for risk, reviewers in (pcfg.get("routing") or {}).items():
         for name, spec in (reviewers or {}).items():
-            rows.append(_role_row(f"review:{risk}" if name == "code" else f"review:{risk}:{name}", spec))
+            rows.append(
+                _role_row(
+                    f"review:{risk}" if name == "code" else f"review:{risk}:{name}",
+                    spec,
+                )
+            )
     for surface, reviewers in (pcfg.get("surface_reviewers") or {}).items():
         for name, spec in (reviewers or {}).items():
             rows.append(_role_row(f"{surface}→{name}", spec))
@@ -195,7 +259,13 @@ def build_state(hub: Path) -> dict[str, Any]:
         try:
             pcfg = load_project_config(hub, project)
         except FabrikmstaError as exc:
-            projects[project] = {"error": str(exc), "jobs": [], "roles": [], "concurrency": 0, "running_count": 0}
+            projects[project] = {
+                "error": str(exc),
+                "jobs": [],
+                "roles": [],
+                "concurrency": 0,
+                "running_count": 0,
+            }
             continue
         views = []
         pdir = jobs_dir(hub, project)
@@ -214,7 +284,9 @@ def build_state(hub: Path) -> dict[str, Any]:
 
 def serve_route(url_path: str) -> str | None:
     """The normalized path to serve, or None if it is outside the board, the API and job state."""
-    raw = url_path.split("?", 1)[0].split("#", 1)[0]  # same order as SimpleHTTPRequestHandler.translate_path
+    raw = url_path.split("?", 1)[0].split("#", 1)[
+        0
+    ]  # same order as SimpleHTTPRequestHandler.translate_path
     path = posixpath.normpath(urllib.parse.unquote(raw))
     return path if path in ALLOWED_EXACT or path.startswith("/state/") else None
 

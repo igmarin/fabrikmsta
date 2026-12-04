@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _board
 from _common import (
     FabrikmstaError,
     first_line,
@@ -30,13 +31,14 @@ from _common import (
     run_cmd,
     utc_now,
 )
-import _board
 from _skills import attempt_skills, load_skill, skills_block
 
 TERMINAL_OR_WAIT = {"merged", "rejected", "needs-info", "needs-human", "ready"}
 
 
-def _py_bin(hub: Path, name: str, *args: str, stdin_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _py_bin(
+    hub: Path, name: str, *args: str, stdin_text: str | None = None, check: bool = True
+) -> subprocess.CompletedProcess[str]:
     res = subprocess.run(
         [sys.executable, str(hub / "bin" / name), *args],
         input=stdin_text,
@@ -70,12 +72,21 @@ def _update_running_engine(job_dir: Path, spec: dict[str, Any]) -> None:
         fields = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
         return
-    fields["engine"] = {"provider": spec["provider"], "model": spec["model"], "effort": spec.get("effort")}
+    fields["engine"] = {
+        "provider": spec["provider"],
+        "model": spec["model"],
+        "effort": spec.get("effort"),
+    }
     _write_running(job_dir, **fields)
 
 
 def _render_prompt(
-    hub: Path, project: str, template_name: str, vars_map: dict[str, Any], dest: Path, skills: list[str] | tuple[str, ...] = ()
+    hub: Path,
+    project: str,
+    template_name: str,
+    vars_map: dict[str, Any],
+    dest: Path,
+    skills: list[str] | tuple[str, ...] = (),
 ) -> Path:
     proj_prompt = hub / "projects" / project / "prompts" / template_name
     base_prompt = hub / "prompts" / template_name
@@ -89,7 +100,9 @@ def _render_prompt(
     return dest
 
 
-def _stage_vars(job: dict[str, Any], pcfg: dict[str, Any], job_dir: Path, output_file: Path) -> dict[str, Any]:
+def _stage_vars(
+    job: dict[str, Any], pcfg: dict[str, Any], job_dir: Path, output_file: Path
+) -> dict[str, Any]:
     return {
         "JOB_ID": job["id"],
         "JOB_DIR": str(job_dir),
@@ -125,20 +138,39 @@ def _run_role(
         for entry in attempt_skills(spec, provider_spec):
             load_skill(entry, hub)
     for i, spec in enumerate(attempts):
-        if not stage.startswith("review-"):  # reviewers run in parallel; the board shows them per reviewer
+        if not stage.startswith(
+            "review-"
+        ):  # reviewers run in parallel; the board shows them per reviewer
             _update_running_engine(job_dir, spec)
-        _render_prompt(hub, project, template, stage_vars, prompt_file, attempt_skills(spec, provider_spec))
+        _render_prompt(
+            hub,
+            project,
+            template,
+            stage_vars,
+            prompt_file,
+            attempt_skills(spec, provider_spec),
+        )
         args = [
-            "--project", project,
-            "--job", job["id"],
-            "--stage", stage,
-            "--provider", spec["provider"],
-            "--model", spec["model"],
-            "--mode", mode,
-            "--prompt-file", str(prompt_file),
-            "--output-file", str(output_file),
-            "--worktree", str(worktree),
-            "--round", str(job["round"]),
+            "--project",
+            project,
+            "--job",
+            job["id"],
+            "--stage",
+            stage,
+            "--provider",
+            spec["provider"],
+            "--model",
+            spec["model"],
+            "--mode",
+            mode,
+            "--prompt-file",
+            str(prompt_file),
+            "--output-file",
+            str(output_file),
+            "--worktree",
+            str(worktree),
+            "--round",
+            str(job["round"]),
         ]
         if spec.get("effort"):
             args += ["--effort", spec["effort"]]
@@ -155,7 +187,9 @@ def _run_role(
                 file=sys.stderr,
                 flush=True,
             )
-            output_file.unlink(missing_ok=True)  # never let a failed attempt's partial output pass as the result
+            output_file.unlink(
+                missing_ok=True
+            )  # never let a failed attempt's partial output pass as the result
 
 
 def drive_job(hub: Path, project: str, job_id: str) -> str:
@@ -172,9 +206,25 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
             return stage
 
         print(f"[{project}/{job_id}] stage={stage} round={job['round']}", flush=True)
-        _log_event(hub, project, {"job": job_id, "stage": stage, "round": job["round"], "event": "stage_start"})
+        _log_event(
+            hub,
+            project,
+            {
+                "job": job_id,
+                "stage": stage,
+                "round": job["round"],
+                "event": "stage_start",
+            },
+        )
 
-        _write_running(job_dir, pid=os.getpid(), stage=stage, round=job["round"], started=utc_now(), engine=None)
+        _write_running(
+            job_dir,
+            pid=os.getpid(),
+            stage=stage,
+            round=job["round"],
+            started=utc_now(),
+            engine=None,
+        )
         try:
             if stage == "needs-info":
                 _py_bin(hub, "job", "advance", "--project", project, job_id, "intake")
@@ -182,59 +232,132 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
 
             if stage == "intake":
                 out = job_dir / "intake.md"
-                _run_role(hub, project, pcfg, job, "intake", "intake.md", roles["intake"], "read-only", out, repo)
+                _run_role(
+                    hub,
+                    project,
+                    pcfg,
+                    job,
+                    "intake",
+                    "intake.md",
+                    roles["intake"],
+                    "read-only",
+                    out,
+                    repo,
+                )
                 decision = parse_header(out).get("DECISION")
                 if decision == "ACCEPT":
                     _py_bin(hub, "route", "--project", project, job_id)
                     _py_bin(hub, "job", "advance", "--project", project, job_id, "spec")
                 elif decision == "NEEDS-INFO":
-                    _py_bin(hub, "job", "advance", "--project", project, job_id, "needs-info")
+                    _py_bin(
+                        hub,
+                        "job",
+                        "advance",
+                        "--project",
+                        project,
+                        job_id,
+                        "needs-info",
+                    )
                 elif decision == "REJECT":
-                    _py_bin(hub, "job", "advance", "--project", project, job_id, "rejected")
+                    _py_bin(
+                        hub, "job", "advance", "--project", project, job_id, "rejected"
+                    )
                 else:
-                    raise FabrikmstaError(f"{job_id}: invalid intake DECISION {decision!r}")
+                    raise FabrikmstaError(
+                        f"{job_id}: invalid intake DECISION {decision!r}"
+                    )
 
             elif stage == "spec":
                 out = job_dir / "spec.md"
-                _run_role(hub, project, pcfg, job, "spec", "spec-writer.md", roles["spec"], "read-only", out, Path(job["worktree"]))
+                _run_role(
+                    hub,
+                    project,
+                    pcfg,
+                    job,
+                    "spec",
+                    "spec-writer.md",
+                    roles["spec"],
+                    "read-only",
+                    out,
+                    Path(job["worktree"]),
+                )
                 _py_bin(hub, "job", "advance", "--project", project, job_id, "build")
 
             elif stage == "build":
                 out = job_dir / "build.md"
-                _run_role(hub, project, pcfg, job, "build", "builder.md", roles["build"], "workspace-write", out, Path(job["worktree"]))
+                _run_role(
+                    hub,
+                    project,
+                    pcfg,
+                    job,
+                    "build",
+                    "builder.md",
+                    roles["build"],
+                    "workspace-write",
+                    out,
+                    Path(job["worktree"]),
+                )
                 status = first_line(out)
                 if status == "STATUS: READY":
                     _py_bin(hub, "job", "advance", "--project", project, job_id, "gate")
                 elif status == "STATUS: BLOCKED":
-                    _py_bin(hub, "job", "advance", "--project", project, job_id, "needs-human")
+                    _py_bin(
+                        hub,
+                        "job",
+                        "advance",
+                        "--project",
+                        project,
+                        job_id,
+                        "needs-human",
+                    )
                 else:
-                    raise FabrikmstaError(f"{job_id}: invalid build.md status {status!r}")
+                    raise FabrikmstaError(
+                        f"{job_id}: invalid build.md status {status!r}"
+                    )
 
             elif stage == "gate":
                 res = _py_bin(hub, "gate", "--project", project, job_id, check=False)
                 if res.returncode == 0:
-                    _py_bin(hub, "job", "advance", "--project", project, job_id, "review")
+                    _py_bin(
+                        hub, "job", "advance", "--project", project, job_id, "review"
+                    )
                 elif res.returncode == 1:
-                    nxt = "needs-human" if job["round"] >= job["round_limit"] else "build"
+                    nxt = (
+                        "needs-human" if job["round"] >= job["round_limit"] else "build"
+                    )
                     _py_bin(hub, "job", "advance", "--project", project, job_id, nxt)
                 else:
-                    raise FabrikmstaError(res.stderr.strip() or f"gate error ({res.returncode})")
+                    raise FabrikmstaError(
+                        res.stderr.strip() or f"gate error ({res.returncode})"
+                    )
 
             elif stage == "review":
                 rd = job_dir / f"round-{job['round']}"
-                reviewers: dict[str, dict[str, str]] = (job.get("agents") or {}).get("reviewers", {})
+                reviewers: dict[str, dict[str, str]] = (job.get("agents") or {}).get(
+                    "reviewers", {}
+                )
                 pending = {
-                    r: spec for r, spec in reviewers.items()
+                    r: spec
+                    for r, spec in reviewers.items()
                     if not (rd / f"review-{r}.md").exists()
                 }
                 if pending:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(pending)) as pool:
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=len(pending)
+                    ) as pool:
                         futs = {
                             pool.submit(
                                 _run_role,
-                                hub, project, pcfg, job,
-                                f"review-{r}", f"reviewer-{r}.md",
-                                spec, "read-only", rd / f"review-{r}.md", Path(job["worktree"]),
+                                hub,
+                                project,
+                                pcfg,
+                                job,
+                                f"review-{r}",
+                                f"reviewer-{r}.md",
+                                spec,
+                                "read-only",
+                                rd / f"review-{r}.md",
+                                Path(job["worktree"]),
                             ): r
                             for r, spec in pending.items()
                         }
@@ -244,24 +367,53 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
                 synced = load_json(job_dir / "job.json")
                 changes = [r for r, v in synced["reviews"].items() if v == "CHANGES"]
                 if not changes:
-                    _py_bin(hub, "job", "advance", "--project", project, job_id, "approve")
+                    _py_bin(
+                        hub, "job", "advance", "--project", project, job_id, "approve"
+                    )
                 else:
-                    nxt = "needs-human" if synced["round"] >= synced["round_limit"] else "build"
+                    nxt = (
+                        "needs-human"
+                        if synced["round"] >= synced["round_limit"]
+                        else "build"
+                    )
                     _py_bin(hub, "job", "advance", "--project", project, job_id, nxt)
 
             elif stage == "approve":
                 out = job_dir / "decision.md"
-                _run_role(hub, project, pcfg, job, "approve", "approver.md", roles["approver"], "read-only", out, Path(job["worktree"]))
+                _run_role(
+                    hub,
+                    project,
+                    pcfg,
+                    job,
+                    "approve",
+                    "approver.md",
+                    roles["approver"],
+                    "read-only",
+                    out,
+                    Path(job["worktree"]),
+                )
                 dec = first_line(out)
                 if dec == "APPROVE":
                     if pcfg.get("auto_merge"):
                         _py_bin(hub, "job", "merge", "--project", project, job_id)
                     else:
-                        _py_bin(hub, "job", "advance", "--project", project, job_id, "ready")
+                        _py_bin(
+                            hub, "job", "advance", "--project", project, job_id, "ready"
+                        )
                 elif dec == "ESCALATE":
-                    _py_bin(hub, "job", "advance", "--project", project, job_id, "needs-human")
+                    _py_bin(
+                        hub,
+                        "job",
+                        "advance",
+                        "--project",
+                        project,
+                        job_id,
+                        "needs-human",
+                    )
                 else:
-                    raise FabrikmstaError(f"{job_id}: invalid decision.md header {dec!r}")
+                    raise FabrikmstaError(
+                        f"{job_id}: invalid decision.md header {dec!r}"
+                    )
 
             elif stage == "merging":
                 _py_bin(hub, "job", "merge", "--project", project, job_id)
@@ -269,7 +421,17 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
             else:
                 raise FabrikmstaError(f"{job_id}: unhandled stage {stage}")
         except Exception as exc:
-            _log_event(hub, project, {"job": job_id, "stage": stage, "round": job["round"], "event": "error", "detail": str(exc)})
+            _log_event(
+                hub,
+                project,
+                {
+                    "job": job_id,
+                    "stage": stage,
+                    "round": job["round"],
+                    "event": "error",
+                    "detail": str(exc),
+                },
+            )
             raise
         finally:
             (job_dir / "running.json").unlink(missing_ok=True)
@@ -288,34 +450,52 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
             if len(parts) >= 4 and int(parts[1]) == issue and parts[2] != "-":
                 existing_id = parts[2]
                 break
-        job_id = existing_id or _py_bin(hub, "job", "create", "--project", project, str(issue)).stdout.strip()
+        job_id = (
+            existing_id
+            or _py_bin(
+                hub, "job", "create", "--project", project, str(issue)
+            ).stdout.strip()
+        )
         try:
             final = drive_job(hub, project, job_id)
         except FabrikmstaError as exc:
             print(f"{project}/{job_id}: ERROR: {exc}", file=sys.stderr, flush=True)
             return 1
         print(f"{project}/{job_id}: finished at {final}")
-        print(_py_bin(hub, "job", "summary", "--project", project, job_id).stdout.strip())
+        print(
+            _py_bin(hub, "job", "summary", "--project", project, job_id).stdout.strip()
+        )
         return 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         active: dict[concurrent.futures.Future[str], str] = {}
         failed: set[str] = set()
         while True:
-            q_lines = _py_bin(hub, "job", "queue", "--project", project).stdout.splitlines()
+            q_lines = _py_bin(
+                hub, "job", "queue", "--project", project
+            ).stdout.splitlines()
             for line in q_lines:
                 action, num, jid, *_ = line.split("\t")
-                if action == "resume" and jid not in active.values() and jid not in failed and len(active) < concurrency:
+                if (
+                    action == "resume"
+                    and jid not in active.values()
+                    and jid not in failed
+                    and len(active) < concurrency
+                ):
                     if jid not in touched:
                         touched.append(jid)
                     active[pool.submit(drive_job, hub, project, jid)] = jid
                 elif action == "new" and len(active) < concurrency:
-                    new_id = _py_bin(hub, "job", "create", "--project", project, num).stdout.strip()
+                    new_id = _py_bin(
+                        hub, "job", "create", "--project", project, num
+                    ).stdout.strip()
                     touched.append(new_id)
                     active[pool.submit(drive_job, hub, project, new_id)] = new_id
             if not active:
                 break
-            done, _ = concurrent.futures.wait(active.keys(), return_when=concurrent.futures.FIRST_COMPLETED)
+            done, _ = concurrent.futures.wait(
+                active.keys(), return_when=concurrent.futures.FIRST_COMPLETED
+            )
             for fut in done:
                 jid = active.pop(fut)
                 try:
@@ -326,9 +506,15 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
                     print(f"{project}/{jid}: ERROR: {exc}", file=sys.stderr, flush=True)
 
     if touched:
-        print(_py_bin(hub, "job", "summary", "--project", project, *touched).stdout.strip())
+        print(
+            _py_bin(
+                hub, "job", "summary", "--project", project, *touched
+            ).stdout.strip()
+        )
     else:
-        print(f"{project}: no runnable {load_global_config(hub)['labels']['queue']} issues")
+        print(
+            f"{project}: no runnable {load_global_config(hub)['labels']['queue']} issues"
+        )
     return 1 if failed else 0
 
 
@@ -354,7 +540,12 @@ def cmd_init(hub: Path, repo_arg: str, name: str | None, create_labels: bool) ->
     if cfg_dest.exists():
         raise FabrikmstaError(f"project already registered: {cfg_dest}")
 
-    branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, check=False).stdout.strip() or "main"
+    branch = (
+        run_cmd(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, check=False
+        ).stdout.strip()
+        or "main"
+    )
     tpl = load_json(hub / "projects" / "_template.json")
     tpl["name"] = proj
     tpl["repo_path"] = str(repo)
@@ -364,18 +555,30 @@ def cmd_init(hub: Path, repo_arg: str, name: str | None, create_labels: bool) ->
     checks_body = (
         "#!/usr/bin/env bash\n"
         f"# Checks for {proj} (runs with job worktree as cwd).\n"
-        "set -euo pipefail\n\n"
-        + _detect_checks_snippet(repo)
+        "set -euo pipefail\n\n" + _detect_checks_snippet(repo)
     )
     chk_dest.write_text(checks_body)
     os.chmod(chk_dest, 0o755)
 
     if create_labels:
         gcfg = load_global_config(hub)
-        colors = {"queue": "5319E7", "needs_info": "FBCA04", "needs_human": "D93F0B", "ready": "0E8A16"}
+        colors = {
+            "queue": "5319E7",
+            "needs_info": "FBCA04",
+            "needs_human": "D93F0B",
+            "ready": "0E8A16",
+        }
         for key, lbl in gcfg["labels"].items():
             run_cmd(
-                ["gh", "label", "create", lbl, "--color", colors.get(key, "ededed"), "--force"],
+                [
+                    "gh",
+                    "label",
+                    "create",
+                    lbl,
+                    "--color",
+                    colors.get(key, "ededed"),
+                    "--force",
+                ],
                 cwd=repo,
                 check=False,
             )
@@ -416,7 +619,9 @@ def cmd_serve(hub: Path, port: int) -> int:
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            self.path = "/dashboard.html" if route == "/" else urllib.parse.quote(route)  # serve exactly what was checked
+            self.path = (
+                "/dashboard.html" if route == "/" else urllib.parse.quote(route)
+            )  # serve exactly what was checked
             super().do_GET()
 
         def log_message(self, *args: Any) -> None:
@@ -434,7 +639,9 @@ def cmd_serve(hub: Path, port: int) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="fabrikmsta", description="fabrikmsta multi-provider software factory")
+    p = argparse.ArgumentParser(
+        prog="fabrikmsta", description="fabrikmsta multi-provider software factory"
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("run")
@@ -475,15 +682,35 @@ def main(argv: list[str] | None = None) -> None:
         elif args.cmd == "status":
             sys.exit(cmd_status(hub, args.project))
         elif args.cmd == "init":
-            sys.exit(cmd_init(hub, args.repo_path, args.name, create_labels=not args.no_labels))
+            sys.exit(
+                cmd_init(
+                    hub, args.repo_path, args.name, create_labels=not args.no_labels
+                )
+            )
         elif args.cmd == "doctor":
             res = subprocess.run([sys.executable, str(hub / "bin" / "doctor")])
             sys.exit(res.returncode)
         elif args.cmd == "feedback":
-            out = _py_bin(hub, "job", "feedback", "--project", args.project, args.job, stdin_text=" ".join(args.message))
+            out = _py_bin(
+                hub,
+                "job",
+                "feedback",
+                "--project",
+                args.project,
+                args.job,
+                stdin_text=" ".join(args.message),
+            )
             print(out.stdout.strip())
         elif args.cmd == "reject":
-            out = _py_bin(hub, "job", "reject", "--project", args.project, args.job, stdin_text=" ".join(args.reason))
+            out = _py_bin(
+                hub,
+                "job",
+                "reject",
+                "--project",
+                args.project,
+                args.job,
+                stdin_text=" ".join(args.reason),
+            )
             print(out.stdout.strip())
         elif args.cmd == "serve":
             sys.exit(cmd_serve(hub, args.port))

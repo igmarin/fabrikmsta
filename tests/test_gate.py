@@ -17,9 +17,13 @@ class TestGate(unittest.TestCase):
         self.fx = HubFixture()
         self.fx.register_project("demo")
         self.fx.set_issue(1, title="Gate test")
-        self.job_id = self.fx.run_bin("job", "create", "--project", "demo", "1").stdout.strip()
+        self.job_id = self.fx.run_bin(
+            "job", "create", "--project", "demo", "1"
+        ).stdout.strip()
         self.job_dir = self.fx.hub / "state" / "demo" / "jobs" / self.job_id
-        (self.job_dir / "intake.md").write_text("DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n")
+        (self.job_dir / "intake.md").write_text(
+            "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n"
+        )
         self.fx.run_bin("route", "--project", "demo", self.job_id)
         self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "spec")
         (self.job_dir / "spec.md").write_text("# Spec\n")
@@ -33,7 +37,11 @@ class TestGate(unittest.TestCase):
     def test_gate_fails_on_protected_path_even_if_checks_pass(self) -> None:
         (self.wt / "protected.txt").write_text("tampered\n")
         subprocess.run(["git", "-C", str(self.wt), "add", "protected.txt"], check=True)
-        subprocess.run(["git", "-C", str(self.wt), "commit", "-m", "touch protected"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(self.wt), "commit", "-m", "touch protected"],
+            check=True,
+            capture_output=True,
+        )
 
         res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
         self.assertEqual(res.returncode, 1)
@@ -47,7 +55,11 @@ class TestGate(unittest.TestCase):
         os.chmod(checks, 0o755)
         res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
         self.assertEqual(res.returncode, 1)
-        self.assertTrue((self.job_dir / "round-1" / "checks.md").read_text().startswith("GATE: FAIL"))
+        self.assertTrue(
+            (self.job_dir / "round-1" / "checks.md")
+            .read_text()
+            .startswith("GATE: FAIL")
+        )
 
     def test_gate_fails_fast_when_checks_hang(self) -> None:
         cfg_path = self.fx.hub / "projects" / "demo.json"
@@ -55,7 +67,9 @@ class TestGate(unittest.TestCase):
         cfg["checks_timeout"] = 1
         cfg_path.write_text(json.dumps(cfg))
         checks = self.fx.hub / "projects" / "demo.checks.sh"
-        checks.write_text("#!/usr/bin/env bash\necho started\nsleep 30\n")  # sleep child holds the pipe open
+        checks.write_text(
+            "#!/usr/bin/env bash\necho started\nsleep 30\n"
+        )  # sleep child holds the pipe open
         start = time.monotonic()
         res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
         self.assertLess(time.monotonic() - start, 10)
