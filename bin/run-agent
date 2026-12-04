@@ -324,26 +324,40 @@ def _reported_model(provider: str, stdout: str) -> str | None:
 
 
 def check_job_worktree(
-    job_dir: Path, job_id: str, project: str, worktree: Path, pcfg: dict[str, Any]
+    job_dir: Path,
+    job_id: str,
+    project: str,
+    worktree: Path,
+    pcfg: dict[str, Any],
+    mode: str,
 ) -> None:
     """Refuse a job that does not exist in `project`, or a worktree that is not its own.
 
     Before its worktree exists (intake) a job runs read-only in the project's
-    repository, so that path is accepted until then.
+    repository, so that path is accepted until then, for read-only runs only.
     """
     path = job_dir / "job.json"
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id) or not path.is_file():
+    if (
+        not re.fullmatch(r"[A-Za-z0-9._-]+", job_id)
+        or job_id in (".", "..")
+        or not path.is_file()
+    ):
         raise FabrikmstaError(
-            f"no job {job_id!r} in project '{project}' ({path} is missing); "
-            "pass a job made by `bin/job create`"
+            f"no job {job_id!r} in project '{project}' ({path} is missing, or the "
+            "id is not a plain name); pass a job made by `bin/job create`"
         )
-    own = Path(load_json(path).get("worktree") or "").expanduser().resolve()
+    job = load_json(path)
+    if not isinstance(job, dict) or not isinstance(job.get("worktree"), str):
+        raise FabrikmstaError(f"{path} must hold an object with a string 'worktree'")
+    own = Path(job["worktree"]).expanduser().resolve()
     given = worktree.expanduser().resolve()
     repo = Path(pcfg["repo_path"]).resolve()
-    if given != own and not (given == repo and not own.exists()):
+    in_repo = given == repo and mode == "read-only" and not own.exists()
+    if given != own and not in_repo:
         raise FabrikmstaError(
             f"--worktree {given} is not the worktree of job {job_id} ({own}); "
-            "pass the job's own worktree"
+            "pass the job's own worktree (the project repository is accepted only "
+            "for a read-only run before the worktree exists)"
         )
 
 
@@ -370,7 +384,7 @@ def run_agent(
     account = resolve(gcfg, pcfg, account_name)
     provider = account.get("provider")
     job_dir = jobs_dir(hub, project) / job_id
-    check_job_worktree(job_dir, job_id, project, worktree, pcfg)
+    check_job_worktree(job_dir, job_id, project, worktree, pcfg, mode)
     logs_dir = job_dir / "logs"
 
     prompt_text = prompt_file.read_text()

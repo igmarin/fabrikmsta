@@ -291,6 +291,7 @@ class TestRunAgent(unittest.TestCase):
         model: str = "opus",
         job: str | None = None,
         worktree: Path | None = None,
+        mode: str = "read-only",
     ) -> subprocess.CompletedProcess[str]:
         prompt_file = self.job_dir / "prompt.md"
         prompt_file.write_text("Test prompt")
@@ -307,7 +308,7 @@ class TestRunAgent(unittest.TestCase):
             "--model",
             model,
             "--mode",
-            "read-only",
+            mode,
             "--prompt-file",
             str(prompt_file),
             "--output-file",
@@ -319,13 +320,17 @@ class TestRunAgent(unittest.TestCase):
     def test_refuses_a_job_or_worktree_that_does_not_match(self) -> None:
         # Comment of 2026-12-04 on #15, from the review of #14.
         calls = self._fake_claude("print(json.dumps({'result': 'x'}))\n")
-        for job in ("999-missing", "../../other"):
+        for job in ("999-missing", "../../other", ".."):
             with self.subTest(job=job):
                 res = self._run("claude-a", job=job)
                 self.assertEqual(res.returncode, 1, res.stderr)
                 self.assertIn("no job", res.stderr)
                 self.assertIn("'demo'", res.stderr)
         res = self._run("claude-a", worktree=self.fx.tmp)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("is not the worktree of job", res.stderr)
+        # The repo fallback before the worktree exists is for read-only runs only.
+        res = self._run("claude-a", mode="workspace-write")
         self.assertEqual(res.returncode, 1, res.stderr)
         self.assertIn("is not the worktree of job", res.stderr)
         self.assertFalse(calls.exists())
