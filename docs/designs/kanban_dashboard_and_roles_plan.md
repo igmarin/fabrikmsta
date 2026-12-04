@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.10+ stdlib only (`unittest`, `http.server`, `subprocess`), one static HTML file with vanilla JS/CSS.
 
-**Spec:** `docs/superpowers/specs/2026-12-02-kanban-dashboard-and-roles-design.md`
+**Spec:** [kanban_dashboard_and_roles.md](kanban_dashboard_and_roles.md)
 
 ## Global Constraints
 
