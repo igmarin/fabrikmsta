@@ -406,6 +406,11 @@ class TestExpandProfiles(unittest.TestCase):
         self.assertEqual(out["roles"]["b"]["model"], "opus")
         self.assertEqual(gcfg["profiles"]["builder"]["model"], "opus")
 
+    def test_profiles_used_cannot_be_written_by_the_project_file(self) -> None:
+        pcfg = _pcfg()
+        pcfg["profiles_used"] = {"roles.build": "builder"}
+        self.assertNotIn("profiles_used", _accounts.expand_profiles(_gcfg(), pcfg))
+
     def test_a_group_or_malformed_value_is_left_for_validate_project(self) -> None:
         pcfg = _pcfg()
         pcfg["roles"]["plan"] = ["builder"]

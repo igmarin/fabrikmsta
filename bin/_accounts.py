@@ -321,6 +321,8 @@ def expand_profiles(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> dict[str, Any
             f"project '{pcfg.get('name', '?')}' uses profiles that cannot be "
             "expanded:\n" + "\n".join(f"- {p}" for p in problems)
         )
+    # Ours alone: a project file cannot make the board show a profile it does not use.
+    out.pop("profiles_used", None)
     if used:
         out["profiles_used"] = used
     return out
