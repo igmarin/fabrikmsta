@@ -48,10 +48,14 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
     """Load and validate per-project config from projects/<project>.json.
 
     The file's own name is the project name, so a file cannot claim another
-    project's accounts. Every role, reviewer and fallback account is checked by
+    project's accounts. Profile names are expanded by `_accounts.expand_profiles`,
+    then every role, reviewer and fallback account is checked by
     `_accounts.validate_project` here, so no caller can skip it.
     """
-    from _accounts import validate_project  # _accounts imports this module
+    from _accounts import (  # _accounts imports this module
+        expand_profiles,
+        validate_project,
+    )
 
     if not re.fullmatch(r"[A-Za-z0-9._-]+", project) or project in (".", ".."):
         raise FabrikmstaError(
@@ -85,7 +89,11 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
     cfg.setdefault("checks_timeout", 1800)
     cfg.setdefault("worktree_mode", "hub")
     cfg.setdefault("protected_paths", [])
-    validate_project(load_global_config(hub), cfg)
+    gcfg = load_global_config(hub)
+    # Expand first: validate_project then sees plain entries, so a profile's
+    # account is checked exactly like a spelled-out one.
+    cfg = expand_profiles(gcfg, cfg)
+    validate_project(gcfg, cfg)
     return cfg
 
 

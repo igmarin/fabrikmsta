@@ -17,6 +17,13 @@
     "codex-a": { "provider": "codex" },
     "mlx-local": { "provider": "rapid-mlx" }
   },
+  "profiles": {
+    "orchestrator": { "account": "claude-a", "model": "fable", "effort": "medium" },
+    "builder": { "account": "codex-a", "model": "gpt-6.1-terra", "effort": "medium" },
+    "reviewer-cross": { "account": "claude-a", "model": "opus" },
+    "reviewer-security": { "account": "claude-a", "model": "opus" },
+    "local-small": { "account": "mlx-local", "model": "qwen3.6-35b-4bit" }
+  },
   "error_patterns": {
     "_note": "PLACEHOLDER patterns (design Q3): real out-of-quota and auth texts are not captured yet. Case-insensitive regexes; replace them when a real message is seen.",
     "claude": {

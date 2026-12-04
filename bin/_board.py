@@ -235,7 +235,7 @@ def _skill_name(entry: str) -> str:
 
 
 def _role_row(
-    role: str, spec: dict[str, Any], accounts: dict[str, Any]
+    role: str, spec: dict[str, Any], accounts: dict[str, Any], profile: str | None
 ) -> dict[str, Any]:
     return {
         "role": role,
@@ -243,6 +243,7 @@ def _role_row(
         "provider": _provider(accounts, spec.get("account")),
         "model": spec.get("model"),
         "effort": spec.get("effort"),
+        "profile": profile,
         "fallback": [
             f.get("model") for f in spec.get("fallback", []) if isinstance(f, dict)
         ],
@@ -256,9 +257,12 @@ def roles_summary(
     """One row per role, per routing risk, and per surface reviewer, for the roles panel.
 
     `accounts` is config.json "accounts", used to show each account's provider.
+    Entries are already expanded by the loader; `pcfg["profiles_used"]` says
+    which of them came from a profile, by path.
     """
+    used = pcfg.get("profiles_used") or {}
     rows = [
-        _role_row(r, spec, accounts)
+        _role_row(r, spec, accounts, used.get(f"roles.{r}"))
         for r in ("intake", "spec", "build", "approver")
         if isinstance(spec := (pcfg.get("roles") or {}).get(r), dict)
     ]
@@ -269,11 +273,19 @@ def roles_summary(
                     f"review:{risk}" if name == "code" else f"review:{risk}:{name}",
                     spec,
                     accounts,
+                    used.get(f"routing.{risk}.{name}"),
                 )
             )
     for surface, reviewers in (pcfg.get("surface_reviewers") or {}).items():
         for name, spec in (reviewers or {}).items():
-            rows.append(_role_row(f"{surface}→{name}", spec, accounts))
+            rows.append(
+                _role_row(
+                    f"{surface}→{name}",
+                    spec,
+                    accounts,
+                    used.get(f"surface_reviewers.{surface}.{name}"),
+                )
+            )
     return rows
 
 

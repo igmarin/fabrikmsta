@@ -22,10 +22,17 @@ Shapes this module reads (all plain dicts from JSON):
     pcfg["reviewers"][<reviewer>] = {"account": "<name>", ...}   # optional map
     pcfg["routing"][<risk>][<reviewer>], pcfg["surface_reviewers"][<surface>][<reviewer>]
         = {"account": "<name>", ...}   # old maps, validated the same way
+    gcfg["profiles"] = {
+        "<profile name>": {"account": "<name>", "model": "<model>", "effort": "<optional>"},
+    }
+    # Anywhere an entry above is allowed (including a fallback item) a project may
+    # write "<profile name>", or {"profile": "<profile name>", <overrides>}.
+    # expand_profiles turns both into a plain entry before validate_project runs.
 """
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 from typing import Any
@@ -150,6 +157,38 @@ def classify(provider: str, error_text: str, gcfg: dict[str, Any]) -> str:
     return "other"
 
 
+def _slots(
+    pcfg: dict[str, Any],
+) -> tuple[list[tuple[str, Any, Any]], list[str]]:
+    """Return ((path, holder, key) for every role, reviewer, routing and surface
+    reviewer entry, where `holder[key]` is the entry; problems).
+
+    The one walk over the sections, shared by profile expansion and validation.
+    A section or group of the wrong JSON type goes into problems with its path
+    instead of crashing the walk.
+    """
+    slots: list[tuple[str, Any, Any]] = []
+    problems = []
+    for section in ("roles", "reviewers", "routing", "surface_reviewers"):
+        entries = pcfg.get(section, {})
+        if not isinstance(entries, dict):
+            problems.append(f"{section}: must be a JSON object, got {entries!r}")
+            continue
+        if section in ("roles", "reviewers"):
+            slots += [(f"{section}.{key}", entries, key) for key in entries]
+            continue
+        # routing.<risk>.<reviewer> and surface_reviewers.<surface>.<reviewer>:
+        # bin/route copies these into job.json, so they name accounts too.
+        for group, members in entries.items():
+            if not isinstance(members, dict):
+                problems.append(
+                    f"{section}.{group}: must be a JSON object, got {members!r}"
+                )
+                continue
+            slots += [(f"{section}.{group}.{k}", members, k) for k in members]
+    return slots, problems
+
+
 def _account_entries(
     pcfg: dict[str, Any],
 ) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
@@ -160,26 +199,9 @@ def _account_entries(
     into problems with their path instead of crashing the walk.
     """
     out: list[tuple[str, dict[str, Any]]] = []
-    problems = []
-    slots: list[tuple[str, Any]] = []
-    for section in ("roles", "reviewers", "routing", "surface_reviewers"):
-        entries = pcfg.get(section, {})
-        if not isinstance(entries, dict):
-            problems.append(f"{section}: must be a JSON object, got {entries!r}")
-            continue
-        if section in ("roles", "reviewers"):
-            slots += [(f"{section}.{key}", entry) for key, entry in entries.items()]
-            continue
-        # routing.<risk>.<reviewer> and surface_reviewers.<surface>.<reviewer>:
-        # bin/route copies these into job.json, so they name accounts too.
-        for group, members in entries.items():
-            if not isinstance(members, dict):
-                problems.append(
-                    f"{section}.{group}: must be a JSON object, got {members!r}"
-                )
-                continue
-            slots += [(f"{section}.{group}.{k}", e) for k, e in members.items()]
-    for path, entry in slots:
+    slots, problems = _slots(pcfg)
+    for path, holder, key in slots:
+        entry = holder[key]
         if not isinstance(entry, dict):
             problems.append(f"{path}: must be a JSON object, got {entry!r}")
             continue
@@ -198,6 +220,110 @@ def _account_entries(
                     f"{path}.fallback[{i}]: must be a JSON object, got {fb!r}"
                 )
     return out, problems
+
+
+# A profile is only these three fields. A "fallback" or "profile" inside a
+# profile would be a second, unwalked place for accounts and names to hide.
+PROFILE_KEYS = ("account", "model", "effort")
+
+
+def profile_problem(profile: Any) -> str | None:
+    """Return why `profile` is not a valid profile, or None.
+
+    Valid: an object with string `account` and `model`, an optional string
+    `effort`, and no other key.
+    """
+    if not isinstance(profile, dict):
+        return f"must be a JSON object, got {profile!r}"
+    extra = sorted(set(profile) - set(PROFILE_KEYS))
+    if extra:
+        return (
+            f"has keys {', '.join(extra)}; only {', '.join(PROFILE_KEYS)} are allowed"
+        )
+    for key in ("account", "model"):
+        if not isinstance(profile.get(key), str) or not profile[key]:
+            return f'"{key}" must be a non-empty string, got {profile.get(key)!r}'
+    if "effort" in profile and not isinstance(profile["effort"], str):
+        return f'"effort" must be a string, got {profile["effort"]!r}'
+    return None
+
+
+def _profile(profiles: dict[str, Any], name: Any, where: str) -> dict[str, Any]:
+    """Return a copy of profile `name`, or raise FabrikmstaError naming `where`."""
+    if not isinstance(name, str) or name not in profiles:
+        known = ", ".join(sorted(profiles)) or "none"
+        raise FabrikmstaError(
+            f"{where}: unknown profile {name!r} (defined profiles: {known}); "
+            f"use a defined one, or spell the entry out as an object with "
+            f'"account" and "model"'
+        )
+    problem = profile_problem(profiles[name])
+    if problem:
+        raise FabrikmstaError(
+            f"{where}: profile '{name}' is not usable: {problem}; fix it in "
+            f'config.json "profiles"'
+        )
+    return dict(profiles[name])
+
+
+def expand_profiles(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of `pcfg` with every profile reference replaced by its entry.
+
+    Wherever a role, reviewer, routing or surface reviewer entry, or a
+    `fallback` item, is allowed, a JSON string is the name of a profile in
+    `gcfg["profiles"]` and becomes a copy of that profile. A JSON object
+    without a `"profile"` key is kept as written. An object with
+    `"profile": "<name>"` starts from that profile and its other keys override
+    the profile's. Other JSON types are left for `validate_project` to report.
+    The result holds plain entries, exactly what a spelled-out file would give
+    (so job.json copies are the same either way); the names that were used are
+    kept apart in `result["profiles_used"]` as `{path: name}`, for the board.
+    `pcfg` is not changed.
+
+    This only resolves names; it never checks accounts. Call it before
+    `validate_project`, which then checks the expanded entries (so an
+    override, or a profile's own account, gets the same checks as a spelled-out
+    one). Raises one FabrikmstaError listing every entry that names an unknown
+    or unusable profile, as `- <path>: ...`.
+    """
+    profiles = gcfg.get("profiles", {})
+    if not isinstance(profiles, dict):
+        raise FabrikmstaError(
+            f'config.json "profiles" must be a JSON object, got {profiles!r}; '
+            f"fix config.json"
+        )
+    out = copy.deepcopy(pcfg)
+    problems: list[str] = []
+    used: dict[str, str] = {}
+
+    def expand(path: str, value: Any) -> Any:
+        try:
+            if isinstance(value, str):
+                used[path] = value
+                return _profile(profiles, value, path)
+            if isinstance(value, dict) and "profile" in value:
+                used[path] = value["profile"]
+                own = {k: v for k, v in value.items() if k != "profile"}
+                return {**_profile(profiles, value["profile"], path), **own}
+        except FabrikmstaError as exc:
+            problems.append(str(exc))
+        return value
+
+    slots, _ = _slots(out)
+    for path, holder, key in slots:
+        holder[key] = entry = expand(path, holder[key])
+        fallback = entry.get("fallback") if isinstance(entry, dict) else None
+        if isinstance(fallback, list):
+            for i, item in enumerate(fallback):
+                fallback[i] = expand(f"{path}.fallback[{i}]", item)
+    if problems:
+        raise FabrikmstaError(
+            f"project '{pcfg.get('name', '?')}' uses profiles that cannot be "
+            "expanded:\n" + "\n".join(f"- {p}" for p in problems)
+        )
+    if used:
+        out["profiles_used"] = used
+    return out
 
 
 def _foreign_secrets(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> list[str]:

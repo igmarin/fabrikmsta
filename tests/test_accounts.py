@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
 from unittest import mock
 
-from tests.helpers import REAL_HUB
+from tests.helpers import REAL_HUB, HubFixture
 
 sys.path.insert(0, str(REAL_HUB / "bin"))
 import _accounts
-from _common import FabrikmstaError
+from _common import FabrikmstaError, load_project_config
 
 
 def _gcfg() -> dict:
@@ -28,6 +29,11 @@ def _gcfg() -> dict:
                 "secrets": ["FAKE_GATEWAY_KEY"],
                 "only_projects": ["client-x"],
             },
+        },
+        "profiles": {
+            "builder": {"account": "claude-a", "model": "opus", "effort": "medium"},
+            "codex": {"account": "codex-a", "model": "gpt-x"},
+            "gateway": {"account": "tokengate", "model": "m1"},
         },
         "error_patterns": {
             "claude": {
@@ -261,6 +267,11 @@ class TestValidateProject(unittest.TestCase):
     def test_role_that_is_not_an_object_is_reported(self) -> None:
         pcfg = _pcfg()
         pcfg["roles"]["plan"] = "claude-a"
+        # An account name is not a profile name: the loader says so...
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.expand_profiles(_gcfg(), pcfg)
+        self.assertIn("roles.plan: unknown profile 'claude-a'", str(cm.exception))
+        # ...and validate_project alone never accepts an unexpanded string.
         with self.assertRaises(FabrikmstaError) as cm:
             _accounts.validate_project(_gcfg(), pcfg)
         self.assertIn("roles.plan: must be a JSON object", str(cm.exception))
@@ -291,6 +302,293 @@ class TestValidateProject(unittest.TestCase):
         self.assertIn("env.CLAUDE_CONFIG_DIR", str(cm.exception))
         with self.assertRaises(FabrikmstaError):
             _accounts.role_env(gcfg["accounts"]["claude-a"], _pcfg())
+
+
+def _expanded(role: object, gcfg: dict | None = None) -> dict:
+    pcfg = _pcfg(name="own-repo", allowed=["claude-a", "codex-a", "tokengate"])
+    pcfg["roles"] = {"build": role}
+    return _accounts.expand_profiles(gcfg or _gcfg(), pcfg)["roles"]["build"]
+
+
+class TestExpandProfiles(unittest.TestCase):
+    def test_string_role_becomes_the_profiles_account_model_and_effort(self) -> None:
+        # AC-1
+        build = _expanded("builder")
+        self.assertEqual(
+            (build["account"], build["model"], build["effort"]),
+            ("claude-a", "opus", "medium"),
+        )
+        self.assertNotIn("profile", build)  # same entry as a spelled-out file
+
+    def test_changing_a_profile_changes_every_project_naming_it(self) -> None:
+        # AC-2
+        gcfg = _gcfg()
+        one = _pcfg(name="one", allowed=["claude-a"])
+        two = _pcfg(name="two", allowed=["claude-a"])
+        for pcfg in (one, two):
+            pcfg["roles"] = {"build": "builder"}
+            pcfg["reviewers"] = {}
+        gcfg["profiles"]["builder"]["model"] = "opus-next"
+        models = [
+            _accounts.expand_profiles(gcfg, p)["roles"]["build"]["model"]
+            for p in (one, two)
+        ]
+        self.assertEqual(models, ["opus-next", "opus-next"])
+
+    def test_object_entry_is_kept_and_profile_object_overrides(self) -> None:
+        # AC-3
+        full = {"account": "codex-a", "model": "mine", "effort": "high"}
+        self.assertEqual(_expanded(dict(full)), full)
+        over = _expanded({"profile": "builder", "effort": "low"})
+        self.assertEqual(
+            (over["account"], over["model"], over["effort"]),
+            ("claude-a", "opus", "low"),
+        )
+
+    def test_unknown_profile_names_path_name_and_defined_profiles(self) -> None:
+        # AC-4
+        with self.assertRaises(FabrikmstaError) as cm:
+            _expanded("nope")
+        msg = str(cm.exception)
+        for part in ("roles.build", "'nope'", "builder", "codex", "gateway"):
+            self.assertIn(part, msg)
+
+    def test_every_bad_name_is_listed_not_just_the_first(self) -> None:
+        pcfg = _pcfg()
+        pcfg["roles"]["build"] = "nope1"
+        pcfg["reviewers"]["security"] = {"profile": "nope2"}
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.expand_profiles(_gcfg(), pcfg)
+        msg = str(cm.exception)
+        self.assertIn("roles.build", msg)
+        self.assertIn("reviewers.security", msg)
+
+    def test_profile_names_work_in_reviewers_and_fallback_lists(self) -> None:
+        # AC-6
+        pcfg = _pcfg()
+        pcfg["reviewers"] = {"security": "gateway", "ux": {"profile": "codex"}}
+        pcfg["roles"]["build"] = {
+            "profile": "builder",
+            "fallback": ["gateway", {"profile": "codex", "effort": "low"}],
+        }
+        out = _accounts.expand_profiles(_gcfg(), pcfg)
+        self.assertEqual(out["reviewers"]["security"]["account"], "tokengate")
+        self.assertEqual(out["reviewers"]["ux"]["model"], "gpt-x")
+        self.assertEqual(
+            out["profiles_used"],
+            {
+                "roles.build": "builder",
+                "roles.build.fallback[0]": "gateway",
+                "roles.build.fallback[1]": "codex",
+                "reviewers.security": "gateway",
+                "reviewers.ux": "codex",
+            },
+        )
+        first, second = out["roles"]["build"]["fallback"]
+        self.assertEqual((first["account"], first["model"]), ("tokengate", "m1"))
+        self.assertEqual((second["account"], second["effort"]), ("codex-a", "low"))
+
+    def test_routing_and_surface_reviewers_accept_profile_names(self) -> None:
+        pcfg = _pcfg()
+        pcfg["routing"] = {"low": {"code": "codex"}}
+        pcfg["surface_reviewers"] = {"ui": {"ux": {"profile": "builder"}}}
+        out = _accounts.expand_profiles(_gcfg(), pcfg)
+        self.assertEqual(out["routing"]["low"]["code"]["account"], "codex-a")
+        self.assertEqual(out["surface_reviewers"]["ui"]["ux"]["account"], "claude-a")
+
+    def test_input_is_not_changed_and_entries_are_independent_copies(self) -> None:
+        gcfg = _gcfg()
+        pcfg = _pcfg()
+        pcfg["roles"] = {"a": "builder", "b": "builder"}
+        out = _accounts.expand_profiles(gcfg, pcfg)
+        self.assertEqual(pcfg["roles"], {"a": "builder", "b": "builder"})
+        out["roles"]["a"]["model"] = "changed"
+        self.assertEqual(out["roles"]["b"]["model"], "opus")
+        self.assertEqual(gcfg["profiles"]["builder"]["model"], "opus")
+
+    def test_a_group_or_malformed_value_is_left_for_validate_project(self) -> None:
+        pcfg = _pcfg()
+        pcfg["roles"]["plan"] = ["builder"]
+        pcfg["surface_reviewers"] = {"security": "builder"}  # a group, not an entry
+        out = _accounts.expand_profiles(_gcfg(), pcfg)
+        self.assertEqual(out["roles"]["plan"], ["builder"])
+        self.assertEqual(out["surface_reviewers"]["security"], "builder")
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(_gcfg(), out)
+        self.assertIn(
+            "surface_reviewers.security: must be a JSON object", str(cm.exception)
+        )
+
+    def test_names_that_are_not_non_empty_strings_are_refused(self) -> None:
+        for bad in ("", None, 5, ["builder"], {"x": 1}, True):
+            with self.subTest(name=bad), self.assertRaises(FabrikmstaError) as cm:
+                _expanded({"profile": bad})
+            self.assertIn("roles.build: unknown profile", str(cm.exception))
+        with self.assertRaises(FabrikmstaError):
+            _expanded("")
+
+    def test_an_account_name_is_not_a_profile_name(self) -> None:
+        # A string is only ever looked up in profiles, never in accounts.
+        with self.assertRaises(FabrikmstaError) as cm:
+            _expanded("claude-a")
+        self.assertIn("unknown profile 'claude-a'", str(cm.exception))
+        # Even when a profile of that name exists, the account is checked afterwards.
+        gcfg = _gcfg()
+        gcfg["profiles"]["tokengate"] = {"account": "claude-a", "model": "m"}
+        self.assertEqual(_expanded("tokengate", gcfg)["account"], "claude-a")
+
+    def test_a_profile_cannot_carry_fallback_or_name_another_profile(self) -> None:
+        for extra in ({"fallback": [{"account": "tokengate"}]}, {"profile": "codex"}):
+            gcfg = _gcfg()
+            gcfg["profiles"]["builder"].update(extra)
+            with self.subTest(extra=extra), self.assertRaises(FabrikmstaError) as cm:
+                _expanded("builder", gcfg)
+            self.assertIn("profile 'builder' is not usable", str(cm.exception))
+
+    def test_malformed_profiles_are_refused_when_used(self) -> None:
+        for bad in (
+            "claude-a",
+            {"account": "claude-a"},
+            {"account": 3, "model": "m"},
+            {"account": "claude-a", "model": "m", "effort": 1},
+        ):
+            gcfg = _gcfg()
+            gcfg["profiles"]["builder"] = bad
+            with self.subTest(bad=bad), self.assertRaises(FabrikmstaError):
+                _expanded("builder", gcfg)
+
+    def test_profiles_section_that_is_not_an_object_is_refused(self) -> None:
+        gcfg = _gcfg()
+        gcfg["profiles"] = ["builder"]
+        with self.assertRaises(FabrikmstaError) as cm:
+            _expanded("builder", gcfg)
+        self.assertIn("profiles", str(cm.exception))
+
+    def test_no_profiles_section_leaves_object_entries_alone(self) -> None:
+        gcfg = _gcfg()
+        del gcfg["profiles"]
+        entry = {"account": "claude-a", "model": "m"}
+        self.assertEqual(_expanded(dict(entry), gcfg), entry)
+
+
+class TestProfilesThroughTheLoader(unittest.TestCase):
+    """The account rules apply to what a profile brings in, on every load."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.fx.register_project("demo")
+        self.cfg_path = self.fx.hub / "config.json"
+        self.path = self.fx.hub / "projects" / "demo.json"
+
+    def tearDown(self) -> None:
+        self.fx.cleanup()
+
+    def _edit(self, path, fn) -> None:
+        data = json.loads(path.read_text())
+        fn(data)
+        path.write_text(json.dumps(data))
+
+    def _load(self, project: str = "demo") -> dict:
+        return load_project_config(self.fx.hub, project)
+
+    def test_template_uses_profiles_and_still_loads(self) -> None:
+        # AC-9: fewer spelled-out models than on main (12), same roles.
+        template = (REAL_HUB / "projects" / "_template.json").read_text()
+        self.assertLess(template.count('"model"'), 12)
+        cfg = self._load()
+        build = cfg["roles"]["build"]
+        self.assertEqual(
+            (build["account"], build["model"], build["effort"]),
+            ("codex-a", "gpt-6.1-terra", "medium"),
+        )
+        self.assertEqual(cfg["roles"]["intake"]["fallback"][0]["effort"], "high")
+
+    def test_two_projects_follow_one_profile_edit(self) -> None:
+        # AC-2 through the loader, neither project file edited.
+        self.fx.register_project("second")
+        self._edit(
+            self.cfg_path, lambda c: c["profiles"]["builder"].update(model="gpt-next")
+        )
+        for project in ("demo", "second"):
+            self.assertEqual(self._load(project)["roles"]["build"]["model"], "gpt-next")
+
+    def test_profile_account_not_in_allowed_accounts_is_refused(self) -> None:
+        # AC-5
+        self._edit(self.path, lambda p: p["allowed_accounts"].remove("codex-a"))
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        msg = str(cm.exception)
+        self.assertIn("roles.build: account 'codex-a' is not in allowed_accounts", msg)
+
+    def test_profile_account_restricted_to_another_project_is_refused(self) -> None:
+        # AC-5
+        def setup(c):
+            c["accounts"]["client-gw"] = {
+                "provider": "claude-compatible",
+                "only_projects": ["other"],
+            }
+            c["profiles"]["gw"] = {"account": "client-gw", "model": "m"}
+
+        self._edit(self.cfg_path, setup)
+        self._edit(self.path, lambda p: p["allowed_accounts"].append("client-gw"))
+        self._edit(self.path, lambda p: p["roles"].update(build="gw"))
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        self.assertIn("only_projects", str(cm.exception))
+        self.assertIn("roles.build", str(cm.exception))
+
+    def test_override_to_a_forbidden_account_is_refused(self) -> None:
+        self._edit(
+            self.path,
+            lambda p: p["roles"].update(
+                build={"profile": "builder", "account": "claude-b"}
+            ),
+        )
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        self.assertIn("roles.build: account 'claude-b'", str(cm.exception))
+
+    def test_forbidden_account_in_fallback_routing_and_reviewers_is_refused(
+        self,
+    ) -> None:
+        def setup(c):
+            c["accounts"]["claude-b"]["only_projects"] = ["other"]
+            c["profiles"]["b"] = {"account": "claude-b", "model": "m"}
+
+        self._edit(self.cfg_path, setup)
+
+        def use(p):
+            p["roles"]["intake"]["fallback"] = ["b"]
+            p["routing"]["low"]["code"] = "b"
+            p["reviewers"] = {"x": {"profile": "b"}}
+
+        self._edit(self.path, use)
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        msg = str(cm.exception)
+        for path in ("roles.intake.fallback[0]", "routing.low.code", "reviewers.x"):
+            self.assertIn(f"- {path}: account 'claude-b'", msg)
+
+    def test_checks_run_on_every_load_not_only_the_first(self) -> None:
+        self._load()
+        self._edit(self.path, lambda p: p["allowed_accounts"].remove("codex-a"))
+        with self.assertRaises(FabrikmstaError):
+            self._load()
+
+    def test_profile_pointing_at_an_undefined_account_is_refused(self) -> None:
+        self._edit(
+            self.cfg_path, lambda c: c["profiles"]["builder"].update(account="ghost")
+        )
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        self.assertIn("account 'ghost'", str(cm.exception))
+
+    def test_unknown_profile_in_a_project_file_is_refused_with_its_path(self) -> None:
+        self._edit(self.path, lambda p: p["roles"].update(build="nope"))
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        self.assertIn("roles.build", str(cm.exception))
+        self.assertIn("'nope'", str(cm.exception))
 
 
 if __name__ == "__main__":
