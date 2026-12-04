@@ -15,7 +15,7 @@
     "codex-a",
     "mlx-local"
   ],
-  "_env_allow_note": "env_allow passes non-secret shell variables (e.g. SSH_AUTH_SOCK) to every role. Keys and tokens belong under the account's \"secrets\" in config.json, where the records secret scan knows them.",
+  "_env_allow_note": "env_allow passes non-secret shell variables (e.g. SSH_AUTH_SOCK) to every role. Keys and tokens belong under the account's \"secrets\" in config.json, where the records secret scan knows them. Names starting with ANTHROPIC_, CLAUDE_, CODEX_ or OPENAI_ are refused: they select an account, so they go in the account's env or secrets.",
   "env_allow": [],
   "records_remote": "",
   "roles": {

@@ -39,6 +39,10 @@ BASE_ENV = ("PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER")
 # `model-unavailable`, which triggers a fallback to another account.
 ERROR_CLASSES = ("quota", "auth", "model-unavailable")
 
+# Variables with these prefixes select or authenticate a provider; passed
+# through env_allow they would override the named account.
+PROVIDER_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "CODEX_", "OPENAI_")
+
 
 def _names(value: Any, where: str) -> list[str]:
     """Return `value` if it is a list of strings, else raise.
@@ -235,7 +239,8 @@ def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
     without an `account` key is bad too, so an old `provider`-only file cannot
     run on a default; so is an entry of the wrong JSON type, and an account
     `env` value that is not a string. Also refuses an `env_allow` name that is
-    listed under `secrets` of any account the project may not use.
+    listed under `secrets` of any account the project may not use, and any
+    `env_allow` name starting with one of PROVIDER_PREFIXES.
 
     Returns None if all is well; otherwise raises one FabrikmstaError listing
     every problem as `- <path>: <reason>`, e.g. `roles.build.fallback[0]: ...`.
@@ -251,6 +256,13 @@ def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
         except FabrikmstaError as exc:
             problems.append(f"{path}: {exc}")
     problems += _foreign_secrets(gcfg, pcfg)
+    env_allow = pcfg.get("env_allow", [])
+    for var in env_allow if isinstance(env_allow, list) else []:
+        if isinstance(var, str) and var.startswith(PROVIDER_PREFIXES):
+            problems.append(
+                f"env_allow: {var} selects or authenticates a provider; put it in "
+                f"an account's env or secrets in config.json, not in env_allow"
+            )
     if problems:
         raise FabrikmstaError(
             f"project '{pcfg.get('name', '?')}' has account or environment problems:\n"
