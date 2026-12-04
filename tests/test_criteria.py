@@ -280,6 +280,25 @@ class TestTextUnchanged(unittest.TestCase):
         body = "## Acceptance criteria\n- a\n- b\n\nNote: see below.\n- stray\n"
         self.assertEqual(texts(_criteria.parse_ticket(body)), ["a", "b"])
 
+    def test_longer_fence_is_not_closed_by_a_shorter_one(self):
+        body = (
+            "## Acceptance criteria\n"
+            "- **AC-1** Example:\n"
+            "  ````md\n"
+            "  ```\n"
+            "  ## Steps to verify\n"
+            "  ```\n"
+            "  ````\n"
+            "- **AC-2** Real\n"
+        )
+        got = _criteria.parse_ticket(body)
+        self.assertEqual(ids(got), ["AC-1", "AC-2"])
+        self.assertIn("## Steps to verify", got[0]["text"])
+
+    def test_fenced_example_before_first_item_is_skipped(self):
+        body = "## Acceptance criteria\n```text\n- example\n```\n- real criterion\n"
+        self.assertEqual(texts(_criteria.parse_ticket(body)), ["real criterion"])
+
     def test_section_ends_at_same_level_heading_but_not_at_deeper_one(self):
         body = "## Acceptance criteria\n- a\n### Notes\n- b\n## Other\n- c\n"
         self.assertEqual(texts(_criteria.parse_ticket(body)), ["a", "b"])

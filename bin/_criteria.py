@@ -15,10 +15,29 @@ from _common import FabrikmstaError
 DEFAULT_SECTIONS = {"criteria": "Acceptance criteria", "steps": "Steps to verify"}
 
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
-_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _MARKER = re.compile(r"^(\s*)(?:[-*+]|\d{1,9}[.)])[ \t]+(.*)$")
 # The ticket's own ID at the start of an item: `AC-1`, `**AC-1**`, `AC-1:`.
 _OWN_ID = re.compile(r"^(?:\[[ xX]\][ \t]+)?[*_`]*([A-Za-z][A-Za-z0-9]*-\d+)(?!\w)")
+
+
+def _fence(line: str, open_fence: tuple[str, int] | None):
+    """Track fenced code blocks: return (is_fence_line, fence after this line).
+
+    A fence closes only on the same character, at least as long as the opener,
+    with nothing after it (CommonMark), so a ```` block may contain ```.
+    """
+    m = _FENCE.match(line)
+    if not m:
+        return False, open_fence
+    mark, rest = m.group(1), m.group(2)
+    if open_fence is None:
+        if mark[0] == "`" and "`" in rest:
+            return False, None  # inline code such as ```x```, not a fence
+        return True, (mark[0], len(mark))
+    if mark[0] == open_fence[0] and len(mark) >= open_fence[1] and not rest.strip():
+        return True, None
+    return True, open_fence
 
 
 def _lines(body: str | None) -> list[str]:
@@ -38,13 +57,9 @@ def _section_lines(lines: list[str], name: str) -> list[str] | None:
     fence = None
     out: list[str] = []
     for line in lines:
-        fm = _FENCE.match(line)
-        if fm:
-            if fence is None:
-                fence = fm.group(1)[0]
-            elif fm.group(1)[0] == fence:
-                fence = None
-        heading = None if fence is not None or fm else _HEADING.match(line)
+        was_open = fence is not None
+        is_fence, fence = _fence(line, fence)
+        heading = None if was_open or is_fence else _HEADING.match(line)
         if not found:
             if heading and needle in heading.group(2).casefold():
                 found, level = True, len(heading.group(1))
@@ -68,12 +83,12 @@ def _items(section: list[str]) -> list[str]:
     fence = None
     blank = False
     for line in section:
-        fm = _FENCE.match(line)
         if fence is not None:
-            items[-1].append(line.strip())
-            if fm and fm.group(1)[0] == fence:
-                fence = None
+            if items:
+                items[-1].append(line.strip())
+            _, fence = _fence(line, fence)
             continue
+        is_fence, new_fence = _fence(line, None)
         if not line.strip() or _HEADING.match(line):
             # A deeper sub-heading only separates items; it is not item text.
             blank = True
@@ -83,12 +98,13 @@ def _items(section: list[str]) -> list[str]:
         if marker and (base is None or indent <= base):
             base = indent if base is None else base
             items.append([marker.group(2).strip()])
-        elif items and not (blank and indent <= (base or 0) and not fm):
+        elif items and not (blank and indent <= (base or 0) and not is_fence):
             items[-1].append(line.strip())
-            if fm:
-                fence = fm.group(1)[0]
+            fence = new_fence
         elif items:
             break
+        else:
+            fence = new_fence  # fenced example before the first item: skipped
         blank = False
     return ["\n".join(parts).strip() for parts in items]
 
