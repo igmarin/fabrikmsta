@@ -422,6 +422,20 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
     def _job(self) -> dict:
         return json.loads((self._job_dir() / "job.json").read_text())
 
+    def _add_second_codex_account(self) -> None:
+        """codex-b exists only in this test's hub; its folder tells the calls apart."""
+        gcfg_path = self.fx.hub / "config.json"
+        gcfg = json.loads(gcfg_path.read_text())
+        gcfg["accounts"]["codex-b"] = {
+            "provider": "codex",
+            "env": {"CODEX_HOME": "~/.codex-b"},
+        }
+        gcfg_path.write_text(json.dumps(gcfg, indent=2))
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["allowed_accounts"].append("codex-b")
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+
     def _builder_fails_once(
         self, mode: str, push_first: bool = False, ignored: bool = False
     ) -> None:
@@ -511,6 +525,97 @@ sys.exit(1)
         q = self.fx.run_bin("job", "queue", "--project", "demo").stdout
         self.assertIn(f"wait\t31\t{self.JOB}\tpaused\tquota-paused", q)
 
+    def test_resume_on_another_account_finishes_the_build(self) -> None:
+        # AC-2 (CUJ 2)
+        self._add_second_codex_account()
+        self._run_until_paused()
+        res = self.fx.run_bin(
+            "fabrikmsta", "resume", f"demo/{self.JOB}", "--account", "codex-b"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job()
+        self.assertEqual(job["stage"], "ready")
+        self.assertIsNone(job["stop_reason"])
+        build = [a for a in job["attempts"] if a["role"] == "build"]
+        self.assertEqual(
+            [(a["account"], a["outcome"]) for a in build],
+            [("codex-a", "quota"), ("codex-b", "ok")],
+        )
+        codex = [c for c in self._calls() if c["bin"] == "codex"]
+        self.assertEqual(
+            codex[-1]["env"]["CODEX_HOME"], str(self.fx.home / ".codex-b")
+        )  # the resumed call really ran on codex-b
+        prompt = (self._job_dir() / "logs" / "build-r1.prompt.md").read_text()
+        self.assertIn("Handoff from an interrupted attempt", prompt)
+        self.assertIn(str(self._job_dir() / "handoff-1.md"), prompt)
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertIn(f"{self.JOB} paused r1 -> build", log)
+        self.assertIn(f"{self.JOB} build r1 -> gate", log)
+
+        # Resume twice: the job is no longer paused, so nothing runs.
+        before = len(self._calls())
+        again = self.fx.run_bin("fabrikmsta", "resume", f"demo/{self.JOB}")
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("is in ready, not paused", again.stderr)
+        self.assertEqual(len(self._calls()), before)
+
+    def test_resume_refuses_an_account_the_project_does_not_allow(self) -> None:
+        # AC-3 (CUJ 4): claude-b is defined in config.json, not allowed in demo.
+        self._run_until_paused()
+        before = len(self._calls())
+        for name in ("claude-b", "no-such-account"):
+            with self.subTest(account=name):
+                res = self.fx.run_bin(
+                    "fabrikmsta", "resume", f"demo/{self.JOB}", "--account", name
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(f"'{name}'", res.stderr)
+                self.assertIn("'demo'", res.stderr)
+        # An allowed account on another provider: the build's model would not exist there.
+        res = self.fx.run_bin(
+            "fabrikmsta", "resume", f"demo/{self.JOB}", "--account", "claude-a"
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("pick a codex account", res.stderr)
+        self.assertEqual(len(self._calls()), before)
+        self.assertEqual(self._job()["stage"], "paused")
+
+    def test_resume_continues_from_commits_the_builder_already_pushed(self) -> None:
+        self._run_until_paused(push_first=True)
+        self._assert_paused_with_wip("quota-paused")
+        branch = self._job()["branch"]
+        early = git(self.fx.origin, "rev-parse", branch)
+        self.assertNotEqual(early, self._job()["stage_commit"])  # remote is ahead
+        res = self.fx.run_bin("fabrikmsta", "resume", f"demo/{self.JOB}")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job()["stage"], "ready")
+        # No force-push: the early commit is still in the branch's history.
+        git(self.fx.origin, "merge-base", "--is-ancestor", early, branch)
+        self.assertEqual(
+            git(self.fx.origin, "show", f"{branch}:early.txt"), "pushed before quota"
+        )
+        handoff = (self._job_dir() / "handoff-1.md").read_text()
+        self.assertIn(f"## Resumed from origin/{branch}", handoff)
+        self.assertIn(early, handoff)
+
+    def test_resume_refuses_when_the_remote_branch_diverged(self) -> None:
+        self._run_until_paused(push_first=True)
+        branch = self._job()["branch"]
+        # Someone else rewrites the remote branch (the test, not the runner).
+        other = self.fx.tmp / "other"
+        git(self.fx.tmp, "clone", "-q", str(self.fx.origin), str(other))
+        git(other, "checkout", "-q", "--orphan", "rewritten")
+        (other / "x.txt").write_text("x\n")
+        git(other, "add", "x.txt")
+        git(other, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "x")
+        git(other, "push", "-q", "--force", "origin", f"HEAD:{branch}")
+        before = len(self._calls())
+        res = self.fx.run_bin("fabrikmsta", "resume", f"demo/{self.JOB}")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("have diverged", res.stderr)
+        self.assertEqual(len(self._calls()), before)
+        self.assertEqual(self._job()["stage"], "paused")
+
     def test_pause_logs_ignored_files_left_in_the_worktree(self) -> None:
         self._run_until_paused(ignored=True)
         job = self._job()
@@ -523,6 +628,57 @@ sys.exit(1)
         ]
         paused = [e for e in events if e["event"] == "paused"]
         self.assertEqual(paused[0]["left_untracked"], ["scratch.log"])
+
+    def test_paused_review_resumes_one_reviewer_on_a_named_account(self) -> None:
+        # Comment of 2026-12-04: --account on a paused review needs --reviewer.
+        real = self.fx.fake_bin / "claude-real"
+        (self.fx.fake_bin / "claude").rename(real)
+        flag = self.fx.tmp / "reviewer-failed-once"
+        (self.fx.fake_bin / "claude").write_text(f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+flag = Path({str(flag)!r})
+if args[args.index("--model") + 1] == "haiku" and not flag.exists():
+    flag.write_text("x")
+    print(json.dumps({{"is_error": True, "result": "FAKE-QUOTA: out of credit"}}))
+    sys.exit(1)
+os.execv({str(real)!r}, [{str(real)!r}, *args])
+""")
+        os.chmod(self.fx.fake_bin / "claude", 0o755)
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job()
+        self.assertEqual((job["stage"], job["paused_from"]), ("paused", "review"))
+
+        before = len(self._calls())
+        res = self.fx.run_bin(
+            "fabrikmsta", "resume", f"demo/{self.JOB}", "--account", "claude-a"
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("--reviewer (code)", res.stderr)
+        self.assertEqual(len(self._calls()), before)
+
+        res = self.fx.run_bin(
+            "fabrikmsta",
+            "resume",
+            f"demo/{self.JOB}",
+            "--account",
+            "claude-a",
+            "--reviewer",
+            "code",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job()
+        self.assertEqual(job["stage"], "ready")
+        reviews = [a["outcome"] for a in job["attempts"] if a["role"] == "review-code"]
+        self.assertEqual(reviews, ["quota", "ok"])
+
+    def test_resume_help_shows_account(self) -> None:
+        res = self.fx.run_bin("fabrikmsta", "resume", "--help")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("--account", res.stdout)
 
 
 class TestRecordsLock(unittest.TestCase):

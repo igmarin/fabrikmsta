@@ -22,6 +22,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _board
 import _record
+from _accounts import resolve as resolve_account
 from _common import (
     FabrikmstaError,
     first_line,
@@ -735,6 +736,120 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
     return 1 if failed else 0
 
 
+def _follow_remote_branch(hub: Path, project: str, job: dict[str, Any]) -> None:
+    """Continue from origin's job branch when it is ahead of the worktree; never force.
+
+    save_wip resets the worktree to stage_commit, which can be behind commits the
+    builder already pushed. Those stay on the remote and on the wip branch.
+    """
+    wt, branch = Path(job["worktree"]), job["branch"]
+    run_cmd(["git", "fetch", "origin", branch], cwd=wt, check=False)
+    rem = run_cmd(
+        ["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}"],
+        cwd=wt,
+        check=False,
+    ).stdout.strip()
+    head = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+    if not rem or rem == head:
+        return
+
+    def is_ancestor(a: str, b: str) -> bool:
+        res = run_cmd(["git", "merge-base", "--is-ancestor", a, b], cwd=wt, check=False)
+        return res.returncode == 0
+
+    if is_ancestor(rem, head):
+        return  # the remote is behind: the next push fast-forwards it
+    if not is_ancestor(head, rem):
+        raise FabrikmstaError(
+            f"origin/{branch} ({rem[:7]}) and the worktree ({head[:7]}) have diverged; "
+            f"reconcile {wt} with origin/{branch} by hand, then resume again"
+        )
+    run_cmd(["git", "merge", "-q", "--ff-only", rem], cwd=wt)
+    note = (
+        f"\n## Resumed from origin/{branch}\n\n"
+        f"origin/{branch} was at {rem}, ahead of the worktree at {head}. "
+        f"The stage continues from {rem}; its commits were kept, nothing was force-pushed.\n"
+    )
+    if job.get("handoff"):
+        with (jobs_dir(hub, project) / job["id"] / job["handoff"]).open("a") as f:
+            f.write(note)
+    print(
+        f"[{project}/{job['id']}] continuing from origin/{branch} at {rem[:7]}",
+        flush=True,
+    )
+
+
+def cmd_resume(
+    hub: Path, target: str, account: str | None, reviewer: str | None
+) -> int:
+    """Return a paused job to the stage it left and drive it; refuse before any model call."""
+    project, sep, job_id = target.partition("/")
+    if not sep or not project or not job_id or "/" in job_id:
+        raise FabrikmstaError(
+            f"resume takes <project>/<job>, got {target!r}; see `fabrikmsta status`"
+        )
+    pcfg = load_project_config(hub, project)
+    gcfg = load_global_config(hub)
+    job_file = jobs_dir(hub, project) / job_id / "job.json"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id) or not job_file.exists():
+        raise FabrikmstaError(
+            f"no job {job_id!r} in project '{project}'; see `fabrikmsta status`"
+        )
+    job = load_json(job_file)
+    if job["stage"] != "paused":
+        raise FabrikmstaError(
+            f"{project}/{job_id} is in {job['stage']}, not paused; only a paused job resumes"
+        )
+    stage = job["paused_from"]
+    override = None
+    if reviewer and not account:
+        raise FabrikmstaError("--reviewer only goes with --account")
+    if account:
+        resolve_account(gcfg, pcfg, account)  # names the account and the project
+        if stage == "review":
+            reviewers = (job.get("agents") or {}).get("reviewers", {})
+            if reviewer not in reviewers:
+                raise FabrikmstaError(
+                    f"{project}/{job_id} paused in review: name the reviewer whose account "
+                    f"changes with --reviewer ({', '.join(reviewers) or 'none'})"
+                )
+            base = reviewers[reviewer]
+        elif stage == "build":
+            if reviewer:
+                raise FabrikmstaError(
+                    f"{project}/{job_id} paused in build; --reviewer is for review"
+                )
+            base = pcfg["roles"]["build"]
+        else:
+            raise FabrikmstaError(
+                f"{project}/{job_id} paused in {stage}, which runs no model; resume without --account"
+            )
+        was = gcfg["accounts"].get(base["account"], {}).get("provider")
+        now = gcfg["accounts"][account].get("provider")
+        if was != now:
+            raise FabrikmstaError(
+                f"account '{account}' is a {now} account, but this {stage} runs model "
+                f"{base['model']} on {was}; pick a {was} account allowed in project '{project}'"
+            )
+        override = {
+            "stage": stage,
+            "round": job["round"],
+            "reviewer": reviewer,
+            "account": account,
+        }
+    _follow_remote_branch(hub, project, job)
+    _py_bin(hub, "job", "advance", "--project", project, job_id, stage)
+    _commit_stage(hub, project, job_id, f"{job_id} paused r{job['round']} -> {stage}")
+    try:
+        final = drive_job(hub, project, job_id, override)
+    except FabrikmstaError as exc:
+        print(f"{project}/{job_id}: ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
+    print(f"{project}/{job_id}: finished at {final}")
+    print(_py_bin(hub, "job", "summary", "--project", project, job_id).stdout.strip())
+    return 0
+
+
 def _records_unpushed(hub: Path, project: str) -> str | None:
     sdir = project_state_dir(hub, project)
     if not (sdir / ".git").exists():
@@ -888,6 +1003,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--project", required=True)
     sp.add_argument("--issue", type=int)
 
+    sp = sub.add_parser("resume", help="continue a paused job")
+    sp.add_argument("target", metavar="PROJECT/JOB")
+    sp.add_argument(
+        "--account",
+        help="run the resumed stage on this account (the project must allow it)",
+    )
+    sp.add_argument(
+        "--reviewer", help="with --account, for a paused review: whose account changes"
+    )
+
     sp = sub.add_parser("status")
     sp.add_argument("--project")
 
@@ -919,6 +1044,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         if args.cmd == "run":
             sys.exit(cmd_run(hub, args.project, args.issue))
+        elif args.cmd == "resume":
+            sys.exit(cmd_resume(hub, args.target, args.account, args.reviewer))
         elif args.cmd == "status":
             sys.exit(cmd_status(hub, args.project))
         elif args.cmd == "init":
