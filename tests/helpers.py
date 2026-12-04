@@ -151,12 +151,19 @@ else:
         os.chmod(gh_path, 0o755)
 
     def register_project(
-        self, name: str = "demo", auto_merge: bool = False, concurrency: int = 2
+        self,
+        name: str = "demo",
+        end: str = "ready-pr",
+        concurrency: int = 2,
+        stops: list[str] | None = None,
     ) -> None:
         cfg = json.loads((REAL_HUB / "projects" / "_template.json").read_text())
         cfg["name"] = name
         cfg["repo_path"] = str(self.repo)
-        cfg["auto_merge"] = auto_merge
+        cfg["end"] = end
+        cfg["stops"] = stops or []
+        if end == "merge":
+            cfg["review_mode"] = "blocking"  # the loader refuses merge without it
         cfg["concurrency"] = concurrency
         cfg["protected_paths"] = ["protected.txt"]
         (self.hub / "projects" / f"{name}.json").write_text(json.dumps(cfg, indent=2))

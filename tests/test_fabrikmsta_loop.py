@@ -37,7 +37,7 @@ def git(cwd: Path, *args: str, check: bool = True) -> str:
 class TestFabrikmstaLoop(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
-        self.fx.register_project("demo", auto_merge=False, concurrency=2)
+        self.fx.register_project("demo", concurrency=2)
         self.fx.env.update(GIT_ID)
         for name in ("run-agent", "fabrikmsta", "doctor", "_skills.py"):
             shutil.copy(REAL_HUB / "bin" / name, self.fx.hub / "bin" / name)
@@ -164,6 +164,84 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
                 ("approve", "ok"),
             ],
         )
+
+    # ---- stops and ends (#18) ---------------------------------------------
+
+    def _set_project(self, **changes) -> None:
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg.update(changes)
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+
+    def _gh_calls(self) -> list[list[str]]:
+        return [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
+
+    def _pr(self, num: int = 42) -> dict:
+        state = json.loads(self.fx.gh_state.read_text())
+        return next(p for p in state["prs"] if p["number"] == num)
+
+    def _run_one(self, num: int, title: str) -> dict:
+        self.fx.set_issue(num, title=title)
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        (job_dir,) = (self.fx.hub / "state" / "demo" / "jobs").iterdir()
+        return json.loads((job_dir / "job.json").read_text())
+
+    def test_end_ready_pr_marks_the_pr_ready_and_waits(self) -> None:
+        # AC-5
+        job = self._run_one(40, "Ready end")
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        self.assertIn(["pr", "ready", "42"], self._gh_calls())
+        self.assertFalse(self._pr()["isDraft"])
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
+
+    def test_end_draft_pr_leaves_the_pr_draft_and_waits(self) -> None:
+        # AC-5
+        self._set_project(end="draft-pr")
+        job = self._run_one(41, "Draft end")
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-draft"))
+        self.assertTrue(self._pr()["isDraft"])
+        self.assertFalse(any(c[:2] == ["pr", "ready"] for c in self._gh_calls()))
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
+
+    def test_end_merge_merges_the_pr(self) -> None:
+        self._set_project(end="merge", review_mode="blocking")
+        job = self._run_one(43, "Merge end")
+        self.assertEqual((job["stage"], job["stop_reason"]), ("merged", None))
+        self.assertIn(["pr", "merge", "42", "--squash"], self._gh_calls())
+
+    def test_project_edited_away_from_merge_stops_a_running_job_at_ready(self) -> None:
+        # The job was created with end: merge; the file now says ready-pr. It must not merge.
+        self._set_project(end="merge", review_mode="blocking")
+        self.fx.set_issue(44, title="No merge after edit")
+        res = self.fx.run_bin("job", "create", "--project", "demo", "44")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._set_project(end="ready-pr")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = json.loads(
+            (
+                self.fx.hub / "state/demo/jobs/001-no-merge-after-edit/job.json"
+            ).read_text()
+        )
+        self.assertEqual(job["end"], "merge")  # the record is not rewritten
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
+
+    def test_project_edited_to_merge_does_not_merge_an_earlier_job(self) -> None:
+        self.fx.set_issue(45, title="Created before merge")
+        res = self.fx.run_bin("job", "create", "--project", "demo", "45")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._set_project(end="merge", review_mode="blocking")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = json.loads(
+            (
+                self.fx.hub / "state/demo/jobs/001-created-before-merge/job.json"
+            ).read_text()
+        )
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
 
     def _start_fake_rapid_mlx(self) -> list[str]:
         """Serve /v1/models on a free port and make it the only candidate port.
@@ -555,7 +633,7 @@ sys.exit(1)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         job = self._job()
         self.assertEqual(job["stage"], "ready")
-        self.assertIsNone(job["stop_reason"])
+        self.assertEqual(job["stop_reason"], "pr-ready")  # quota-paused is gone
         build = [a for a in job["attempts"] if a["role"] == "build"]
         self.assertEqual(
             [(a["account"], a["outcome"]) for a in build],

@@ -27,6 +27,7 @@ import _record
 from _accounts import resolve as resolve_account
 from _common import (
     FabrikmstaError,
+    end_in_force,
     first_line,
     hub_root,
     jobs_dir,
@@ -778,7 +779,7 @@ def drive_job(
                 )
                 dec = first_line(out)
                 if dec == "APPROVE":
-                    if pcfg.get("auto_merge"):
+                    if end_in_force(job, pcfg) == "merge":
                         _py_bin(hub, "job", "merge", "--project", project, job_id)
                     else:
                         _py_bin(

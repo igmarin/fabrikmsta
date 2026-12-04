@@ -19,7 +19,9 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
+    STOP_STAGES,
     FabrikmstaError,
+    end_in_force,
     first_line,
     hub_root,
     jobs_dir,
@@ -385,7 +387,6 @@ class JobContext:
                 f"{job['id']} paused while in {left}; it can only return to {left}",
             )
             self.require_slot(job["id"])
-            job["paused_from"], job["stop_reason"] = None, None
 
         elif old == "intake":
             decision = parse_header(d / "intake.md").get("DECISION")
@@ -549,9 +550,10 @@ class JobContext:
             line = first_line(d / "decision.md")
             require(line == want, f"decision.md starts with {line!r}, not {want}")
             if stage == "merging":
+                end = end_in_force(job, self.pcfg)
                 require(
-                    self.pcfg["auto_merge"],
-                    "auto_merge is false; advance to `ready` instead",
+                    end == "merge",
+                    f"{job['id']} ends at {end}, not merge; advance to `ready` instead",
                 )
 
         elif old in {"needs-human", "ready"} and stage == "build":
@@ -581,9 +583,12 @@ class JobContext:
             )
             body = f"{heading}\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
             if job["pr"]:
-                if self.gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")[
-                    "isDraft"
-                ]:
+                if (
+                    end_in_force(job, self.pcfg) != "draft-pr"
+                    and self.gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")[
+                        "isDraft"
+                    ]
+                ):
                     self.gh("pr", "ready", str(job["pr"]))
                 self.comment("pr", job["pr"], body)
             else:
@@ -592,7 +597,10 @@ class JobContext:
 
         if old in {"build", "gate"} and Path(job["worktree"]).exists():
             job["stage_commit"] = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
-        if stage in TERMINAL:
+        if stage == "ready":
+            end = end_in_force(job, self.pcfg)
+            job["stop_reason"] = "pr-draft" if end == "draft-pr" else "pr-ready"
+        elif stage != "paused":
             job["paused_from"], job["stop_reason"] = None, None
         if stage in TERMINAL and Path(job["worktree"]).exists():
             run_cmd(
@@ -618,10 +626,25 @@ class JobContext:
         issue = self.fetch_issue(number)
         if issue["state"] != "OPEN":
             raise FabrikmstaError(f"issue #{number} is {issue['state'].lower()}")
-        if self.labels["queue"] not in {lab["name"] for lab in issue["labels"]}:
+        labels = {lab["name"] for lab in issue["labels"]}
+        if self.labels["queue"] not in labels:
             raise FabrikmstaError(
                 f"issue #{number} is not labeled {self.labels['queue']}"
             )
+        no_label = [s for s in STOP_STAGES if f"stop_{s}" not in self.labels]
+        if no_label:
+            raise FabrikmstaError(
+                "config.json labels has no "
+                + ", ".join(f"stop_{s}" for s in no_label)
+                + '; add them (e.g. "stop_build": "a-chambear:stop-build") so an '
+                "issue label can add a stop"
+            )
+        # Copied once: a later edit to the project file or the labels changes nothing here.
+        stops_in_force = [
+            s
+            for s in STOP_STAGES
+            if s in self.pcfg["stops"] or self.labels[f"stop_{s}"] in labels
+        ]
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         nums = [
             int(p.name.split("-")[0])
@@ -650,6 +673,8 @@ class JobContext:
             "gate": None,
             "reviews": {},
             "cost_usd": 0.0,
+            "stops_in_force": stops_in_force,
+            "end": self.pcfg["end"],
             "stop_reason": None,
             "paused_from": None,
             "handoff": None,

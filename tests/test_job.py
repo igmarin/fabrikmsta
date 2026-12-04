@@ -18,7 +18,7 @@ from _common import load_project_config
 class TestJobSpine(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
-        self.fx.register_project("demo", auto_merge=False, concurrency=1)
+        self.fx.register_project("demo", concurrency=1)
 
     def tearDown(self) -> None:
         self.fx.cleanup()
@@ -73,7 +73,7 @@ class TestJobSpine(unittest.TestCase):
         self.assertEqual(q.returncode, 0, q.stderr)
         self.assertIn("hold\t3\t-\t-\tconcurrency 1 reached", q.stdout)
 
-    def test_full_happy_path_stops_at_ready_when_auto_merge_false(self) -> None:
+    def test_full_happy_path_stops_at_ready_when_end_is_ready_pr(self) -> None:
         self.fx.set_issue(7, title="Add health check")
         job_id = self.fx.run_bin(
             "job", "create", "--project", "demo", "7"
@@ -153,17 +153,19 @@ class TestJobSpine(unittest.TestCase):
         (job_dir / "decision.md").write_text(
             "APPROVE\n\n## Summary\n- Ready for merge.\n"
         )
-        # auto_merge=false -> merging is refused, ready succeeds
+        # end: ready-pr -> merging is refused, ready succeeds
         refused = self.fx.run_bin(
             "job", "advance", "--project", "demo", job_id, "merging"
         )
         self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("ends at ready-pr, not merge", refused.stderr)
         ready = self.fx.run_bin("job", "advance", "--project", "demo", job_id, "ready")
         self.assertEqual(ready.returncode, 0, ready.stderr)
 
         job_after = json.loads((job_dir / "job.json").read_text())
         self.assertEqual(job_after["stage"], "ready")
         self.assertEqual(job_after["pr"], 99)
+        self.assertEqual(job_after["stop_reason"], "pr-ready")
 
     def _head(self, wt: Path) -> str:
         return subprocess.run(
@@ -282,6 +284,42 @@ class TestJobSpine(unittest.TestCase):
         res = run("job", "advance", "--project", "demo", job_id, "needs-human")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))
+
+    def test_create_copies_project_stops_labels_and_end_into_the_job(self) -> None:
+        # AC-3 and AC-4 at creation: labels add stops; later file edits change nothing.
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["stops"] = ["review"]
+        cfg_path.write_text(json.dumps(cfg))
+        self.fx.set_issue(5, labels=["a-chambear", "a-chambear:stop-build", "bug"])
+        job_id = self.fx.run_bin(
+            "job", "create", "--project", "demo", "5"
+        ).stdout.strip()
+        job = self._job(job_id)
+        self.assertEqual(
+            (job["stops_in_force"], job["end"]), (["build", "review"], "ready-pr")
+        )
+        cfg.update(stops=[], end="draft-pr")
+        cfg_path.write_text(json.dumps(cfg))
+        self.fx.set_issue(5, labels=["a-chambear"])  # the label is taken off too
+        self.assertEqual(
+            self.fx.run_bin("job", "sync", "--project", "demo", job_id).returncode, 0
+        )
+        job = self._job(job_id)
+        self.assertEqual(
+            (job["stops_in_force"], job["end"]), (["build", "review"], "ready-pr")
+        )
+
+    def test_create_refuses_when_config_has_no_stop_labels(self) -> None:
+        cfg_path = self.fx.hub / "config.json"
+        gcfg = json.loads(cfg_path.read_text())
+        del gcfg["labels"]["stop_review"]
+        cfg_path.write_text(json.dumps(gcfg))
+        self.fx.set_issue(6)
+        res = self.fx.run_bin("job", "create", "--project", "demo", "6")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("config.json labels has no stop_review", res.stderr)
+        self.assertFalse((self.fx.hub / "state" / "demo" / "jobs").exists())
 
     def test_attempt_appends_one_entry_and_refuses_other_shapes(self) -> None:
         job_id, _, _ = self._job_in_build()
