@@ -11,7 +11,9 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
@@ -130,7 +132,8 @@ def run_checks(script: Path, worktree: Path, timeout: int) -> tuple[int, str, in
         cwd=str(worktree),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         start_new_session=True,
     )
     try:
@@ -143,6 +146,17 @@ def run_checks(script: Path, worktree: Path, timeout: int) -> tuple[int, str, in
         code = 124
     elapsed = int(time.monotonic() - start)
     return code, log, elapsed
+
+
+def checks_timeout(pcfg: dict[str, Any], project: str) -> int:
+    """Return checks_timeout if it is a positive integer, else raise."""
+    value = pcfg.get("checks_timeout")
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise FabrikmstaError(
+            f"checks_timeout {value!r} in projects/{project}.json must be a "
+            "positive whole number of seconds, such as 1800; fix the project file"
+        )
+    return value
 
 
 def run_gate(project: str, job_id: str, merge: bool = False) -> int:
@@ -171,7 +185,7 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
     sec_name = pcfg.get("security_checks")
     sec_script = security_script(hub, sec_name) if sec_name else None
     script = checks_script(hub, project)
-    timeout = int(pcfg["checks_timeout"])
+    timeout = checks_timeout(pcfg, project)
     code, log, seconds = run_checks(script, wt, timeout)
     if sec_script:
         sec_code, sec_log, sec_seconds = run_checks(sec_script, wt, timeout)
@@ -180,7 +194,7 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
     if sec_script and sec_code != 0:
         verdict = "FAIL"
     name = "merge-checks" if merge else "checks"
-    (round_dir / f"{name}.log").write_text(log)
+    (round_dir / f"{name}.log").write_text(log, encoding="utf-8")
     tail = "\n".join(log.rstrip().splitlines()[-TAIL_LINES:])
     summary = [
         f"{script.name} {'passed' if code == 0 else f'failed (exit {code})'} in {seconds}s",
@@ -191,7 +205,7 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
     security = ""
     if sec_script:
         sec_name_log = "merge-security" if merge else "security"
-        (round_dir / f"{sec_name_log}.log").write_text(sec_log)
+        (round_dir / f"{sec_name_log}.log").write_text(sec_log, encoding="utf-8")
         sec_tail = "\n".join(sec_log.rstrip().splitlines()[-TAIL_LINES:])
         header += f"SECURITY: {'PASS' if sec_code == 0 else 'FAIL'}\n"
         summary.insert(
@@ -208,7 +222,8 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
         + f"\n\n## Checks\nExit {code} in {seconds}s. Last {TAIL_LINES} lines of {name}.log:\n\n```\n{tail}\n```\n"
-        + security
+        + security,
+        encoding="utf-8",
     )
     print(
         f"GATE: {verdict} ({project}/{job_id} round {job['round']}, exit {code} in {seconds}s)"
@@ -226,6 +241,12 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(run_gate(args.project, args.job, merge=args.merge))
     except FabrikmstaError as exc:
         print(f"gate: {exc}", file=sys.stderr)
+        sys.exit(2)
+    except Exception as exc:
+        # Exit 1 means "the gate failed" to the driver, which would send the
+        # job back to the builder; a bug or a broken file must stop for the owner.
+        print(f"gate: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc()
         sys.exit(2)
 
 

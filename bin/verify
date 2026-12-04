@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import traceback
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -163,6 +164,17 @@ def run_check(script: Path, wt: Path, timeout: int) -> tuple[int, str]:
     return code, "\n".join(text.rstrip().splitlines()[-TAIL_LINES:])
 
 
+def checks_timeout(pcfg: dict[str, Any], project: str) -> int:
+    """Return checks_timeout if it is a positive integer, else raise."""
+    value = pcfg.get("checks_timeout")
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise FabrikmstaError(
+            f"checks_timeout {value!r} in projects/{project}.json must be a "
+            "positive whole number of seconds, such as 1800; fix the project file"
+        )
+    return value
+
+
 def load_criteria(path: Path) -> list[dict[str, Any]]:
     criteria: Any = load_json(path)
     if not isinstance(criteria, list) or not criteria:
@@ -278,7 +290,9 @@ def replace_block(body: str, block: str) -> str:
 def update_pr(repo: str, pr: int, block: str) -> None:
     view = run_cmd(["gh", "pr", "view", str(pr), "--json", "body"], cwd=repo)
     body = json.loads(view.stdout).get("body") or ""
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".md", delete=False, encoding="utf-8"
+    ) as f:
         f.write(replace_block(body, block))
     try:
         run_cmd(["gh", "pr", "edit", str(pr), "--body-file", f.name], cwd=repo)
@@ -294,6 +308,10 @@ def run_verify(project: str, job_id: str) -> int:
     round_no = job.get("round")
     if not isinstance(round_no, int) or round_no < 1:
         raise FabrikmstaError(f"{job_id} has not started a build round")
+    if not isinstance(job.get("worktree"), str) or not job["worktree"]:
+        raise FabrikmstaError(
+            f"{job_id} has no worktree path in job.json; recreate the job"
+        )
     wt = Path(job["worktree"])
     if not wt.is_dir():
         raise FabrikmstaError(f"worktree {wt} does not exist; recreate the job")
@@ -311,7 +329,7 @@ def run_verify(project: str, job_id: str) -> int:
     if job.get("checks_commit"):
         checks_commit = resolve_checks_commit(wt, job["checks_commit"])
     earlier = earlier_evidence(job_dir, round_no)
-    timeout = int(pcfg["checks_timeout"])
+    timeout = checks_timeout(pcfg, project)
 
     commit = git(wt, "rev-parse", "HEAD").stdout.strip()
     rows = []
@@ -341,7 +359,7 @@ def run_verify(project: str, job_id: str) -> int:
     round_dir = job_dir / f"round-{round_no}"
     round_dir.mkdir(parents=True, exist_ok=True)
     tmp = round_dir / "evidence.json.tmp"
-    tmp.write_text(json.dumps(rows, indent=2) + "\n")
+    tmp.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, round_dir / "evidence.json")
 
     if job.get("pr"):
@@ -383,6 +401,12 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(run_verify(args.project, args.job))
     except FabrikmstaError as exc:
         print(f"verify: {exc}", file=sys.stderr)
+        sys.exit(3)
+    except Exception as exc:
+        # Exit 1 means "a criterion failed" to the driver, which would send the
+        # job back to the builder; a bug or a broken file must stop for the owner.
+        print(f"verify: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc()
         sys.exit(3)
 
 

@@ -36,14 +36,15 @@ else:
 
 # The same fake with explicit UTF-8, for the test that runs verify under the C
 # locale: the fake itself must not be what fails on a non-ASCII body.
-FAKE_GH_UTF8 = FAKE_GH.replace("BODY.read_text()", 'BODY.read_text(encoding="utf-8")')
-FAKE_GH_UTF8 = FAKE_GH_UTF8.replace(
-    ".read_text())\nelse", '.read_text(encoding="utf-8"))\nelse'
+FAKE_GH_UTF8 = FAKE_GH.replace(
+    "BODY.read_text() if BODY.exists()",
+    'BODY.read_text(encoding="utf-8") if BODY.exists()',
 ).replace(
     'BODY.write_text(Path(args[args.index("--body-file") + 1]).read_text())',
-    'BODY.write_text(\n        Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8"),\n'
-    '        encoding="utf-8",\n    )',
+    'src = Path(args[args.index("--body-file") + 1])\n'
+    '    BODY.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")',
 )
+assert FAKE_GH_UTF8.count("utf-8") == 3
 
 
 class TestVerify(unittest.TestCase):
@@ -438,6 +439,7 @@ class TestVerify(unittest.TestCase):
 
     def _assert_environment_error(self, *needles: str) -> None:
         res = self.fx.run_bin("verify", "--project", "demo", self.job_id)
+        self.last_stderr = res.stderr
         self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
         for needle in needles:
             self.assertIn(needle, res.stderr)
@@ -449,11 +451,13 @@ class TestVerify(unittest.TestCase):
         del job["worktree"]
         (self.job_dir / "job.json").write_text(json.dumps(job))
         self._assert_environment_error("worktree")
+        self.assertNotIn("internal error", self.last_stderr)
 
     def test_job_with_non_string_worktree_is_an_error(self) -> None:
         for value in (None, 5, ["x"]):
             self._set_job(worktree=value)
             self._assert_environment_error("worktree")
+            self.assertNotIn("internal error", self.last_stderr)
 
     # AC-2
     def test_bad_checks_timeout_is_an_error_naming_the_field(self) -> None:
@@ -500,7 +504,13 @@ class TestVerify(unittest.TestCase):
         env = dict(self.fx.env, LC_ALL="C", PYTHONUTF8="0")
         env.pop("LANG", None)
         res = subprocess.run(
-            ["python3", str(self.fx.hub / "bin" / "verify"), "--project", "demo", self.job_id],
+            [
+                "python3",
+                str(self.fx.hub / "bin" / "verify"),
+                "--project",
+                "demo",
+                self.job_id,
+            ],
             env=env,
             capture_output=True,
         )

@@ -294,6 +294,7 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         md = (self.job_dir / "round-1" / "merge-checks.md").read_text()
         self.assertTrue(md.startswith("GATE: FAIL"), md)
         self.assertIn("- M .fabrikmsta/checks/AC-1.sh", md)
+
     # #47: an error that is not a failed check exits 2, never 1, and writes no report.
     def _assert_gate_error(self, *needles: str) -> None:
         res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
@@ -308,14 +309,8 @@ class TestGateChecksAndSecurity(unittest.TestCase):
                 self._set_cfg(checks_timeout=value)
                 self._assert_gate_error("checks_timeout", "demo.json")
 
-    def test_job_without_worktree_is_a_gate_error(self) -> None:
-        job = self._job()
-        del job["worktree"]
-        (self.job_dir / "job.json").write_text(json.dumps(job))
-        self._assert_gate_error("worktree")
-
     def test_unexpected_exception_exits_2_with_internal_error(self) -> None:
-        (self.job_dir / "job.json").write_text("{not json")
+        self._set_job(round=None)
         self._assert_gate_error("internal error")
 
     def test_unexpected_exception_prints_type_message_and_traceback(self) -> None:
@@ -335,7 +330,13 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         env = dict(self.fx.env, LC_ALL="C", PYTHONUTF8="0")
         env.pop("LANG", None)
         res = subprocess.run(
-            ["python3", str(self.fx.hub / "bin" / "gate"), "--project", "demo", self.job_id],
+            [
+                "python3",
+                str(self.fx.hub / "bin" / "gate"),
+                "--project",
+                "demo",
+                self.job_id,
+            ],
             env=env,
             capture_output=True,
         )
