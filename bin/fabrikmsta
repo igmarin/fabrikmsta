@@ -479,6 +479,8 @@ def _run_role(
     reason (quota-paused, interrupted, auth or error); the caller pauses or fails
     the stage. Every call appends one `attempts` entry."""
     job_dir = jobs_dir(hub, project) / job["id"]
+    # An earlier round's or attempt's file must not pass for this run (build.md, decision.md).
+    output_file.unlink(missing_ok=True)
     prompt_file = job_dir / "logs" / f"{stage}-r{job['round']}.prompt.md"
     stage_vars = _stage_vars(job, pcfg, job_dir, output_file)
     gcfg = load_global_config(hub)

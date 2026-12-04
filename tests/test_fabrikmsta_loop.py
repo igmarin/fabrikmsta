@@ -748,6 +748,39 @@ sys.exit(1)
         self.assertNotIn("still running", res.stderr)
         self._assert_paused_with_wip("interrupted")
 
+    def test_second_round_builder_that_writes_nothing_fails_the_stage(self) -> None:
+        # AC-10: round 1's build.md must not pass for round 2's empty run.
+        real = self.fx.fake_bin / "codex-real"
+        (self.fx.fake_bin / "codex").rename(real)
+        flag = self.fx.tmp / "builder-ran-once"
+        (self.fx.fake_bin / "codex").write_text(f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+flag = Path({str(flag)!r})
+if not flag.exists():
+    flag.write_text("x")
+    os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
+with open({str(self.calls)!r}, "a") as f:
+    f.write(json.dumps({{"bin": "codex", "model": "-", "env": {{}}}}) + "\\n")
+print(json.dumps({{"usage": {{"input_tokens": 1, "output_tokens": 1}}}}))
+""")
+        os.chmod(self.fx.fake_bin / "codex", 0o755)
+        marker = self.fx.tmp / "gate-failed-once"
+        (self.fx.hub / "projects" / "demo.checks.sh").write_text(
+            f"#!/usr/bin/env bash\nif [ ! -f {marker} ]; then touch {marker}; exit 1; fi\n"
+        )
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job()
+        self.assertEqual(
+            (job["stage"], job["paused_from"], job["stop_reason"], job["round"]),
+            ("paused", "build", "error", 2),
+        )
+        self.assertFalse((self._job_dir() / "build.md").exists())
+        build = [a["outcome"] for a in job["attempts"] if a["role"] == "build"]
+        self.assertEqual(build, ["ok", "other"])
+
     def test_killed_driver_is_paused_by_the_next_run(self) -> None:
         # Owner decision O3: detected on the next run, without a provider call.
         self._kill_driver_mid_build()
