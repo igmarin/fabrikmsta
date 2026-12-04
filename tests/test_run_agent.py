@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
 import threading
 import unittest
@@ -365,6 +366,21 @@ class TestRunAgent(unittest.TestCase):
                 self.assertEqual(res.returncode, 1, res.stderr)
                 self.assertIn(f"'{name}'", res.stderr)
                 self.assertIn("'demo'", res.stderr)
+        self.assertFalse(calls.exists())
+
+    def test_rapid_mlx_server_down_is_model_unavailable(self) -> None:
+        # AC-12: exit 4, so the driver tries the role's fallback.
+        calls = self._fake_claude("print(json.dumps({'result': 'x'}))\n")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]  # free once closed: nothing listens there
+        cfg_path = self.fx.hub / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["providers"]["rapid-mlx"]["candidate_ports"] = [port]
+        cfg_path.write_text(json.dumps(cfg))
+        res = self._run("mlx-local", model="qwen3.6-35b-4bit")
+        self.assertEqual(res.returncode, 4, res.stderr)
+        self.assertIn("no running rapid-mlx server found", res.stderr)
         self.assertFalse(calls.exists())
 
     def test_reported_model_comes_from_provider_output(self) -> None:

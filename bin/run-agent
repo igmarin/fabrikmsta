@@ -85,7 +85,12 @@ def probe_rapid_mlx(gcfg: dict[str, Any], desired_model: str) -> str:
                 fallback_url = base
     if fallback_url:
         return fallback_url
-    raise FabrikmstaError(f"no running rapid-mlx server found on ports {ports}")
+    # A local server that is down is the plainest "model unavailable": exit 4,
+    # so the driver tries the role's fallback.
+    raise AgentFailed(
+        f"no running rapid-mlx server found on ports {ports}",
+        EXIT_CODES["model-unavailable"],
+    )
 
 
 def build_invocation(
