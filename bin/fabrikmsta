@@ -207,12 +207,21 @@ def _detect_interrupted(hub: Path, project: str) -> None:
             except FileNotFoundError:
                 continue  # its worker finished the stage meanwhile
             except (OSError, json.JSONDecodeError):
+                running = None
+            if not isinstance(running, dict):
+                print(
+                    f"[{project}/{job_dir.name}] running.json is unreadable; its stage "
+                    "will be run again from the start instead of paused",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 running = {}
             pid = running.get("pid")
             if isinstance(pid, int) and _board.is_alive(pid):
                 continue
             job = load_json(job_dir / "job.json")
-            if job["stage"] not in PAUSABLE or (job["stage"], job["round"]) != (
+            stage_round = (job.get("stage"), job.get("round"))
+            if stage_round[0] not in PAUSABLE or stage_round != (
                 running.get("stage"),
                 running.get("round"),
             ):
@@ -230,9 +239,13 @@ def _detect_interrupted(hub: Path, project: str) -> None:
                 "outcome": "interrupted",
                 "error_class": None,
             }
+            last = (job.get("attempts") or [{}])[-1]
+            # A retry after a failed pause must not record the same attempt twice.
+            seen = all(last.get(k) == entry[k] for k in ("role", "start", "outcome"))
             try:
-                _py_bin(hub, "job", "attempt", "--project", project, job["id"],
-                        json.dumps(entry))  # fmt: skip
+                if not seen:
+                    _py_bin(hub, "job", "attempt", "--project", project, job["id"],
+                            json.dumps(entry))  # fmt: skip
                 _pause(
                     hub, project, job["id"], "interrupted",
                     f"worker {pid} is gone", locked=True,
@@ -813,12 +826,20 @@ def _follow_remote_branch(hub: Path, project: str, job: dict[str, Any]) -> None:
     builder already pushed. Those stay on the remote and on the wip branch.
     """
     wt, branch = Path(job["worktree"]), job["branch"]
-    run_cmd(["git", "fetch", "origin", branch], cwd=wt, check=False)
+    fetch = run_cmd(["git", "fetch", "origin", branch], cwd=wt, check=False)
     rem = run_cmd(
         ["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}"],
         cwd=wt,
         check=False,
     ).stdout.strip()
+    if fetch.returncode and rem:
+        print(
+            f"[{project}/{job['id']}] warning: fetching origin/{branch} failed "
+            f"({(fetch.stderr or fetch.stdout).strip()}); deciding against the "
+            f"last known origin/{branch}",
+            file=sys.stderr,
+            flush=True,
+        )
     head = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     if not rem or rem == head:
         return
@@ -894,6 +915,11 @@ def cmd_resume(
         else:
             raise FabrikmstaError(
                 f"{project}/{job_id} paused in {stage}, which runs no model; resume without --account"
+            )
+        if not isinstance(base.get("account"), str):
+            raise FabrikmstaError(
+                f"{project}/{job_id} {stage}: the role has no account ({base!r}); "
+                "a job routed before accounts existed needs `bin/route` run again"
             )
         was = gcfg["accounts"].get(base["account"], {}).get("provider")
         now = gcfg["accounts"][account].get("provider")

@@ -681,6 +681,29 @@ sys.exit(1)
         self._assert_paused_with_wip("interrupted")
         self.assertIn("demo: records not pushed: records_remote is empty", res.stdout)
 
+    def test_failed_pause_is_retried_without_a_second_attempt(self) -> None:
+        self._kill_driver_mid_build()
+        wt = Path(self._job()["worktree"])
+        wip = f"{self._job()['branch']}-wip-1"
+        git(wt, "branch", wip)  # save_wip refuses an existing wip branch
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertIn("was interrupted but could not pause", res.stderr)
+        self.assertEqual(self._job()["stage"], "build")
+        self.assertEqual(git(wt, "status", "--porcelain"), "?? hello.txt")  # untouched
+        git(wt, "branch", "-D", wip)
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self._assert_paused_with_wip("interrupted")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual([a["outcome"] for a in build], ["interrupted"])
+
+    def test_unreadable_running_file_is_reported_not_paused(self) -> None:
+        self._kill_driver_mid_build()
+        (self._job_dir() / "running.json").write_text("not json")
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertIn("running.json is unreadable", res.stderr)
+        self.assertEqual(self._job()["stage"], "build")
+        self.assertFalse((self._job_dir() / "running.json").exists())
+
     def test_paused_review_resumes_one_reviewer_on_a_named_account(self) -> None:
         # Comment of 2026-12-04: --account on a paused review needs --reviewer.
         real = self.fx.fake_bin / "claude-real"
