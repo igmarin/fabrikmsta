@@ -3,20 +3,40 @@
 from __future__ import annotations
 
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
+import re
 import shutil
+import subprocess
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import REAL_HUB, HubFixture
+
+# The records repo is new, so no repo config gives it an identity; CI has no global one.
+GIT_ID = {
+    "GIT_AUTHOR_NAME": "Test User",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test User",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+}
+
+
+def git(cwd: Path, *args: str, check: bool = True) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=check, capture_output=True, text=True
+    ).stdout.strip()
 
 
 class TestFabrikmstaLoop(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
         self.fx.register_project("demo", auto_merge=False, concurrency=2)
+        self.fx.env.update(GIT_ID)
         for name in ("run-agent", "fabrikmsta", "doctor", "_skills.py"):
             shutil.copy(REAL_HUB / "bin" / name, self.fx.hub / "bin" / name)
             os.chmod(self.fx.hub / "bin" / name, 0o755)
@@ -89,7 +109,8 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         gcfg_path = self.fx.hub / "config.json"
         gcfg = json.loads(gcfg_path.read_text())
         gcfg["error_patterns"] = {
-            "claude": {"quota": ["FAKE-QUOTA"], "model-unavailable": ["FAKE-NO-MODEL"]}
+            "claude": {"quota": ["FAKE-QUOTA"], "model-unavailable": ["FAKE-NO-MODEL"]},
+            "codex": {"quota": ["FAKE-QUOTA"]},
         }
         gcfg_path.write_text(json.dumps(gcfg, indent=2))
 
@@ -110,6 +131,33 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(job["gate"], "PASS")
         self.assertEqual(job["reviews"], {"code": "PASS"})
         self.assertGreater(job["cost_usd"], 0.0)
+
+        # AC-4: one records commit per stage end, newest first.
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        jid = "001-create-hello-file"
+        self.assertEqual(
+            log,
+            [
+                f"{jid} approve r1 -> ready",
+                f"{jid} review r1 -> approve",
+                f"{jid} gate r1 -> review",
+                f"{jid} build r1 -> gate",
+                f"{jid} spec r0 -> build",
+                f"{jid} intake r0 -> spec",
+            ],
+        )
+        for line in log:
+            self.assertRegex(line, rf"^{jid} \S+ r\d+ -> \S+$")
+        self.assertEqual(
+            [(a["role"], a["outcome"]) for a in job["attempts"]],
+            [
+                ("intake", "ok"),
+                ("spec", "ok"),
+                ("build", "ok"),
+                ("review-code", "ok"),
+                ("approve", "ok"),
+            ],
+        )
 
     def _start_fake_rapid_mlx(self) -> list[str]:
         """Serve /v1/models on a free port and make it the only candidate port.
@@ -363,6 +411,173 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 1)
         self.assertIn("ERROR:", res.stderr)
+
+    # ---- pause and resume (#15) ------------------------------------------
+
+    JOB = "001-pause-me"
+
+    def _job_dir(self) -> Path:
+        return self.fx.hub / "state" / "demo" / "jobs" / self.JOB
+
+    def _job(self) -> dict:
+        return json.loads((self._job_dir() / "job.json").read_text())
+
+    def _builder_fails_once(
+        self, mode: str, push_first: bool = False, ignored: bool = False
+    ) -> None:
+        """Wrap fake codex: the first call edits the worktree, then fails per `mode`.
+
+        quota: a FAKE-QUOTA error (run-agent exit 3). kill-self: the provider is
+        killed. kill-driver: the provider kills the fabrikmsta driver itself.
+        """
+        real = self.fx.fake_bin / "codex-real"
+        (self.fx.fake_bin / "codex").rename(real)
+        flag = self.fx.tmp / "builder-failed-once"
+        jobs = self.fx.hub / "state" / "demo" / "jobs"
+        (self.fx.fake_bin / "codex").write_text(f"""#!/usr/bin/env python3
+import json, os, signal, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+flag = Path({str(flag)!r})
+if flag.exists():
+    os.execv({str(real)!r}, [{str(real)!r}, *args])
+flag.write_text("x")
+with open({str(self.calls)!r}, "a") as f:
+    f.write(json.dumps({{"bin": "codex", "model": args[args.index("-m") + 1], "env": dict(os.environ)}}) + "\\n")
+wt = Path(args[args.index("-C") + 1])
+def git(*a):
+    subprocess.run(["git", "-C", str(wt), *a], check=True, capture_output=True)
+if {push_first!r}:
+    (wt / "early.txt").write_text("pushed before quota\\n")
+    git("add", "early.txt")
+    git("commit", "-m", "feat: early part")
+    git("push", "-u", "origin", "HEAD")
+if {ignored!r}:
+    (wt / ".gitignore").write_text("scratch.log\\n")
+    (wt / "scratch.log").write_text("agent scratch\\n")
+(wt / "hello.txt").write_text("partial\\n")
+mode = {mode!r}
+if mode == "quota":
+    print(json.dumps({{"type": "error", "message": "FAKE-QUOTA: out of credit"}}))
+    sys.exit(1)
+if mode == "kill-self":
+    os.kill(os.getpid(), signal.SIGKILL)
+running = next(Path({str(jobs)!r}).glob("*/running.json"))
+os.kill(json.loads(running.read_text())["pid"], signal.SIGKILL)
+sys.exit(1)
+""")
+        os.chmod(self.fx.fake_bin / "codex", 0o755)
+
+    def _run_until_paused(self, mode: str = "quota", **kw) -> None:
+        self._builder_fails_once(mode, **kw)
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+    def _assert_paused_with_wip(self, reason: str) -> None:
+        job = self._job()
+        self.assertEqual(job["stage"], "paused")
+        self.assertEqual(job["stop_reason"], reason)
+        self.assertEqual(job["paused_from"], "build")
+        self.assertEqual(job["handoff"], "handoff-1.md")
+        wip = f"{job['branch']}-wip-1"
+        self.assertEqual(
+            git(self.fx.origin, "show", f"{wip}:hello.txt"), "partial"
+        )  # the edit is saved in the fixture origin
+        self.assertTrue((self._job_dir() / "handoff-1.md").is_file())
+        wt = Path(job["worktree"])
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertEqual(git(wt, "rev-parse", "HEAD"), job["stage_commit"])
+
+    def test_quota_pauses_build_with_wip_and_handoff(self) -> None:
+        # AC-1
+        self._run_until_paused()
+        self._assert_paused_with_wip("quota-paused")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual(
+            [(a["account"], a["outcome"], a["error_class"]) for a in build],
+            [("codex-a", "quota", "quota")],
+        )
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s")
+        self.assertEqual(log.splitlines()[0], f"{self.JOB} build r1 -> paused")
+
+        # AC-5: a paused job is not picked up by run, in either mode.
+        before = len(self._calls())
+        for args in ([], ["--issue", "31"]):
+            res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", *args)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(len(self._calls()), before)
+        self.assertEqual(self._job()["stage"], "paused")
+        q = self.fx.run_bin("job", "queue", "--project", "demo").stdout
+        self.assertIn(f"wait\t31\t{self.JOB}\tpaused\tquota-paused", q)
+
+    def test_pause_logs_ignored_files_left_in_the_worktree(self) -> None:
+        self._run_until_paused(ignored=True)
+        job = self._job()
+        self.assertEqual(job["stage"], "paused")
+        wt = Path(job["worktree"])
+        self.assertEqual(git(wt, "status", "--porcelain"), "?? scratch.log")
+        events = [
+            json.loads(ln)
+            for ln in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()
+        ]
+        paused = [e for e in events if e["event"] == "paused"]
+        self.assertEqual(paused[0]["left_untracked"], ["scratch.log"])
+
+
+class TestRecordsLock(unittest.TestCase):
+    """Two jobs of one project ending a stage at the same moment both commit."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo")
+        env = mock.patch.dict(
+            os.environ, {**GIT_ID, "FABRIKMSTA_HOME": str(self.fx.hub)}
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        path = REAL_HUB / "bin" / "fabrikmsta"
+        loader = importlib.machinery.SourceFileLoader("fabrikmsta_mod", str(path))
+        spec = importlib.util.spec_from_loader("fabrikmsta_mod", loader)
+        self.mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.mod)
+
+    def test_concurrent_stage_commits_do_not_collide(self) -> None:
+        jobs = self.fx.hub / "state" / "demo" / "jobs"
+        errors: list[BaseException] = []
+
+        def worker(job_id: str) -> None:
+            (jobs / job_id).mkdir(parents=True)
+            try:
+                for i in range(5):
+                    (jobs / job_id / "job.json").write_text(json.dumps({"i": i}))
+                    self.mod._commit_stage(
+                        self.fx.hub, "demo", job_id, f"{job_id} build r{i} -> gate"
+                    )
+            except BaseException as exc:  # reported by the assert below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker, args=(j,)) for j in ("001-a", "002-b")
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        # One commit may carry both jobs' files (a known limit), so up to 10.
+        self.assertLessEqual(len(log), 10)
+        self.assertEqual(
+            git(self.fx.hub / "state" / "demo", "status", "--porcelain"), ""
+        )
+        for j in ("001-a", "002-b"):
+            self.assertEqual(
+                git(self.fx.hub / "state" / "demo", "show", f"HEAD:jobs/{j}/job.json"),
+                '{"i": 4}',
+            )
+        self.assertTrue(all(re.fullmatch(r"\S+ build r\d -> gate", ln) for ln in log))
 
 
 if __name__ == "__main__":
