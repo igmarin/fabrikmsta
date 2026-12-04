@@ -229,6 +229,69 @@ class TestValidateProject(unittest.TestCase):
             self.assertIn(path, msg)
         self.assertNotIn("roles.build:", msg)
 
+    def test_env_allow_naming_foreign_secret_is_refused(self) -> None:
+        # AC-7: the leak reproduced in review of PR #39.
+        gcfg = {
+            "accounts": {
+                "mine": {"provider": "claude"},
+                "client": {
+                    "provider": "claude-compatible",
+                    "secrets": ["OTHER_SECRET"],
+                    "only_projects": ["clientx"],
+                },
+            }
+        }
+        pcfg = {
+            "name": "personal",
+            "allowed_accounts": ["mine"],
+            "env_allow": ["OTHER_SECRET"],
+            "roles": {"build": {"account": "mine"}},
+        }
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(gcfg, pcfg)
+        msg = str(cm.exception)
+        for part in ("OTHER_SECRET", "'client'", "'personal'", "env_allow"):
+            self.assertIn(part, msg)
+
+    def test_env_allow_naming_secret_of_allowed_account_is_accepted(self) -> None:
+        pcfg = _pcfg()
+        pcfg["env_allow"] = ["FAKE_GATEWAY_KEY"]  # secret of tokengate, allowed here
+        self.assertIsNone(_accounts.validate_project(_gcfg(), pcfg))
+
+    def test_role_that_is_not_an_object_is_reported(self) -> None:
+        pcfg = _pcfg()
+        pcfg["roles"]["plan"] = "claude-a"
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(_gcfg(), pcfg)
+        self.assertIn("roles.plan: must be a JSON object", str(cm.exception))
+
+    def test_reviewer_that_is_not_an_object_is_reported(self) -> None:
+        pcfg = _pcfg()
+        pcfg["reviewers"]["ux"] = ["claude-a"]
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(_gcfg(), pcfg)
+        self.assertIn("reviewers.ux: must be a JSON object", str(cm.exception))
+
+    def test_fallback_that_is_not_a_list_of_objects_is_reported(self) -> None:
+        pcfg = _pcfg()
+        pcfg["roles"]["build"]["fallback"] = "tokengate"
+        pcfg["reviewers"]["security"]["fallback"] = ["tokengate"]
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(_gcfg(), pcfg)
+        msg = str(cm.exception)
+        self.assertIn("roles.build.fallback: must be a JSON list", msg)
+        self.assertIn("reviewers.security.fallback[0]: must be a JSON object", msg)
+
+    def test_account_env_value_not_a_string_is_reported(self) -> None:
+        gcfg = _gcfg()
+        gcfg["accounts"]["claude-a"]["env"] = {"CLAUDE_CONFIG_DIR": 7}
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(gcfg, _pcfg())
+        self.assertIn("roles.build:", str(cm.exception))
+        self.assertIn("env.CLAUDE_CONFIG_DIR", str(cm.exception))
+        with self.assertRaises(FabrikmstaError):
+            _accounts.role_env(gcfg["accounts"]["claude-a"], _pcfg())
+
 
 if __name__ == "__main__":
     unittest.main()

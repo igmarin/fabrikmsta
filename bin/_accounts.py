@@ -102,8 +102,23 @@ def role_env(account: dict[str, Any], pcfg: dict[str, Any]) -> dict[str, str]:
         *_names(account.get("secrets", []), "secrets of the account"),
     ]
     env = {n: os.environ[n] for n in names if n in os.environ}
-    for key, value in account.get("env", {}).items():
+    for key, value in _account_env(account, "the account").items():
         env[key] = os.path.expanduser(value)
+    return env
+
+
+def _account_env(account: dict[str, Any], where: str) -> dict[str, str]:
+    """Return `account["env"]` if it maps variable names to strings, else raise."""
+    if not isinstance(account, dict):
+        raise FabrikmstaError(f"{where} must be a JSON object, got {account!r}")
+    env = account.get("env", {})
+    if not isinstance(env, dict):
+        raise FabrikmstaError(f"env of {where} must be a JSON object, got {env!r}")
+    for key, value in env.items():
+        if not isinstance(value, str):
+            raise FabrikmstaError(
+                f"env.{key} of {where} must be a string, got {value!r}; quote it"
+            )
     return env
 
 
@@ -129,36 +144,98 @@ def classify(provider: str, error_text: str, gcfg: dict[str, Any]) -> str:
     return "other"
 
 
-def _account_entries(pcfg: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """Return (path, entry) for every role, reviewer and fallback entry."""
-    out = []
+def _account_entries(
+    pcfg: dict[str, Any],
+) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+    """Return ((path, entry) for every role, reviewer and fallback, problems).
+
+    Malformed parts (a section, entry or fallback of the wrong JSON type) go
+    into problems with their path instead of crashing the walk.
+    """
+    out: list[tuple[str, dict[str, Any]]] = []
+    problems = []
     for section in ("roles", "reviewers"):
-        for key, entry in pcfg.get(section, {}).items():
-            out.append((f"{section}.{key}", entry))
-            for i, fb in enumerate(entry.get("fallback", [])):
-                out.append((f"{section}.{key}.fallback[{i}]", fb))
-    return out
+        entries = pcfg.get(section, {})
+        if not isinstance(entries, dict):
+            problems.append(f"{section}: must be a JSON object, got {entries!r}")
+            continue
+        for key, entry in entries.items():
+            path = f"{section}.{key}"
+            if not isinstance(entry, dict):
+                problems.append(f"{path}: must be a JSON object, got {entry!r}")
+                continue
+            out.append((path, entry))
+            fallback = entry.get("fallback", [])
+            if not isinstance(fallback, list):
+                problems.append(
+                    f"{path}.fallback: must be a JSON list of objects, got {fallback!r}"
+                )
+                continue
+            for i, fb in enumerate(fallback):
+                if isinstance(fb, dict):
+                    out.append((f"{path}.fallback[{i}]", fb))
+                else:
+                    problems.append(
+                        f"{path}.fallback[{i}]: must be a JSON object, got {fb!r}"
+                    )
+    return out, problems
+
+
+def _foreign_secrets(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> list[str]:
+    """Return a problem for each `env_allow` name that is a secret of an account
+    this project may not use; passing it would leak that account's key."""
+    project = pcfg.get("name", "?")
+    try:
+        env_allow = set(_names(pcfg.get("env_allow", []), "env_allow"))
+    except FabrikmstaError as exc:
+        return [f"env_allow: {exc}"]
+    problems = []
+    for name, account in sorted(gcfg.get("accounts", {}).items()):
+        try:
+            resolve(gcfg, pcfg, name)
+            continue
+        except FabrikmstaError:
+            pass
+        secrets = account.get("secrets", []) if isinstance(account, dict) else []
+        try:
+            leaked = env_allow & set(_names(secrets, f"secrets of account '{name}'"))
+        except FabrikmstaError as exc:
+            problems.append(f"accounts.{name}.secrets: {exc}")
+            continue
+        for var in sorted(leaked):
+            problems.append(
+                f"env_allow: {var} is a secret of account '{name}', which project "
+                f"'{project}' may not use; remove {var} from env_allow"
+            )
+    return problems
 
 
 def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
-    """Check every account named under `pcfg["roles"]` and `pcfg["reviewers"]`.
+    """Check the accounts and variables project `pcfg` asks for.
 
-    Includes each `fallback` entry. An entry without an `account` key is bad
-    too, so an old `provider`-only file cannot run on a default. Returns None
-    if all are allowed; otherwise raises one FabrikmstaError listing every bad
-    entry as `<path>: <reason>`, e.g. `roles.build.fallback[0]: account ...`.
+    Walks every entry under `pcfg["roles"]` and `pcfg["reviewers"]`, including
+    each `fallback` entry, and calls `resolve` on its `account`. An entry
+    without an `account` key is bad too, so an old `provider`-only file cannot
+    run on a default; so is an entry of the wrong JSON type, and an account
+    `env` value that is not a string. Also refuses an `env_allow` name that is
+    listed under `secrets` of any account the project may not use.
+
+    Returns None if all is well; otherwise raises one FabrikmstaError listing
+    every problem as `- <path>: <reason>`, e.g. `roles.build.fallback[0]: ...`.
     """
-    problems = []
-    for path, entry in _account_entries(pcfg):
+    entries, problems = _account_entries(pcfg)
+    for path, entry in entries:
         if "account" not in entry:
             problems.append(f'{path}: no "account" set; name one from allowed_accounts')
             continue
         try:
-            resolve(gcfg, pcfg, entry["account"])
+            account = resolve(gcfg, pcfg, entry["account"])
+            _account_env(account, f"account '{entry['account']}'")
         except FabrikmstaError as exc:
             problems.append(f"{path}: {exc}")
+    problems += _foreign_secrets(gcfg, pcfg)
     if problems:
         raise FabrikmstaError(
-            f"project '{pcfg.get('name', '?')}' names accounts it may not use:\n"
+            f"project '{pcfg.get('name', '?')}' has account or environment problems:\n"
             + "\n".join(f"- {p}" for p in problems)
         )
