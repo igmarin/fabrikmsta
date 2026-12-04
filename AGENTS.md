@@ -61,7 +61,12 @@ If an issue and the design disagree, stop and report it. Do not pick one.
    python3 -m unittest discover -s tests -v
    for f in bin/*; do [ -f "$f" ] && python3 -m py_compile "$f"; done
    git diff --stat origin/main
+   ruff check .
+   ruff format --check .
    ```
+   Install Ruff once with `pipx install ruff` (or `uv tool install ruff`; CI
+   pins the version in `.github/workflows/ci.yml`). It is a development tool,
+   not a dependency of the project.
 5. Run each "Steps to verify" line from the issue and record what happened.
 6. Commit with a conventional message (`feat:`, `fix:`, `docs:`, `test:`,
    `refactor:`, `chore:`), one logical change per commit.
@@ -73,6 +78,7 @@ If an issue and the design disagree, stop and report it. Do not pick one.
 
 - Every acceptance criterion in the issue has executed proof in the PR.
 - The full test suite passes (all tests, about 30 seconds).
+- `ruff check .` and `ruff format --check .` both exit 0.
 - New modules have a test for each public function.
 - Docs: update `README.md` or `docs/plan.md` only when the issue lists them in
   its scope. The full rewrite of both is its own issue (#34).

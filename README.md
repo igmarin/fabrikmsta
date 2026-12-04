@@ -1,5 +1,7 @@
 # fabrikmsta
 
+[![CI](https://github.com/igmarin/fabrikmsta/actions/workflows/ci.yml/badge.svg)](https://github.com/igmarin/fabrikmsta/actions/workflows/ci.yml)
+
 A personal software factory: it turns GitHub issues labeled `a-chambear` into tested, reviewed pull requests, for any local repository, from one hub on your Mac.
 
 It is built for one person who runs agent teams across personal, open source and client projects at the same time, on several accounts (Claude, ChatGPT/Codex, local models through `rapid-mlx`). Planning stays with you: you and an agent write each ticket (description, acceptance criteria, steps to verify) and you set the label. fabrikmsta does the building, checking and reviewing, and shows where every job stands.
@@ -323,7 +325,11 @@ To change a role's prompt for one project only, copy it from `prompts/` to `proj
 
 ```bash
 python3 -m unittest discover -s tests -v
+ruff check .
+ruff format --check .
 ```
+
+Install Ruff once with `pipx install ruff` (or `uv tool install ruff`). It is a development tool only; the project itself stays standard library only. CI runs the same two commands and the tests on Python 3.10 and the newest 3.x for every pull request.
 
 The suite uses temporary bare git repos and fake `gh`, `claude` and `codex` binaries. It makes no network calls and spends nothing.
 
