@@ -125,6 +125,10 @@ def build_invocation(
 
     if provider == "codex":
         cmd_bin = gcfg.get("providers", {}).get("codex", {}).get("cmd", "codex")
+        # A dedicated CODEX_HOME keeps the builder off the owner's personal Codex settings.
+        codex_home = gcfg.get("providers", {}).get("codex", {}).get("codex_home")
+        if codex_home:
+            env["CODEX_HOME"] = str(Path(codex_home).expanduser())
         sandbox = "read-only" if mode == "read-only" else "workspace-write"
         argv = [
             cmd_bin,

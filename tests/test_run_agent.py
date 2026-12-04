@@ -10,6 +10,7 @@ import os
 import shutil
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from tests.helpers import REAL_HUB, HubFixture
@@ -188,6 +189,37 @@ class TestRunAgent(unittest.TestCase):
         )
         self.assertEqual(self.mod._extract_error("codex", "", "", 3), "exit 3")
         self.assertIsNone(self.mod._extract_error("claude", "", "", 0))
+
+    def _codex_env(self, codex_cfg: dict) -> dict:
+        _, env, _ = self.mod.build_invocation(
+            "codex",
+            "gpt-6.1-terra",
+            "read-only",
+            "hi",
+            self.fx.repo,
+            self.job_dir,
+            self.job_dir / "intake.md",
+            {"providers": {"codex": codex_cfg}},
+            self.job_dir / "last.txt",
+        )
+        return env
+
+    def test_codex_home_from_config_expands_tilde(self) -> None:
+        with mock.patch.dict(os.environ, {"CODEX_HOME": "/personal/codex"}):
+            env = self._codex_env({"codex_home": "~/x"})
+        self.assertEqual(env["CODEX_HOME"], str(Path.home() / "x"))
+
+    def test_codex_home_absent_or_empty_leaves_env_unchanged(self) -> None:
+        for cfg in ({}, {"codex_home": ""}):
+            with (
+                self.subTest(cfg=cfg),
+                mock.patch.dict(os.environ, {"CODEX_HOME": "/personal/codex"}),
+            ):
+                env = self._codex_env(cfg)
+                self.assertEqual(env["CODEX_HOME"], os.environ.get("CODEX_HOME"))
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CODEX_HOME", None)
+            self.assertNotIn("CODEX_HOME", self._codex_env({}))
 
     def test_build_invocation_passes_effort(self) -> None:
         gcfg = json.loads((REAL_HUB / "config.json").read_text())
