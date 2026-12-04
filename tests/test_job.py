@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -234,6 +235,17 @@ class TestJobSpine(unittest.TestCase):
         wrong = run("job", "advance", "--project", "demo", job_id, "gate")
         self.assertNotEqual(wrong.returncode, 0)
         self.assertIn("can only return to build", wrong.stderr)
+
+        # A paused job frees its slot, so returning needs one again (concurrency 1).
+        self.fx.set_issue(9, title="Takes the slot")
+        other = run("job", "create", "--project", "demo", "9")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        full = run("job", "advance", "--project", "demo", job_id, "build")
+        self.assertNotEqual(full.returncode, 0)
+        self.assertIn("concurrency 1 reached", full.stderr)
+        self.assertEqual(self._job(job_id)["stage"], "paused")
+        shutil.rmtree(self.fx.hub / "state" / "demo" / "jobs" / other.stdout.strip())
+
         back = run("job", "advance", "--project", "demo", job_id, "build")
         self.assertEqual(back.returncode, 0, back.stderr)
         job = self._job(job_id)
@@ -290,6 +302,10 @@ class TestJobSpine(unittest.TestCase):
         )
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("exactly these keys", bad.stderr)
+        broken = self.fx.run_bin("job", "attempt", "--project", "demo", job_id, "{")
+        self.assertNotEqual(broken.returncode, 0)
+        self.assertIn("job: attempt entry is not valid JSON", broken.stderr)
+        self.assertNotIn("Traceback", broken.stderr)
         self.assertEqual(len(self._job(job_id)["attempts"]), 1)
 
 

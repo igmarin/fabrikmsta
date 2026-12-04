@@ -829,7 +829,10 @@ class JobContext:
         print(f"{job['id']}: paused ({reason}) from {job['paused_from']}")
 
     def cmd_attempt(self, job: dict[str, Any], entry_json: str) -> None:
-        entry = json.loads(entry_json)
+        try:
+            entry = json.loads(entry_json)
+        except json.JSONDecodeError as exc:
+            raise FabrikmstaError(f"attempt entry is not valid JSON: {exc}") from exc
         require(
             isinstance(entry, dict) and set(entry) == set(ATTEMPT_KEYS),
             f"an attempt needs exactly these keys: {', '.join(ATTEMPT_KEYS)}",
