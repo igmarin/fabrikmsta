@@ -15,7 +15,7 @@ from unittest import mock
 from tests.helpers import REAL_HUB
 
 sys.path.insert(0, str(REAL_HUB / "bin"))
-import _board  # noqa: E402
+import _board
 
 T0 = "2026-12-02T10:00:00Z"
 

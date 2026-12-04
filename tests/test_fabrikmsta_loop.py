@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import unittest
 from pathlib import Path
 
@@ -28,22 +27,22 @@ class TestFabrikmstaLoop(unittest.TestCase):
     def _install_fake_providers(self) -> None:
         # Fake claude handles intake + approver (fable), spec-writer, and any claude reviewer
         claude_bin = self.fx.fake_bin / "claude"
-        claude_bin.write_text(f"""#!/usr/bin/env python3
+        claude_bin.write_text("""#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
 prompt = sys.argv[-1]
 if "**intake** gatekeeper" in prompt:
     out = prompt.split("Write exactly one file: `", 1)[1].split("`", 1)[0]
     Path(out).write_text("DECISION: ACCEPT\\nRISK: low\\nSURFACES: none\\nRESCOPED: no\\n\\n## Summary\\n- Small valid ask.\\n")
-    print(json.dumps({{"result": "ACCEPT", "total_cost_usd": 0.02}}))
+    print(json.dumps({"result": "ACCEPT", "total_cost_usd": 0.02}))
 elif "final **approver**" in prompt:
     out = prompt.split("Write exactly one file: `", 1)[1].split("`", 1)[0]
     Path(out).write_text("APPROVE\\n\\n## Summary\\n- All checks and reviews passed.\\n")
-    print(json.dumps({{"result": "APPROVE", "total_cost_usd": 0.03}}))
+    print(json.dumps({"result": "APPROVE", "total_cost_usd": 0.03}))
 elif "**spec-writer**" in prompt:
-    print(json.dumps({{"result": "# Spec\\n\\n## Summary\\n- Add hello.txt\\n\\n## Acceptance Criteria\\n1. hello.txt exists.\\n"}}))
+    print(json.dumps({"result": "# Spec\\n\\n## Summary\\n- Add hello.txt\\n\\n## Acceptance Criteria\\n1. hello.txt exists.\\n"}))
 else:
-    print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Local MLX review ok.\\n"}}))
+    print(json.dumps({"result": "VERDICT: PASS\\n\\n## Summary\\n- Local MLX review ok.\\n"}))
 """)
         os.chmod(claude_bin, 0o755)
 
@@ -160,7 +159,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.fx.set_issue(21, title="Liveness")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        records = [json.loads(l) for l in seen.read_text().splitlines()]
+        records = [json.loads(ln) for ln in seen.read_text().splitlines()]
         intake = next(r for r in records if r["stage"] == "intake")
         self.assertEqual(intake["engine"]["model"], "fable")
         self.assertEqual(intake["round"], 0)
@@ -175,7 +174,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.fx.set_issue(22, title="Fallback liveness")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        records = [json.loads(l) for l in seen.read_text().splitlines()]
+        records = [json.loads(ln) for ln in seen.read_text().splitlines()]
         self.assertEqual([r["engine"]["model"] for r in records[:2]], ["fable", "opus"])
         self.assertEqual(records[1]["engine"]["effort"], "high")
 
@@ -189,8 +188,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.assertEqual(res.returncode, 1)
         self.assertIn("ERROR:", res.stderr)
         events = [
-            json.loads(l)
-            for l in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()
+            json.loads(ln)
+            for ln in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()
         ]
         self.assertEqual(
             [e["stage"] for e in events if e["event"] == "error"], ["intake"]

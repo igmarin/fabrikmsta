@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _board
 from _common import (
     FabrikmstaError,
     first_line,
@@ -30,7 +31,6 @@ from _common import (
     run_cmd,
     utc_now,
 )
-import _board
 from _skills import attempt_skills, load_skill, skills_block
 
 TERMINAL_OR_WAIT = {"merged", "rejected", "needs-info", "needs-human", "ready"}

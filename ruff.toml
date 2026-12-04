@@ -15,3 +15,8 @@ extend-include = [
 
 [lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "C4", "RUF"]
+ignore = [
+    # The formatter wraps code but not long strings, comments or embedded fake
+    # scripts and prompts; 60+ such lines would need risky manual rewrapping.
+    "E501",
+]

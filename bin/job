@@ -100,7 +100,7 @@ class JobContext:
         if not path.exists():
             raise FabrikmstaError(f"no job {job_id} in project {self.project}")
         if job_id not in self._locks:
-            lock_f = open(d / ".lock", "w")
+            lock_f = open(d / ".lock", "w")  # noqa: SIM115 - held open for the process lifetime; the flock is the lock
             fcntl.flock(lock_f, fcntl.LOCK_EX)
             self._locks[job_id] = lock_f
         return json.loads(path.read_text())
@@ -164,7 +164,7 @@ class JobContext:
         issue = self.fetch_issue(job["issue"])
         author = issue["author"]["login"]
         trusted = {author, self.operator()}
-        quote = lambda text: "\n".join(
+        quote = lambda text: "\n".join(  # noqa: E731 - local one-liner helper
             "> " + line for line in (text.strip() or "(empty)").splitlines()
         )
         lines = [
@@ -464,7 +464,7 @@ class JobContext:
             require(h.get("COMMIT") == head, "checks.md commit mismatch; re-run gate")
             if stage == "review":
                 require(h.get("GATE") == "PASS", "gate did not PASS")
-                job["reviews"] = {r: "pending" for r in job["agents"]["reviewers"]}
+                job["reviews"] = dict.fromkeys(job["agents"]["reviewers"], "pending")
             else:
                 require(h.get("GATE") == "FAIL", "gate PASSED")
                 last = job["round"] >= job["round_limit"]
@@ -568,7 +568,7 @@ class JobContext:
         issue = self.fetch_issue(number)
         if issue["state"] != "OPEN":
             raise FabrikmstaError(f"issue #{number} is {issue['state'].lower()}")
-        if self.labels["queue"] not in {l["name"] for l in issue["labels"]}:
+        if self.labels["queue"] not in {lab["name"] for lab in issue["labels"]}:
             raise FabrikmstaError(
                 f"issue #{number} is not labeled {self.labels['queue']}"
             )
@@ -672,7 +672,7 @@ class JobContext:
                 slots -= 1
             else:
                 rows.append(
-                    ("hold",) + row[1:4] + (f"concurrency {self.concurrency} reached",)
+                    ("hold", *row[1:4], f"concurrency {self.concurrency} reached")
                 )
         for row in rows + other_rows:
             print("\t".join(str(c) for c in row))
@@ -801,7 +801,9 @@ class JobContext:
             )
         widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
         for r in rows:
-            print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+            print(
+                "  ".join(c.ljust(w) for c, w in zip(r, widths, strict=False)).rstrip()
+            )
 
 
 def build_parser() -> argparse.ArgumentParser:

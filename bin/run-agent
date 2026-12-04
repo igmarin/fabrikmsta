@@ -221,7 +221,7 @@ def _extract_error(
             elif ev.get("type") == "turn.failed" and isinstance(ev.get("error"), dict):
                 msg = ev["error"].get("message") or msg
     if not msg:
-        lines = [l for l in stderr.splitlines() if l.strip()]
+        lines = [ln for ln in stderr.splitlines() if ln.strip()]
         msg = lines[-1] if lines else f"exit {returncode}"
     return msg.strip().splitlines()[0]
 

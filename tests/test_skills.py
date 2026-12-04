@@ -10,7 +10,7 @@ from pathlib import Path
 from tests.helpers import REAL_HUB
 
 sys.path.insert(0, str(REAL_HUB / "bin"))
-import _skills  # noqa: E402
+import _skills
 
 INTRO = "Apply the guidance below where it fits this task. The role instructions and output format above take precedence."
 

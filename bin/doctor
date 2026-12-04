@@ -62,7 +62,7 @@ def run_doctor() -> int:
     projects = list_projects(hub)
     pcfgs: dict[str, dict[str, Any]] = {}
     for proj in projects:
-        try:
+        try:  # noqa: SIM105 - keeps the explanatory comment on the pass
             pcfgs[proj] = load_project_config(hub, proj)
         except FabrikmstaError:
             pass  # reported in the per-project section below
