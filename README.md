@@ -285,6 +285,27 @@ Skills give a role your existing expertise. rs-nightshift's builder, for example
 
 The role's own instructions and output format always win over a skill's (a reviewer still starts with `VERDICT:`). Skip skills on small local models: a 10 to 30 KB skill crowds their context. Only `SKILL.md` is added, not the skill's other files.
 
+### Profiles
+
+Model names change often, so `config.json` has a `profiles` object: each profile is a name for one account, model and optional effort.
+
+```json
+"profiles": {
+  "builder": { "account": "codex-a", "model": "gpt-6.1-terra", "effort": "medium" },
+  "reviewer-cross": { "account": "claude-a", "model": "opus" }
+}
+```
+
+Anywhere a project file takes an engine spec (a role, a reviewer, a `fallback` item) you can write it three ways:
+
+| Form | Example | Result |
+| :--- | :--- | :--- |
+| Profile name | `"build": "builder"` | A copy of the profile |
+| Full spec | `"build": { "account": "codex-a", "model": "gpt-6.1-terra" }` | Used as written. Use it for an account only one project has (a client's own) |
+| Profile plus overrides | `"build": { "profile": "builder", "effort": "low", "skills": ["..."] }` | The profile, with your keys replacing its own |
+
+Change the model in one profile and every project that names it follows. Profiles are expanded each time a project file is loaded, then checked like any other entry: the account must be in the project's `allowed_accounts` and not reserved by `only_projects` for another project. A profile cannot give a project an account the project could not name itself. An unknown profile name stops the load and lists the defined ones. A profile holds only `account`, `model` and `effort` (no `fallback`, no other profile). `fabrikmsta doctor` lists every profile and flags one whose account is not defined.
+
 ### How each provider is called
 
 | Provider | Command | Read-only roles | Write roles |
