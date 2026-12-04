@@ -46,6 +46,14 @@ BASE_ENV = ("PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER")
 # `model-unavailable`, which triggers a fallback to another account.
 ERROR_CLASSES = ("quota", "auth", "model-unavailable")
 
+# Shared with bin/run-agent (which enforces them) and bin/doctor (which checks
+# them ahead of a run), so the two cannot drift.
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Variables that select an account's login folder. A relative one would be
+# resolved inside the job's worktree: a new, logged-out folder, not an error.
+SELECTING_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+GATEWAY_URL_PREFIXES = ("https://", "http://")
+
 # Variables with these prefixes select or authenticate a provider; passed
 # through env_allow they would override the named account.
 PROVIDER_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "CODEX_", "OPENAI_")
