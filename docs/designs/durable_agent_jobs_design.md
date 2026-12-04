@@ -139,8 +139,16 @@ independently. Goals are in build order.
 *   **Q1. Local review quality.** Whether a local model through rapid-mlx is
     good enough to run the review on every PR is unmeasured. It decides the
     token cost of G6.
-*   **Q2. Two Claude accounts on one machine.** Inferred to work with one
-    configuration directory per account; not tested with two calls at once.
+*   **Q2. Two Claude accounts on one machine.** Answered on 2026-12-03:
+    two `claude --print` calls started at the same time, one with
+    `CLAUDE_CONFIG_DIR=~/.claude-personal` and one with `~/.claude-work`,
+    both returned with no error, on two different accounts and
+    organizations. Not tested: long runs side by side, or both accounts
+    near their quota.
+*   **Codex login per folder.** Answered on 2026-12-03: with `CODEX_HOME`
+    set to an empty folder, `codex login status` reports "Not logged in",
+    while the default folder reports a ChatGPT login. So a dedicated
+    `codex_home` (file entry 3) needs its own `codex login` once.
 *   **Q3. Quota signals.** Whether Codex, Claude and pi report "out of quota"
     in a form the runner can tell apart from other failures is unverified.
 *   **Q4. Gateways hide the model.** Through tokengate the runner may not know
@@ -594,7 +602,8 @@ This is the engine test from Alternative A. No design change.
 
 *   **Type / Scope**: Configuration.
 *   **Proposed Changes**: Add `providers.codex.codex_home`, pointing at a
-    dedicated Codex configuration folder with his login.
+    dedicated Codex configuration folder. Run `codex login` once with
+    `CODEX_HOME` set to that folder; it does not inherit the default login.
 
 **Phase 1 test:** `fabrikmsta run --project rs-nightshift --issue 161` ends
 at `ready` with a PR. If this has not happened after 2 days of work, stop and
