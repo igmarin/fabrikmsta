@@ -285,7 +285,12 @@ class TestRunAgent(unittest.TestCase):
         return calls
 
     def _run(
-        self, account: str, stage: str = "spec", model: str = "opus"
+        self,
+        account: str,
+        stage: str = "spec",
+        model: str = "opus",
+        job: str | None = None,
+        worktree: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         prompt_file = self.job_dir / "prompt.md"
         prompt_file.write_text("Test prompt")
@@ -294,7 +299,7 @@ class TestRunAgent(unittest.TestCase):
             "--project",
             "demo",
             "--job",
-            self.job_id,
+            job or self.job_id,
             "--stage",
             stage,
             "--account",
@@ -308,8 +313,31 @@ class TestRunAgent(unittest.TestCase):
             "--output-file",
             str(self.job_dir / f"{stage}.md"),
             "--worktree",
-            str(self.fx.repo),
+            str(worktree or self.fx.repo),
         )
+
+    def test_refuses_a_job_or_worktree_that_does_not_match(self) -> None:
+        # Comment of 2026-12-04 on #15, from the review of #14.
+        calls = self._fake_claude("print(json.dumps({'result': 'x'}))\n")
+        for job in ("999-missing", "../../other"):
+            with self.subTest(job=job):
+                res = self._run("claude-a", job=job)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertIn("no job", res.stderr)
+                self.assertIn("'demo'", res.stderr)
+        res = self._run("claude-a", worktree=self.fx.tmp)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("is not the worktree of job", res.stderr)
+        self.assertFalse(calls.exists())
+
+        # Once the job has its worktree, the project repo is refused too.
+        Path(json.loads((self.job_dir / "job.json").read_text())["worktree"]).mkdir(
+            parents=True
+        )
+        res = self._run("claude-a")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("is not the worktree of job", res.stderr)
+        self.assertFalse(calls.exists())
 
     def test_exit_code_follows_error_class(self) -> None:
         # AC-4, and AC-5 for the failing case.
