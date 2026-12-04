@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -13,7 +15,13 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _accounts import profile_problem
+from _accounts import (
+    EFFORTS,
+    GATEWAY_URL_PREFIXES,
+    SELECTING_VARS,
+    _account_entries,
+    profile_problem,
+)
 from _common import (
     FabrikmstaError,
     checks_script,
@@ -21,6 +29,7 @@ from _common import (
     list_projects,
     load_global_config,
     load_project_config,
+    project_state_dir,
 )
 from _skills import missing_skills
 
@@ -53,6 +62,11 @@ def profile_checks(gcfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
             rows.append((label, False, f"{problem}; fix it in config.json profiles"))
             continue
         detail = f"{profile['account']} {profile['model']} {profile.get('effort', '-')}"
+        if "effort" in profile and profile["effort"] not in EFFORTS:
+            rows.append(
+                (label, False, f"{detail}: {_effort_problem(profile['effort'])}")
+            )
+            continue
         if profile["account"] not in accounts:
             rows.append(
                 (
@@ -65,6 +79,234 @@ def profile_checks(gcfg: dict[str, Any]) -> list[tuple[str, bool, str]]:
         else:
             rows.append((label, True, detail))
     return rows
+
+
+# Shown instead of the name when a "variable name" in config is not one: a key
+# pasted there by mistake must never reach the terminal.
+_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+Row = tuple[str, str, str]  # (level: ok | warn | fail, label, detail)
+
+
+def _short(value: Any) -> str:
+    text = repr(value)
+    return text if len(text) <= 30 else text[:27] + "..."
+
+
+def _effort_problem(effort: Any) -> str:
+    return (
+        f"effort {_short(effort)} is not one of {', '.join(EFFORTS)}; "
+        "fix the spelling (run-agent refuses it when the role runs)"
+    )
+
+
+def effort_rows(project: str, pcfg: dict[str, Any]) -> list[Row]:
+    """A fail row per role, reviewer, routing entry or fallback (profiles already
+    expanded) whose `effort` is not one run-agent accepts."""
+    entries, _ = _account_entries(pcfg)  # shape problems are validate_project's
+    return [
+        ("fail", f"proj:{project}", f"{path}: {_effort_problem(entry['effort'])}")
+        for path, entry in entries
+        if "effort" in entry and entry["effort"] not in EFFORTS
+    ]
+
+
+def _folder_problem(value: Any, where: str, fix: str) -> str | None:
+    """Why the login folder `value` cannot be used, or None. `~` is expanded
+    first, as run-agent does; a relative path would land in the job's worktree."""
+    if not isinstance(value, str) or not value:
+        return f"{where} must be a path string, got {_short(value)}; {fix}"
+    path = os.path.expanduser(value)
+    if not os.path.isabs(path):
+        return f"{where} {path} is not an absolute path; {fix}"
+    if not Path(path).is_dir():
+        return f"{where} {path} does not exist; {fix}"
+    return None
+
+
+def _gateway_problems(account: dict[str, Any], name: str) -> list[str]:
+    """The rules run-agent enforces for a claude-compatible account. The URL is
+    never echoed: a gateway address can carry credentials."""
+    problems = []
+    base = account.get("base_url")
+    if not isinstance(base, str) or not base.startswith(GATEWAY_URL_PREFIXES):
+        problems.append(
+            f"base_url is missing or not an http(s) URL; set accounts.{name}.base_url "
+            "in config.json"
+        )
+    secrets = account.get("secrets", [])
+    if not isinstance(secrets, list) or len(secrets) != 1:
+        problems.append(
+            f"secrets must name exactly one variable, the gateway key; fix "
+            f"accounts.{name}.secrets in config.json"
+        )
+    return problems
+
+
+def account_rows(gcfg: dict[str, Any], pcfgs: dict[str, dict[str, Any]]) -> list[Row]:
+    """One group of rows per account that a loaded project uses: login folders,
+    gateway settings and secret variables, by name only. Local checks only."""
+    used: dict[str, set[str]] = {}
+    for proj, pcfg in pcfgs.items():
+        for _, entry in _account_entries(pcfg)[0]:
+            if isinstance(entry.get("account"), str):
+                used.setdefault(entry["account"], set()).add(proj)
+    accounts = gcfg.get("accounts")
+    if not isinstance(accounts, dict):
+        accounts = {}
+    codex = gcfg.get("providers", {}) if isinstance(gcfg.get("providers"), dict) else {}
+    codex = codex.get("codex", {}) if isinstance(codex.get("codex"), dict) else {}
+    rows: list[Row] = []
+    for name in sorted(used):
+        label, account = f"acct:{name}", accounts.get(name)
+        if not isinstance(account, dict):
+            rows.append(("fail", label, "is not a JSON object in config.json accounts"))
+            continue
+        found: list[Row] = []
+        env = account.get("env", {})
+        env = env if isinstance(env, dict) else {}
+        for var in SELECTING_VARS:
+            if var in env:
+                problem = _folder_problem(
+                    env[var],
+                    f"{var}",
+                    f"create it, or fix accounts.{name}.env in config.json",
+                )
+                if problem:
+                    found.append(("fail", label, problem))
+        if account.get("provider") == "codex" and "CODEX_HOME" not in env:
+            home = codex.get("codex_home")
+            if not home:
+                found.append(
+                    (
+                        "warn",
+                        label,
+                        "has no CODEX_HOME and providers.codex.codex_home is unset: it "
+                        "runs on your personal ~/.codex; set CODEX_HOME in the account's "
+                        "env or providers.codex.codex_home in config.json",
+                    )
+                )
+            else:
+                problem = _folder_problem(
+                    home,
+                    "providers.codex.codex_home",
+                    "create it, or fix config.json providers.codex.codex_home",
+                )
+                if problem:
+                    found.append(("fail", label, problem))
+        if account.get("provider") == "claude-compatible":
+            found += [("fail", label, p) for p in _gateway_problems(account, name)]
+        secrets = account.get("secrets", [])
+        if isinstance(secrets, list):
+            for i, var in enumerate(secrets):
+                if not isinstance(var, str) or not _VAR_NAME.fullmatch(var):
+                    found.append(
+                        (
+                            "fail",
+                            label,
+                            f"secrets[{i}] is not a variable name (not shown); list the "
+                            "name of the variable, never its value",
+                        )
+                    )
+                elif not os.environ.get(var):
+                    found.append(
+                        (
+                            "fail",
+                            label,
+                            f"secret variable {var} is not set in the shell; export it "
+                            "before running",
+                        )
+                    )
+        else:
+            found.append(
+                (
+                    "fail",
+                    label,
+                    f"secrets must be a JSON list of variable names, "
+                    f"fix accounts.{name}.secrets in config.json",
+                )
+            )
+        rows += found or [
+            (
+                "ok",
+                label,
+                f"{account.get('provider', '?')}; login folders and secret variables "
+                f"ok; used by {', '.join(sorted(used[name]))}",
+            )
+        ]
+    return rows
+
+
+def record_rows(hub: Path, project: str, pcfg: dict[str, Any]) -> list[Row]:
+    """Local check of the project's records repository against `records_remote`.
+
+    Only `git remote get-url` runs, in state/<project>/: the remote is never
+    contacted, so a remote that is down, private or wrong is not found here.
+    """
+    label, remote = f"proj:{project}", pcfg.get("records_remote")
+    if not isinstance(remote, str):
+        return [
+            ("fail", label, f"records_remote must be a string, got {_short(remote)}")
+        ]
+    if remote == "":
+        return [
+            (
+                "warn",
+                label,
+                "records_remote is empty: job records stay on this machine; set it "
+                "to a private git remote in the project file to keep a copy",
+            )
+        ]
+    if remote != remote.strip() or remote.startswith("-"):
+        return [
+            (
+                "fail",
+                label,
+                "records_remote is not a usable git address (blank around it, or "
+                "starts with '-'); fix it in the project file",
+            )
+        ]
+    repo = project_state_dir(hub, project)
+    if not (repo / ".git").exists():
+        return [
+            (
+                "ok",
+                label,
+                "records repository not created yet; the first stage commit creates "
+                "it with origin set to records_remote",
+            )
+        ]
+    try:
+        res = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [("fail", label, f"could not run git in {repo}: {type(exc).__name__}")]
+    if res.returncode != 0:
+        return [
+            (
+                "fail",
+                label,
+                f"records_remote is set but {repo} has no origin remote; the next "
+                "stage commit adds it, or run: git remote add origin <records_remote> there",
+            )
+        ]
+    if res.stdout.strip() != remote:
+        return [
+            (
+                "warn",
+                label,
+                f"origin of {repo} differs from records_remote; the next stage commit "
+                "resets it to records_remote",
+            )
+        ]
+    return [
+        ("ok", label, "origin matches records_remote (the remote is not contacted)")
+    ]
 
 
 def used_providers(pcfgs: list[dict[str, Any]], accounts: dict[str, Any]) -> set[str]:
@@ -88,9 +330,44 @@ def used_providers(pcfgs: list[dict[str, Any]], accounts: dict[str, Any]) -> set
     return found
 
 
+def _config_problem(gcfg: Any) -> str | None:
+    """Why config.json cannot be checked at all (wrong JSON types where doctor
+    reads it), or None. Reported as one fail line instead of a traceback."""
+    if not isinstance(gcfg, dict):
+        return f"must be a JSON object, got {_short(gcfg)}"
+    if not isinstance(gcfg.get("accounts", {}), dict):
+        return f'"accounts" must be a JSON object, got {_short(gcfg["accounts"])}'
+    for name, account in gcfg.get("accounts", {}).items():
+        if not isinstance(account, dict):  # _accounts.resolve would crash on it
+            return f'account "{name}" must be a JSON object, got {_short(account)}'
+    providers = gcfg.get("providers")
+    if not isinstance(providers, dict):
+        return f'"providers" must be a JSON object, got {_short(providers)}'
+    for name in ("claude", "codex"):
+        entry = providers.get(name)
+        cmd = entry.get("cmd") if isinstance(entry, dict) else None
+        if not isinstance(cmd, str) or not cmd:
+            return f'"providers.{name}.cmd" must name the command, e.g. "{name}"'
+    mlx = providers.get("rapid-mlx")
+    ports = mlx.get("candidate_ports", []) if isinstance(mlx, dict) else []
+    if not isinstance(ports, list) or not all(
+        isinstance(p, int) and not isinstance(p, bool) for p in ports
+    ):
+        return '"providers.rapid-mlx.candidate_ports" must be a list of port numbers'
+    return None
+
+
 def run_doctor() -> int:
     hub = hub_root()
-    gcfg = load_global_config(hub)
+    try:
+        gcfg = load_global_config(hub)
+    except FabrikmstaError as exc:
+        print(f"[fail]  {'config.json':14} {exc}")
+        return 2
+    problem = _config_problem(gcfg)
+    if problem:
+        print(f"[fail]  {'config.json':14} {problem}; fix config.json and run again")
+        return 2
     ok_all = True
 
     projects = list_projects(hub)
@@ -161,11 +438,16 @@ def run_doctor() -> int:
 
     checks += profile_checks(gcfg)
 
-    for label, ok, detail in checks:
-        tag = "[ok]" if ok else "[fail]"
-        print(f"{tag:7} {label:14} {detail}")
-        if not ok:
+    def emit(level: str, label: str, detail: str) -> None:
+        nonlocal ok_all
+        print(f"{'[' + level + ']':7} {label:14} {detail}")
+        if level == "fail":
             ok_all = False
+
+    for label, ok, detail in checks:
+        emit("ok" if ok else "fail", label, detail)
+    for row in account_rows(gcfg, pcfgs):
+        emit(*row)
 
     if not projects:
         print(
@@ -182,8 +464,9 @@ def run_doctor() -> int:
             if not status:
                 ok_all = False
             for path in missing_skills(pcfg, hub):
-                print(f"[fail]  {('proj:' + proj):14} skill not found: {path}")
-                ok_all = False
+                emit("fail", f"proj:{proj}", f"skill not found: {path}")
+            for row in (*effort_rows(proj, pcfg), *record_rows(hub, proj, pcfg)):
+                emit(*row)
         except FabrikmstaError as exc:
             print(f"[fail]  {('proj:' + proj):14} {exc}")
             ok_all = False
