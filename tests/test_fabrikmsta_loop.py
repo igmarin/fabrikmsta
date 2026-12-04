@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import unittest
 from pathlib import Path
@@ -628,6 +629,57 @@ sys.exit(1)
         ]
         paused = [e for e in events if e["event"] == "paused"]
         self.assertEqual(paused[0]["left_untracked"], ["scratch.log"])
+
+    def test_killed_provider_pauses_as_interrupted(self) -> None:
+        self._run_until_paused("kill-self")
+        self._assert_paused_with_wip("interrupted")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual([a["outcome"] for a in build], ["interrupted"])
+
+    def _kill_driver_mid_build(self) -> None:
+        self._builder_fails_once("kill-driver")
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", "--issue", "31")
+        self.assertLess(res.returncode, 0, res.stderr + res.stdout)  # killed
+        self.assertEqual(self._job()["stage"], "build")
+        self.assertTrue((self._job_dir() / "running.json").exists())
+
+    def test_killed_driver_is_paused_by_the_next_run(self) -> None:
+        # Owner decision O3: detected on the next run, without a provider call.
+        self._kill_driver_mid_build()
+        before = len(self._calls())
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(len(self._calls()), before)
+        self._assert_paused_with_wip("interrupted")
+        self.assertFalse((self._job_dir() / "running.json").exists())
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual(
+            [(a["account"], a["outcome"]) for a in build], [("codex-a", "interrupted")]
+        )
+
+    def test_status_pauses_a_dead_worker_but_not_a_live_one(self) -> None:
+        self._kill_driver_mid_build()
+        running = self._job_dir() / "running.json"
+        record = json.loads(running.read_text())
+        # A live process whose command line names fabrikmsta stands in for a worker.
+        live = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)", "fabrikmsta"]
+        )
+        self.addCleanup(live.wait)
+        self.addCleanup(live.kill)
+        running.write_text(json.dumps({**record, "pid": live.pid}))
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job()["stage"], "build")
+        self.assertTrue(running.exists())
+
+        live.kill()
+        live.wait()
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._assert_paused_with_wip("interrupted")
+        self.assertIn("demo: records not pushed: records_remote is empty", res.stdout)
 
     def test_paused_review_resumes_one_reviewer_on_a_named_account(self) -> None:
         # Comment of 2026-12-04: --account on a paused review needs --reviewer.

@@ -187,6 +187,67 @@ def _pause(
     (_commit_locked if locked else _commit_stage)(hub, project, job_id, message)
 
 
+def _detect_interrupted(hub: Path, project: str) -> None:
+    """Pause each job whose recorded worker died mid-stage (owner decision O3 on #15).
+
+    A live worker is left alone. A dead worker's stage that had already ended,
+    or that cannot pause, only loses its stale running.json.
+    """
+    root = jobs_dir(hub, project)
+    if not root.is_dir():
+        return
+    for job_dir in sorted(root.iterdir()):
+        rf = job_dir / "running.json"
+        if not rf.exists() or not (job_dir / "job.json").exists():
+            continue
+        # Locked and read again, so two `status` calls cannot both save the same work.
+        with _records_lock(hub, project):
+            try:
+                running = json.loads(rf.read_text())
+            except FileNotFoundError:
+                continue  # its worker finished the stage meanwhile
+            except (OSError, json.JSONDecodeError):
+                running = {}
+            pid = running.get("pid")
+            if isinstance(pid, int) and _board.is_alive(pid):
+                continue
+            job = load_json(job_dir / "job.json")
+            if job["stage"] not in PAUSABLE or (job["stage"], job["round"]) != (
+                running.get("stage"),
+                running.get("round"),
+            ):
+                rf.unlink(missing_ok=True)
+                continue
+            engine = running.get("engine") or {}
+            entry = {
+                "role": job["stage"],
+                "account": engine.get("account"),
+                "provider": engine.get("provider"),
+                "model": engine.get("model"),
+                "reported_model": None,
+                "start": running.get("started"),
+                "end": utc_now(),
+                "outcome": "interrupted",
+                "error_class": None,
+            }
+            try:
+                _py_bin(hub, "job", "attempt", "--project", project, job["id"],
+                        json.dumps(entry))  # fmt: skip
+                _pause(
+                    hub, project, job["id"], "interrupted",
+                    f"worker {pid} is gone", locked=True,
+                )  # fmt: skip
+            except FabrikmstaError as exc:
+                print(
+                    f"[{project}/{job['id']}] {job['stage']} was interrupted but could "
+                    f"not pause ({exc}); fix that, then run `fabrikmsta status` again",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            rf.unlink(missing_ok=True)
+
+
 def _record_attempt(
     hub: Path,
     project: str,
@@ -426,6 +487,7 @@ def drive_job(
             started=utc_now(),
             engine=None,
         )
+        keep_running = False
         try:
             if stage == "needs-info":
                 _py_bin(hub, "job", "advance", "--project", project, job_id, "intake")
@@ -527,6 +589,10 @@ def drive_job(
                         "needs-human" if job["round"] >= job["round_limit"] else "build"
                     )
                     _py_bin(hub, "job", "advance", "--project", project, job_id, nxt)
+                elif res.returncode < 0:
+                    raise Paused(
+                        "interrupted", f"gate killed by signal {-res.returncode}"
+                    )
                 else:
                     raise FabrikmstaError(
                         res.stderr.strip() or f"gate error ({res.returncode})"
@@ -634,6 +700,8 @@ def drive_job(
                     "once the account can work"
                 )
             elif not isinstance(exc, Exception):
+                # Ctrl-C or exit: keep running.json so the next run or status pauses the stage.
+                keep_running = True
                 raise
             _log_event(
                 hub,
@@ -648,7 +716,8 @@ def drive_job(
             )
             raise exc
         finally:
-            (job_dir / "running.json").unlink(missing_ok=True)
+            if not keep_running:
+                (job_dir / "running.json").unlink(missing_ok=True)
         nxt = load_json(job_dir / "job.json")["stage"]
         _commit_stage(
             hub, project, job_id, f"{job_id} {stage} r{job['round']} -> {nxt}"
@@ -659,6 +728,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
     pcfg = load_project_config(hub, project)
     concurrency = int(pcfg["concurrency"])
     touched: list[str] = []
+    _detect_interrupted(hub, project)
 
     if issue is not None:
         q = _py_bin(hub, "job", "queue", "--project", project).stdout
@@ -790,6 +860,7 @@ def cmd_resume(
         )
     pcfg = load_project_config(hub, project)
     gcfg = load_global_config(hub)
+    _detect_interrupted(hub, project)
     job_file = jobs_dir(hub, project) / job_id / "job.json"
     if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id) or not job_file.exists():
         raise FabrikmstaError(
@@ -946,6 +1017,12 @@ def cmd_status(hub: Path, project: str | None) -> int:
         return 0
     for p in targets:
         print(f"=== {p} ===")
+        try:
+            _detect_interrupted(hub, p)
+        except FabrikmstaError as exc:
+            print(
+                f"{p}: could not check for interrupted stages: {exc}", file=sys.stderr
+            )
         res = _py_bin(hub, "job", "summary", "--project", p, check=False)
         print(res.stdout.strip() or res.stderr.strip())
     for p in targets:
