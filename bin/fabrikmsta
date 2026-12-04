@@ -5,18 +5,26 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
+import fcntl
 import http.server
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _board
+import _record
+from _accounts import resolve as resolve_account
 from _common import (
     FabrikmstaError,
     first_line,
@@ -33,7 +41,27 @@ from _common import (
 )
 from _skills import attempt_skills, load_skill, skills_block
 
-TERMINAL_OR_WAIT = {"merged", "rejected", "needs-info", "needs-human", "ready"}
+TERMINAL_OR_WAIT = {
+    "merged",
+    "rejected",
+    "needs-info",
+    "needs-human",
+    "ready",
+    "paused",
+}
+# Stages `bin/job` lets pause; elsewhere quota or a kill fails the stage as before.
+PAUSABLE = {"build", "gate", "review"}
+EXIT_OUTCOMES = {0: "ok", 3: "quota", 4: "model-unavailable"}
+# Attempt outcome -> stop reason; anything else (model-unavailable last, other) is "error".
+STOP_REASON = {"quota": "quota-paused", "interrupted": "interrupted", "auth": "auth"}
+
+
+class Paused(FabrikmstaError):
+    """A stage stopped without a result (quota, or a killed process): the job pauses."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
 
 
 def _py_bin(
@@ -59,6 +87,10 @@ def _log_event(hub: Path, project: str, event: dict[str, Any]) -> None:
         f.write(json.dumps(event) + "\n")
 
 
+# Parallel reviewers update one running.json; this keeps their read-modify-writes apart.
+_RUNNING_LOCK = threading.Lock()
+
+
 def _write_running(job_dir: Path, **fields: Any) -> None:
     """Write running.json atomically: the board's proof that a worker is alive in this stage."""
     tmp = job_dir / "running.json.tmp"
@@ -69,19 +101,328 @@ def _write_running(job_dir: Path, **fields: Any) -> None:
 def _update_running_engine(
     job_dir: Path, spec: dict[str, Any], gcfg: dict[str, Any]
 ) -> None:
-    path = job_dir / "running.json"
-    try:
-        fields = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return
     account = gcfg.get("accounts", {}).get(spec["account"], {})
-    fields["engine"] = {
+    engine = {
         "account": spec["account"],
         "provider": account.get("provider"),
         "model": spec["model"],
         "effort": spec.get("effort"),
     }
-    _write_running(job_dir, **fields)
+    _edit_running(job_dir, lambda fields: fields.update(engine=engine))
+
+
+def _edit_running(job_dir: Path, change: Any) -> None:
+    """Apply `change(fields)` to running.json, if it exists, under _RUNNING_LOCK."""
+    with _RUNNING_LOCK:
+        try:
+            fields = json.loads((job_dir / "running.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            return
+        change(fields)
+        _write_running(job_dir, **fields)
+
+
+def _set_agent_group(job_dir: Path, pgid: int, add: bool) -> None:
+    """Record or drop a run-agent process group in running.json (`agent_groups`)."""
+
+    def change(fields: dict[str, Any]) -> None:
+        groups = [g for g in fields.get("agent_groups", []) if g != pgid]
+        fields["agent_groups"] = [*groups, pgid] if add else groups
+
+    _edit_running(job_dir, change)
+
+
+def _group_alive(pgid: int, job_id: str) -> bool:
+    """True if process group `pgid` still has a process whose command line names `job_id`.
+
+    The job id check guards against a recycled group id: run-agent's command line
+    holds `--job <id>` and the provider's holds the job's worktree or folder path,
+    so an unrelated group that reuses the number does not block the job.
+    """
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # exists, owned by someone else; the command-line check decides
+    except OSError:
+        return False
+    res = subprocess.run(
+        ["ps", "-A", "-o", "pgid=,command="], capture_output=True, text=True
+    )
+    for line in res.stdout.splitlines():
+        group, _, command = line.strip().partition(" ")
+        if group == str(pgid) and job_id in command and "<defunct>" not in command:
+            return True
+    return False
+
+
+def _run_agent_process(
+    hub: Path, job_dir: Path, args: list[str]
+) -> subprocess.CompletedProcess[str]:
+    """Run bin/run-agent in its own process group, recorded in running.json while it runs.
+
+    If the driver dies, the group stays recorded, so detection can see that the
+    provider outlived it. Ctrl-C in the driver is passed on to the group, which is
+    no longer in the terminal's foreground group.
+    """
+    cmd = [sys.executable, str(hub / "bin" / "run-agent"), *args]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    _set_agent_group(job_dir, proc.pid, add=True)
+    try:
+        out, err = proc.communicate()
+    except KeyboardInterrupt:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGINT)
+        raise  # the group stays recorded: the next run or status waits for it
+    _set_agent_group(job_dir, proc.pid, add=False)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+@contextlib.contextmanager
+def _records_lock(hub: Path, project: str) -> Iterator[None]:
+    """One records commit or pause at a time per project, across threads and processes."""
+    sdir = project_state_dir(hub, project)
+    sdir.mkdir(parents=True, exist_ok=True)
+    # A separate open file per caller, so threads of one process exclude each other too.
+    with open(sdir / ".lock", "w") as f:  # `.lock` is in the records .gitignore
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _commit_locked(hub: Path, project: str, job_id: str, message: str) -> None:
+    pcfg = load_project_config(hub, project)
+    _record.ensure_records_repo(hub, project, pcfg["records_remote"])
+    res = _record.commit_stage(hub, project, job_id, message)
+    if res["pushed"] is False:
+        print(
+            f"[{project}/{job_id}] records not pushed ({res['push_error']}); "
+            "the next stage end tries again, and `fabrikmsta status` lists them",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _commit_stage(hub: Path, project: str, job_id: str, message: str) -> None:
+    with _records_lock(hub, project):
+        _commit_locked(hub, project, job_id, message)
+
+
+def _pause(
+    hub: Path, project: str, job_id: str, reason: str, detail: str, locked: bool = False
+) -> None:
+    """Save the worktree to a wip branch with a handoff, then pause the job and commit."""
+    job_dir = jobs_dir(hub, project) / job_id
+    job = load_json(job_dir / "job.json")
+    n = len(list(job_dir.glob("handoff-*.md"))) + 1
+    saved = _record.save_wip(job, n)
+    tag = f"[{project}/{job_id}] {job['stage']}"
+    print(
+        f"{tag}: {reason} ({detail}); work saved on {saved['branch']}, "
+        f"see {saved['handoff']}. Continue with: fabrikmsta resume {project}/{job_id}",
+        file=sys.stderr,
+        flush=True,
+    )
+    if saved["pushed"] is False:
+        print(
+            f"{tag}: {saved['branch']} not pushed ({saved['push_error']}); "
+            "it is kept in the local repository",
+            file=sys.stderr,
+            flush=True,
+        )
+    if saved["left_untracked"]:
+        print(
+            f"{tag}: worktree not clean, kept ignored files that are not on "
+            f"{saved['branch']}: {', '.join(saved['left_untracked'])}",
+            file=sys.stderr,
+            flush=True,
+        )
+    _log_event(
+        hub,
+        project,
+        {
+            "job": job_id,
+            "stage": job["stage"],
+            "round": job["round"],
+            "event": "paused",
+            "reason": reason,
+            "wip": saved["branch"],
+            "left_untracked": saved["left_untracked"],
+        },
+    )
+    _py_bin(
+        hub, "job", "pause", "--project", project, job_id, reason,
+        "--handoff", saved["handoff"].name,
+    )  # fmt: skip
+    message = f"{job_id} {job['stage']} r{job['round']} -> paused"
+    (_commit_locked if locked else _commit_stage)(hub, project, job_id, message)
+
+
+def _detect_interrupted(hub: Path, project: str) -> set[str]:
+    """Pause each job whose recorded worker died mid-stage (owner decision O3 on #15).
+
+    A live worker is left alone. A dead driver whose agent process group still
+    runs is left alone too; those job ids are returned so `run` does not drive
+    them. A dead worker's stage that had already ended, or that cannot pause,
+    only loses its stale running.json.
+    """
+    held: set[str] = set()
+    root = jobs_dir(hub, project)
+    if not root.is_dir():
+        return held
+    for job_dir in sorted(root.iterdir()):
+        rf = job_dir / "running.json"
+        if not rf.exists() or not (job_dir / "job.json").exists():
+            continue
+        # Locked and read again, so two `status` calls cannot both save the same work.
+        with _records_lock(hub, project):
+            try:
+                running = json.loads(rf.read_text())
+            except FileNotFoundError:
+                continue  # its worker finished the stage meanwhile
+            except (OSError, json.JSONDecodeError):
+                running = None
+            if not isinstance(running, dict):
+                print(
+                    f"[{project}/{job_dir.name}] running.json is unreadable; its stage "
+                    "will be run again from the start instead of paused",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                running = {}
+            pid = running.get("pid")
+            if isinstance(pid, int) and _board.is_alive(pid):
+                continue
+            groups = running.get("agent_groups") or []
+            alive = [
+                g
+                for g in groups
+                if isinstance(g, int) and _group_alive(g, job_dir.name)
+            ]
+            if alive:
+                # The provider outlived its driver and may still write: never reset under it.
+                print(
+                    f"[{project}/{job_dir.name}] {running.get('stage')}: its driver "
+                    f"(pid {pid}) is gone, but agent process group "
+                    f"{', '.join(map(str, alive))} is still running, so the job is left "
+                    "alone. Wait for it to end, or stop it with "
+                    + " and ".join(f"`kill -TERM -{g}`" for g in alive)
+                    + ", then run `fabrikmsta status` again.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                held.add(job_dir.name)
+                continue
+            job = load_json(job_dir / "job.json")
+            stage_round = (job.get("stage"), job.get("round"))
+            if stage_round[0] not in PAUSABLE or stage_round != (
+                running.get("stage"),
+                running.get("round"),
+            ):
+                rf.unlink(missing_ok=True)
+                continue
+            engine = running.get("engine") or {}
+            entry = {
+                "role": job["stage"],
+                "account": engine.get("account"),
+                "provider": engine.get("provider"),
+                "model": engine.get("model"),
+                "reported_model": None,
+                "start": running.get("started"),
+                "end": utc_now(),
+                "outcome": "interrupted",
+                "error_class": None,
+            }
+            last = (job.get("attempts") or [{}])[-1]
+            # A retry after a failed pause must not record the same attempt twice.
+            seen = all(last.get(k) == entry[k] for k in ("role", "start", "outcome"))
+            try:
+                if not seen:
+                    _py_bin(hub, "job", "attempt", "--project", project, job["id"],
+                            json.dumps(entry))  # fmt: skip
+                _pause(
+                    hub, project, job["id"], "interrupted",
+                    f"worker {pid} is gone", locked=True,
+                )  # fmt: skip
+            except FabrikmstaError as exc:
+                print(
+                    f"[{project}/{job['id']}] {job['stage']} was interrupted but could "
+                    f"not pause ({exc}); fix that, then run `fabrikmsta status` again",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            rf.unlink(missing_ok=True)
+    return held
+
+
+def _record_attempt(
+    hub: Path,
+    project: str,
+    job: dict[str, Any],
+    stage: str,
+    spec: dict[str, Any],
+    gcfg: dict[str, Any],
+    code: int,
+    start: str,
+    t0: float,
+) -> str:
+    """Append one `attempts` entry through bin/job; return its outcome."""
+    tel_path = (
+        jobs_dir(hub, project) / job["id"] / "logs" / f"{stage}-r{job['round']}.json"
+    )
+    tel: dict[str, Any] = {}
+    try:
+        if tel_path.stat().st_mtime >= int(t0):  # this call's, not an earlier one's
+            tel = json.loads(tel_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        pass
+    if code == 0:
+        outcome = "ok"
+    elif code < 0 or (tel.get("exit_code") or 0) < 0:
+        outcome = "interrupted"  # run-agent or the provider was killed by a signal
+    else:
+        outcome = EXIT_OUTCOMES.get(code) or tel.get("error_class") or "other"
+    account = gcfg.get("accounts", {}).get(spec["account"], {})
+    entry = {
+        "role": stage,
+        "account": spec["account"],
+        "provider": tel.get("provider") or account.get("provider"),
+        "model": spec["model"],
+        "reported_model": tel.get("reported_model"),
+        "start": start,
+        "end": utc_now(),
+        "outcome": outcome,
+        "error_class": tel.get("error_class"),
+    }
+    _py_bin(hub, "job", "attempt", "--project", project, job["id"], json.dumps(entry))
+    return outcome
+
+
+def _role_spec(
+    spec: dict[str, Any],
+    override: dict[str, Any] | None,
+    stage: str,
+    job: dict[str, Any],
+    reviewer: str | None = None,
+) -> dict[str, Any]:
+    """`resume --account` applies to the resumed stage only, and replaces its fallbacks."""
+    if override and (override["stage"], override["round"], override["reviewer"]) == (
+        stage,
+        job["round"],
+        reviewer,
+    ):
+        return {
+            **{k: v for k, v in spec.items() if k != "fallback"},
+            "account": override["account"],
+        }
+    return spec
 
 
 def _render_prompt(
@@ -134,8 +475,12 @@ def _run_role(
     worktree: Path,
 ) -> None:
     """Run a role on its account; try the next `fallback` entry only when run-agent
-    exits 4 (model unavailable). Any other failure, quota included, raises."""
+    exits 4 (model unavailable). Every failed run raises Paused with its stop
+    reason (quota-paused, interrupted, auth or error); the caller pauses or fails
+    the stage. Every call appends one `attempts` entry."""
     job_dir = jobs_dir(hub, project) / job["id"]
+    # An earlier round's or attempt's file must not pass for this run (build.md, decision.md).
+    output_file.unlink(missing_ok=True)
     prompt_file = job_dir / "logs" / f"{stage}-r{job['round']}.prompt.md"
     stage_vars = _stage_vars(job, pcfg, job_dir, output_file)
     gcfg = load_global_config(hub)
@@ -161,6 +506,14 @@ def _run_role(
             prompt_file,
             attempt_skills(spec, role_spec),
         )
+        if job.get("handoff"):
+            with prompt_file.open("a") as f:
+                f.write(
+                    "\n\n## Handoff from an interrupted attempt\n\n"
+                    "An earlier attempt at this stage stopped without a result. Read "
+                    f"`{job_dir / job['handoff']}` first: it says what that attempt "
+                    "changed and names the wip branch that holds its unfinished work.\n"
+                )
         args = [
             "--project",
             project,
@@ -185,12 +538,22 @@ def _run_role(
         ]
         if spec.get("effort"):
             args += ["--effort", spec["effort"]]
-        res = _py_bin(hub, "run-agent", *args, check=False)
+        start, t0 = utc_now(), time.time()
+        res = _run_agent_process(hub, job_dir, args)
+        outcome = _record_attempt(
+            hub, project, job, stage, spec, gcfg, res.returncode, start, t0
+        )
         if res.returncode == 0:
             return
         detail = (res.stderr or res.stdout).strip()
         if res.returncode != 4 or i == len(attempts) - 1:
-            raise FabrikmstaError(f"run-agent failed (exit {res.returncode}): {detail}")
+            output_file.unlink(missing_ok=True)
+            # #12: auth and every other failure stop for the owner; no automatic retry.
+            reason = STOP_REASON.get(outcome, "error")
+            raise Paused(
+                reason,
+                f"run-agent failed (exit {res.returncode}, {outcome}): {detail}",
+            )
         nxt = attempts[i + 1]
         print(
             f"[{project}/{job['id']}] {stage}: {spec['account']}:{spec['model']} "
@@ -203,8 +566,13 @@ def _run_role(
         output_file.unlink(missing_ok=True)
 
 
-def drive_job(hub: Path, project: str, job_id: str) -> str:
-    """Advance a single job until it hits ready, needs-human, needs-info, merged, or rejected."""
+def drive_job(
+    hub: Path, project: str, job_id: str, override: dict[str, Any] | None = None
+) -> str:
+    """Advance a single job until it hits a waiting or terminal stage; return it.
+
+    `override` comes from `resume --account` and changes one stage's account.
+    """
     pcfg = load_project_config(hub, project)
     roles = pcfg["roles"]
     repo = Path(pcfg["repo_path"])
@@ -236,6 +604,7 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
             started=utc_now(),
             engine=None,
         )
+        keep_running = False
         try:
             if stage == "needs-info":
                 _py_bin(hub, "job", "advance", "--project", project, job_id, "intake")
@@ -303,7 +672,7 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
                     job,
                     "build",
                     "builder.md",
-                    roles["build"],
+                    _role_spec(roles["build"], override, "build", job),
                     "workspace-write",
                     out,
                     Path(job["worktree"]),
@@ -337,9 +706,13 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
                         "needs-human" if job["round"] >= job["round_limit"] else "build"
                     )
                     _py_bin(hub, "job", "advance", "--project", project, job_id, nxt)
+                elif res.returncode < 0:
+                    raise Paused(
+                        "interrupted", f"gate killed by signal {-res.returncode}"
+                    )
                 else:
-                    raise FabrikmstaError(
-                        res.stderr.strip() or f"gate error ({res.returncode})"
+                    raise Paused(
+                        "error", res.stderr.strip() or f"gate error ({res.returncode})"
                     )
 
             elif stage == "review":
@@ -365,7 +738,7 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
                                 job,
                                 f"review-{r}",
                                 f"reviewer-{r}.md",
-                                spec,
+                                _role_spec(spec, override, "review", job, r),
                                 "read-only",
                                 rd / f"review-{r}.md",
                                 Path(job["worktree"]),
@@ -431,7 +804,22 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
 
             else:
                 raise FabrikmstaError(f"{job_id}: unhandled stage {stage}")
-        except Exception as exc:
+        except BaseException as exc:
+            if isinstance(exc, Paused) and stage in PAUSABLE:
+                try:
+                    _pause(hub, project, job_id, exc.reason, str(exc))
+                    continue
+                except FabrikmstaError as perr:
+                    exc = FabrikmstaError(f"{exc}; could not pause: {perr}")
+            elif isinstance(exc, Paused):
+                exc = FabrikmstaError(
+                    f"{exc}; {stage} cannot pause, so the stage failed: run it again "
+                    "once its cause is fixed"
+                )
+            elif not isinstance(exc, Exception):
+                # Ctrl-C or exit: keep running.json so the next run or status pauses the stage.
+                keep_running = True
+                raise
             _log_event(
                 hub,
                 project,
@@ -443,15 +831,21 @@ def drive_job(hub: Path, project: str, job_id: str) -> str:
                     "detail": str(exc),
                 },
             )
-            raise
+            raise exc
         finally:
-            (job_dir / "running.json").unlink(missing_ok=True)
+            if not keep_running:
+                (job_dir / "running.json").unlink(missing_ok=True)
+        nxt = load_json(job_dir / "job.json")["stage"]
+        _commit_stage(
+            hub, project, job_id, f"{job_id} {stage} r{job['round']} -> {nxt}"
+        )
 
 
 def cmd_run(hub: Path, project: str, issue: int | None) -> int:
     pcfg = load_project_config(hub, project)
     concurrency = int(pcfg["concurrency"])
     touched: list[str] = []
+    held = _detect_interrupted(hub, project)
 
     if issue is not None:
         q = _py_bin(hub, "job", "queue", "--project", project).stdout
@@ -467,6 +861,9 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
                 hub, "job", "create", "--project", project, str(issue)
             ).stdout.strip()
         )
+        if job_id in held:
+            print(f"{project}/{job_id}: left alone, see above", file=sys.stderr)
+            return 1
         try:
             final = drive_job(hub, project, job_id)
         except FabrikmstaError as exc:
@@ -491,6 +888,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
                     action == "resume"
                     and jid not in active.values()
                     and jid not in failed
+                    and jid not in held
                     and len(active) < concurrency
                 ):
                     if jid not in touched:
@@ -527,6 +925,153 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
             f"{project}: no runnable {load_global_config(hub)['labels']['queue']} issues"
         )
     return 1 if failed else 0
+
+
+def _follow_remote_branch(hub: Path, project: str, job: dict[str, Any]) -> None:
+    """Continue from origin's job branch when it is ahead of the worktree; never force.
+
+    save_wip resets the worktree to stage_commit, which can be behind commits the
+    builder already pushed. Those stay on the remote and on the wip branch.
+    """
+    wt, branch = Path(job["worktree"]), job["branch"]
+    fetch = run_cmd(["git", "fetch", "origin", branch], cwd=wt, check=False)
+    rem = run_cmd(
+        ["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}"],
+        cwd=wt,
+        check=False,
+    ).stdout.strip()
+    if fetch.returncode and rem:
+        print(
+            f"[{project}/{job['id']}] warning: fetching origin/{branch} failed "
+            f"({(fetch.stderr or fetch.stdout).strip()}); deciding against the "
+            f"last known origin/{branch}",
+            file=sys.stderr,
+            flush=True,
+        )
+    head = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+    if not rem or rem == head:
+        return
+
+    def is_ancestor(a: str, b: str) -> bool:
+        res = run_cmd(["git", "merge-base", "--is-ancestor", a, b], cwd=wt, check=False)
+        return res.returncode == 0
+
+    if is_ancestor(rem, head):
+        return  # the remote is behind: the next push fast-forwards it
+    if not is_ancestor(head, rem):
+        raise FabrikmstaError(
+            f"origin/{branch} ({rem[:7]}) and the worktree ({head[:7]}) have diverged; "
+            f"reconcile {wt} with origin/{branch} by hand, then resume again"
+        )
+    run_cmd(["git", "merge", "-q", "--ff-only", rem], cwd=wt)
+    note = (
+        f"\n## Resumed from origin/{branch}\n\n"
+        f"origin/{branch} was at {rem}, ahead of the worktree at {head}. "
+        f"The stage continues from {rem}; its commits were kept, nothing was force-pushed.\n"
+    )
+    if job.get("handoff"):
+        with (jobs_dir(hub, project) / job["id"] / job["handoff"]).open("a") as f:
+            f.write(note)
+    print(
+        f"[{project}/{job['id']}] continuing from origin/{branch} at {rem[:7]}",
+        flush=True,
+    )
+
+
+def cmd_resume(
+    hub: Path, target: str, account: str | None, reviewer: str | None
+) -> int:
+    """Return a paused job to the stage it left and drive it; refuse before any model call."""
+    project, sep, job_id = target.partition("/")
+    if not sep or not project or not job_id or "/" in job_id:
+        raise FabrikmstaError(
+            f"resume takes <project>/<job>, got {target!r}; see `fabrikmsta status`"
+        )
+    pcfg = load_project_config(hub, project)
+    gcfg = load_global_config(hub)
+    _detect_interrupted(hub, project)
+    job_file = jobs_dir(hub, project) / job_id / "job.json"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id) or not job_file.exists():
+        raise FabrikmstaError(
+            f"no job {job_id!r} in project '{project}'; see `fabrikmsta status`"
+        )
+    job = load_json(job_file)
+    if job["stage"] != "paused":
+        raise FabrikmstaError(
+            f"{project}/{job_id} is in {job['stage']}, not paused; only a paused job resumes"
+        )
+    stage = job["paused_from"]
+    override = None
+    if reviewer and not account:
+        raise FabrikmstaError("--reviewer only goes with --account")
+    if account:
+        resolve_account(gcfg, pcfg, account)  # names the account and the project
+        if stage == "review":
+            reviewers = (job.get("agents") or {}).get("reviewers", {})
+            if reviewer not in reviewers:
+                raise FabrikmstaError(
+                    f"{project}/{job_id} paused in review: name the reviewer whose account "
+                    f"changes with --reviewer ({', '.join(reviewers) or 'none'})"
+                )
+            base = reviewers[reviewer]
+        elif stage == "build":
+            if reviewer:
+                raise FabrikmstaError(
+                    f"{project}/{job_id} paused in build; --reviewer is for review"
+                )
+            base = pcfg["roles"]["build"]
+        else:
+            raise FabrikmstaError(
+                f"{project}/{job_id} paused in {stage}, which runs no model; resume without --account"
+            )
+        if not isinstance(base.get("account"), str):
+            raise FabrikmstaError(
+                f"{project}/{job_id} {stage}: the role has no account ({base!r}); "
+                "a job routed before accounts existed needs `bin/route` run again"
+            )
+        was = gcfg["accounts"].get(base["account"], {}).get("provider")
+        now = gcfg["accounts"][account].get("provider")
+        if was != now:
+            raise FabrikmstaError(
+                f"account '{account}' is a {now} account, but this {stage} runs model "
+                f"{base['model']} on {was}; pick a {was} account allowed in project '{project}'"
+            )
+        override = {
+            "stage": stage,
+            "round": job["round"],
+            "reviewer": reviewer,
+            "account": account,
+        }
+    _follow_remote_branch(hub, project, job)
+    _py_bin(hub, "job", "advance", "--project", project, job_id, stage)
+    _commit_stage(hub, project, job_id, f"{job_id} paused r{job['round']} -> {stage}")
+    try:
+        final = drive_job(hub, project, job_id, override)
+    except FabrikmstaError as exc:
+        print(f"{project}/{job_id}: ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
+    print(f"{project}/{job_id}: finished at {final}")
+    print(_py_bin(hub, "job", "summary", "--project", project, job_id).stdout.strip())
+    return 0
+
+
+def _records_unpushed(hub: Path, project: str) -> str | None:
+    sdir = project_state_dir(hub, project)
+    if not (sdir / ".git").exists():
+        return None
+    if run_cmd(
+        ["git", "remote", "get-url", "origin"], cwd=sdir, check=False
+    ).returncode:
+        return f"{project}: records not pushed: records_remote is empty, they stay on this machine"
+    res = run_cmd(
+        ["git", "rev-list", "--count", "HEAD", "--not", "--remotes=origin"],
+        cwd=sdir,
+        check=False,
+    )
+    n = res.stdout.strip()
+    if res.returncode or n in {"", "0"}:
+        return None
+    return f"{project}: records not pushed: {n} commit(s) only in {sdir}; the next stage end pushes again"
 
 
 def _detect_checks_snippet(repo: Path) -> str:
@@ -606,8 +1151,18 @@ def cmd_status(hub: Path, project: str | None) -> int:
         return 0
     for p in targets:
         print(f"=== {p} ===")
+        try:
+            _detect_interrupted(hub, p)
+        except FabrikmstaError as exc:
+            print(
+                f"{p}: could not check for interrupted stages: {exc}", file=sys.stderr
+            )
         res = _py_bin(hub, "job", "summary", "--project", p, check=False)
         print(res.stdout.strip() or res.stderr.strip())
+    for p in targets:
+        line = _records_unpushed(hub, p)
+        if line:
+            print(line)
     return 0
 
 
@@ -659,6 +1214,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--project", required=True)
     sp.add_argument("--issue", type=int)
 
+    sp = sub.add_parser("resume", help="continue a paused job")
+    sp.add_argument("target", metavar="PROJECT/JOB")
+    sp.add_argument(
+        "--account",
+        help="run the resumed stage on this account (the project must allow it)",
+    )
+    sp.add_argument(
+        "--reviewer", help="with --account, for a paused review: whose account changes"
+    )
+
     sp = sub.add_parser("status")
     sp.add_argument("--project")
 
@@ -690,6 +1255,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         if args.cmd == "run":
             sys.exit(cmd_run(hub, args.project, args.issue))
+        elif args.cmd == "resume":
+            sys.exit(cmd_resume(hub, args.target, args.account, args.reviewer))
         elif args.cmd == "status":
             sys.exit(cmd_status(hub, args.project))
         elif args.cmd == "init":

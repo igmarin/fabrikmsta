@@ -38,17 +38,33 @@ TRANSITIONS: dict[str, set[str]] = {
     "intake": {"needs-info", "rejected", "spec"},
     "needs-info": {"intake", "rejected"},
     "spec": {"build"},
-    "build": {"gate", "needs-human"},
-    "gate": {"review", "build", "needs-human"},
-    "review": {"approve", "build", "needs-human"},
+    "build": {"gate", "needs-human", "paused"},
+    "gate": {"review", "build", "needs-human", "paused"},
+    "review": {"approve", "build", "needs-human", "paused"},
     "approve": {"ready", "merging", "needs-human"},
     "ready": {"merged", "build", "rejected"},
     "merging": {"merged", "needs-human"},
     "needs-human": {"build", "rejected"},
+    # Only back to the stage it left (`paused_from`); `advance` enforces that.
+    "paused": {"build", "gate", "review"},
 }
 
 TERMINAL = {"merged", "rejected"}
-WAITING = {"needs-info", "needs-human", "ready"}
+WAITING = {"needs-info", "needs-human", "ready", "paused"}
+# quota-paused: run-agent exit 3. interrupted: the worker or the provider was killed.
+# auth, error: an auth failure or any other failed run (#12: they wait for the owner).
+STOP_REASONS = {"quota-paused", "interrupted", "auth", "error"}
+ATTEMPT_KEYS = (
+    "role",
+    "account",
+    "provider",
+    "model",
+    "reported_model",
+    "start",
+    "end",
+    "outcome",
+    "error_class",
+)
 
 
 def die(msg: str) -> None:
@@ -305,7 +321,13 @@ class JobContext:
         bad = [r for r, v in job["reviews"].items() if v not in {"PASS", "CHANGES"}]
         require(not bad, f"invalid first line in review-{bad[0]}.md" if bad else "")
 
-    def advance(self, job: dict[str, Any], stage: str) -> dict[str, Any]:
+    def advance(
+        self,
+        job: dict[str, Any],
+        stage: str,
+        reason: str | None = None,
+        handoff: str | None = None,
+    ) -> dict[str, Any]:
         old = job["stage"]
         require(
             stage in TRANSITIONS.get(old, set())
@@ -347,6 +369,24 @@ class JobContext:
                     check=False,
                 )
 
+        elif stage == "paused":
+            require(
+                reason in STOP_REASONS,
+                f"pause needs a stop reason ({', '.join(sorted(STOP_REASONS))}); "
+                f"use `job pause --project {self.project} {job['id']} REASON`",
+            )
+            job["paused_from"], job["stop_reason"] = old, reason
+            job["handoff"] = handoff
+
+        elif old == "paused":
+            left = job.get("paused_from")
+            require(
+                stage == left,
+                f"{job['id']} paused while in {left}; it can only return to {left}",
+            )
+            self.require_slot(job["id"])
+            job["paused_from"], job["stop_reason"] = None, None
+
         elif old == "intake":
             decision = parse_header(d / "intake.md").get("DECISION")
             want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[
@@ -385,6 +425,10 @@ class JobContext:
                     ],
                     cwd=self.repo,
                 )
+                # save_wip needs a commit to reset to even in round 1's build.
+                job["stage_commit"] = self._git_wt(
+                    job, "rev-parse", "HEAD"
+                ).stdout.strip()
 
         elif old == "needs-info":
             self.require_slot(job["id"])
@@ -546,12 +590,18 @@ class JobContext:
                 self.comment("issue", job["issue"], body)
             self.label("issue", job["issue"], add=lbl)
 
+        if old in {"build", "gate"} and Path(job["worktree"]).exists():
+            job["stage_commit"] = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
+        if stage in TERMINAL:
+            job["paused_from"], job["stop_reason"] = None, None
         if stage in TERMINAL and Path(job["worktree"]).exists():
             run_cmd(
                 ["git", "worktree", "remove", "--force", job["worktree"]], cwd=self.repo
             )
             run_cmd(["git", "branch", "-D", job["branch"]], cwd=self.repo, check=False)
 
+        if "paused" not in (old, stage):
+            job["handoff"] = None  # the resumed stage ended; later prompts skip it
         job["stage"] = stage
         job["ended"] = utc_now() if stage in TERMINAL | WAITING else None
         return job
@@ -600,6 +650,11 @@ class JobContext:
             "gate": None,
             "reviews": {},
             "cost_usd": 0.0,
+            "stop_reason": None,
+            "paused_from": None,
+            "handoff": None,
+            "stage_commit": None,
+            "attempts": [],
             "started": utc_now(),
             "ended": None,
         }
@@ -640,6 +695,9 @@ class JobContext:
                     other_rows.append(
                         ("wait", n, j["id"], j["stage"], "waiting for author")
                     )
+            elif j["stage"] == "paused":
+                note = f"{j.get('stop_reason')}: fabrikmsta resume {self.project}/{j['id']}"
+                other_rows.append(("wait", n, j["id"], j["stage"], note))
             elif j["stage"] in {"needs-human", "ready"}:
                 note = (
                     f"merge PR #{j['pr']}, or give feedback"
@@ -757,7 +815,8 @@ class JobContext:
 
     def cmd_reject(self, job: dict[str, Any], text: str) -> None:
         require(
-            job["stage"] in WAITING, f"{job['id']} is in {job['stage']}, not waiting"
+            job["stage"] in WAITING - {"paused"},
+            f"{job['id']} is in {job['stage']}, not needs-info, needs-human or ready",
         )
         require(text.strip(), "no reason on stdin")
         (self.job_dir(job["id"]) / "rejection.md").write_text(
@@ -765,6 +824,22 @@ class JobContext:
         )
         self.save(self.advance(self.sync(job), "rejected"))
         print(f"{job['id']}: rejected")
+
+    def cmd_pause(self, job: dict[str, Any], reason: str, handoff: str | None) -> None:
+        self.save(self.advance(self.sync(job), "paused", reason, handoff))
+        print(f"{job['id']}: paused ({reason}) from {job['paused_from']}")
+
+    def cmd_attempt(self, job: dict[str, Any], entry_json: str) -> None:
+        try:
+            entry = json.loads(entry_json)
+        except json.JSONDecodeError as exc:
+            raise FabrikmstaError(f"attempt entry is not valid JSON: {exc}") from exc
+        require(
+            isinstance(entry, dict) and set(entry) == set(ATTEMPT_KEYS),
+            f"an attempt needs exactly these keys: {', '.join(ATTEMPT_KEYS)}",
+        )
+        job.setdefault("attempts", []).append(entry)
+        self.save(job)
 
     def cmd_agents(self, job: dict[str, Any], spec_json: str) -> None:
         require(
@@ -834,6 +909,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_proj(sp)
     sp.add_argument("job")
     sp.add_argument("spec")
+    sp = sub.add_parser("pause")
+    add_proj(sp)
+    sp.add_argument("job")
+    sp.add_argument("reason", choices=sorted(STOP_REASONS))
+    sp.add_argument("--handoff", help="the handoff file name in the job folder")
+    sp = sub.add_parser("attempt")
+    add_proj(sp)
+    sp.add_argument("job")
+    sp.add_argument("entry", help="one attempt as a JSON object")
     sp = sub.add_parser("sync")
     add_proj(sp)
     sp.add_argument("job")
@@ -862,6 +946,10 @@ def main(argv: list[str] | None = None) -> None:
             ctx.cmd_feedback(ctx.resolve(args.job), sys.stdin.read())
         elif args.cmd == "reject":
             ctx.cmd_reject(ctx.resolve(args.job), sys.stdin.read())
+        elif args.cmd == "pause":
+            ctx.cmd_pause(ctx.resolve(args.job), args.reason, args.handoff)
+        elif args.cmd == "attempt":
+            ctx.cmd_attempt(ctx.resolve(args.job), args.entry)
         elif args.cmd == "agents":
             ctx.cmd_agents(ctx.sync(ctx.resolve(args.job)), args.spec)
         elif args.cmd == "sync":

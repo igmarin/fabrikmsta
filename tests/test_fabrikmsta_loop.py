@@ -3,20 +3,42 @@
 from __future__ import annotations
 
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
+import re
 import shutil
+import subprocess
+import sys
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import REAL_HUB, HubFixture
+
+# The records repo is new, so no repo config gives it an identity; CI has no global one.
+GIT_ID = {
+    "GIT_AUTHOR_NAME": "Test User",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test User",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+}
+
+
+def git(cwd: Path, *args: str, check: bool = True) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=check, capture_output=True, text=True
+    ).stdout.strip()
 
 
 class TestFabrikmstaLoop(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
         self.fx.register_project("demo", auto_merge=False, concurrency=2)
+        self.fx.env.update(GIT_ID)
         for name in ("run-agent", "fabrikmsta", "doctor", "_skills.py"):
             shutil.copy(REAL_HUB / "bin" / name, self.fx.hub / "bin" / name)
             os.chmod(self.fx.hub / "bin" / name, 0o755)
@@ -89,7 +111,12 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         gcfg_path = self.fx.hub / "config.json"
         gcfg = json.loads(gcfg_path.read_text())
         gcfg["error_patterns"] = {
-            "claude": {"quota": ["FAKE-QUOTA"], "model-unavailable": ["FAKE-NO-MODEL"]}
+            "claude": {"quota": ["FAKE-QUOTA"], "model-unavailable": ["FAKE-NO-MODEL"]},
+            "codex": {
+                "quota": ["FAKE-QUOTA"],
+                "auth": ["FAKE-AUTH"],
+                "model-unavailable": ["FAKE-NO-MODEL"],
+            },
         }
         gcfg_path.write_text(json.dumps(gcfg, indent=2))
 
@@ -110,6 +137,33 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(job["gate"], "PASS")
         self.assertEqual(job["reviews"], {"code": "PASS"})
         self.assertGreater(job["cost_usd"], 0.0)
+
+        # AC-4: one records commit per stage end, newest first.
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        jid = "001-create-hello-file"
+        self.assertEqual(
+            log,
+            [
+                f"{jid} approve r1 -> ready",
+                f"{jid} review r1 -> approve",
+                f"{jid} gate r1 -> review",
+                f"{jid} build r1 -> gate",
+                f"{jid} spec r0 -> build",
+                f"{jid} intake r0 -> spec",
+            ],
+        )
+        for line in log:
+            self.assertRegex(line, rf"^{jid} \S+ r\d+ -> \S+$")
+        self.assertEqual(
+            [(a["role"], a["outcome"]) for a in job["attempts"]],
+            [
+                ("intake", "ok"),
+                ("spec", "ok"),
+                ("build", "ok"),
+                ("review-code", "ok"),
+                ("approve", "ok"),
+            ],
+        )
 
     def _start_fake_rapid_mlx(self) -> list[str]:
         """Serve /v1/models on a free port and make it the only candidate port.
@@ -363,6 +417,535 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 1)
         self.assertIn("ERROR:", res.stderr)
+
+    # ---- pause and resume (#15) ------------------------------------------
+
+    JOB = "001-pause-me"
+
+    def _job_dir(self) -> Path:
+        return self.fx.hub / "state" / "demo" / "jobs" / self.JOB
+
+    def _job(self) -> dict:
+        return json.loads((self._job_dir() / "job.json").read_text())
+
+    def _add_second_codex_account(self) -> None:
+        """codex-b exists only in this test's hub; its folder tells the calls apart."""
+        gcfg_path = self.fx.hub / "config.json"
+        gcfg = json.loads(gcfg_path.read_text())
+        gcfg["accounts"]["codex-b"] = {
+            "provider": "codex",
+            "env": {"CODEX_HOME": "~/.codex-b"},
+        }
+        gcfg_path.write_text(json.dumps(gcfg, indent=2))
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["allowed_accounts"].append("codex-b")
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+
+    def _builder_fails_once(
+        self, mode: str, push_first: bool = False, ignored: bool = False
+    ) -> None:
+        """Wrap fake codex: the first call edits the worktree, then fails per `mode`.
+
+        quota: a FAKE-QUOTA error (run-agent exit 3). kill-self: the provider is
+        killed. kill-driver: the provider kills the fabrikmsta driver itself.
+        """
+        real = self.fx.fake_bin / "codex-real"
+        (self.fx.fake_bin / "codex").rename(real)
+        flag = self.fx.tmp / "builder-failed-once"
+        jobs = self.fx.hub / "state" / "demo" / "jobs"
+        (self.fx.fake_bin / "codex").write_text(f"""#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+flag = Path({str(flag)!r})
+if flag.exists():
+    os.execv({str(real)!r}, [{str(real)!r}, *args])
+flag.write_text("x")
+with open({str(self.calls)!r}, "a") as f:
+    f.write(json.dumps({{"bin": "codex", "model": args[args.index("-m") + 1], "env": dict(os.environ)}}) + "\\n")
+wt = Path(args[args.index("-C") + 1])
+def git(*a):
+    subprocess.run(["git", "-C", str(wt), *a], check=True, capture_output=True)
+if {push_first!r}:
+    (wt / "early.txt").write_text("pushed before quota\\n")
+    git("add", "early.txt")
+    git("commit", "-m", "feat: early part")
+    git("push", "-u", "origin", "HEAD")
+if {ignored!r}:
+    (wt / ".gitignore").write_text("scratch.log\\n")
+    (wt / "scratch.log").write_text("agent scratch\\n")
+(wt / "hello.txt").write_text("partial\\n")
+mode = {mode!r}
+errors = {{
+    "quota": "FAKE-QUOTA: out of credit",
+    "auth": "FAKE-AUTH: not logged in",
+    "other": "disk exploded",
+    "no-model": "FAKE-NO-MODEL: gone",
+}}
+if mode in errors:
+    print(json.dumps({{"type": "error", "message": errors[mode]}}))
+    sys.exit(1)
+if mode == "kill-self":
+    os.kill(os.getpid(), signal.SIGKILL)
+running = next(Path({str(jobs)!r}).glob("*/running.json"))
+os.kill(json.loads(running.read_text())["pid"], signal.SIGKILL)
+if mode == "outlive-driver":
+    # Keep writing after the driver is gone, until the test lets go.
+    release = Path({str(self.fx.tmp / "release")!r})
+    for _ in range(600):
+        if release.exists():
+            break
+        time.sleep(0.1)
+    (wt / "late.txt").write_text("late\\n")
+sys.exit(1)
+""")
+        os.chmod(self.fx.fake_bin / "codex", 0o755)
+
+    def _run_until_paused(self, mode: str = "quota", **kw) -> None:
+        self._builder_fails_once(mode, **kw)
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+    def _assert_paused_with_wip(self, reason: str) -> None:
+        job = self._job()
+        self.assertEqual(job["stage"], "paused")
+        self.assertEqual(job["stop_reason"], reason)
+        self.assertEqual(job["paused_from"], "build")
+        self.assertEqual(job["handoff"], "handoff-1.md")
+        wip = f"{job['branch']}-wip-1"
+        self.assertEqual(
+            git(self.fx.origin, "show", f"{wip}:hello.txt"), "partial"
+        )  # the edit is saved in the fixture origin
+        self.assertTrue((self._job_dir() / "handoff-1.md").is_file())
+        wt = Path(job["worktree"])
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertEqual(git(wt, "rev-parse", "HEAD"), job["stage_commit"])
+
+    def test_quota_pauses_build_with_wip_and_handoff(self) -> None:
+        # AC-1
+        self._run_until_paused()
+        self._assert_paused_with_wip("quota-paused")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual(
+            [(a["account"], a["outcome"], a["error_class"]) for a in build],
+            [("codex-a", "quota", "quota")],
+        )
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s")
+        self.assertEqual(log.splitlines()[0], f"{self.JOB} build r1 -> paused")
+
+        # AC-5: a paused job is not picked up by run, in either mode.
+        before = len(self._calls())
+        for args in ([], ["--issue", "31"]):
+            res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", *args)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(len(self._calls()), before)
+        self.assertEqual(self._job()["stage"], "paused")
+        q = self.fx.run_bin("job", "queue", "--project", "demo").stdout
+        self.assertIn(f"wait\t31\t{self.JOB}\tpaused\tquota-paused", q)
+
+    def test_resume_on_another_account_finishes_the_build(self) -> None:
+        # AC-2 (CUJ 2)
+        self._add_second_codex_account()
+        self._run_until_paused()
+        res = self.fx.run_bin(
+            "fabrikmsta", "resume", f"demo/{self.JOB}", "--account", "codex-b"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job()
+        self.assertEqual(job["stage"], "ready")
+        self.assertIsNone(job["stop_reason"])
+        build = [a for a in job["attempts"] if a["role"] == "build"]
+        self.assertEqual(
+            [(a["account"], a["outcome"]) for a in build],
+            [("codex-a", "quota"), ("codex-b", "ok")],
+        )
+        codex = [c for c in self._calls() if c["bin"] == "codex"]
+        self.assertEqual(
+            codex[-1]["env"]["CODEX_HOME"], str(self.fx.home / ".codex-b")
+        )  # the resumed call really ran on codex-b
+        prompt = (self._job_dir() / "logs" / "build-r1.prompt.md").read_text()
+        self.assertIn("Handoff from an interrupted attempt", prompt)
+        self.assertIn(str(self._job_dir() / "handoff-1.md"), prompt)
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertIn(f"{self.JOB} paused r1 -> build", log)
+        self.assertIn(f"{self.JOB} build r1 -> gate", log)
+
+        # Resume twice: the job is no longer paused, so nothing runs.
+        before = len(self._calls())
+        again = self.fx.run_bin("fabrikmsta", "resume", f"demo/{self.JOB}")
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("is in ready, not paused", again.stderr)
+        self.assertEqual(len(self._calls()), before)
+
+    def test_resume_refuses_an_account_the_project_does_not_allow(self) -> None:
+        # AC-3 (CUJ 4): claude-b is defined in config.json, not allowed in demo.
+        self._run_until_paused()
+        before = len(self._calls())
+        for name in ("claude-b", "no-such-account"):
+            with self.subTest(account=name):
+                res = self.fx.run_bin(
+                    "fabrikmsta", "resume", f"demo/{self.JOB}", "--account", name
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(f"'{name}'", res.stderr)
+                self.assertIn("'demo'", res.stderr)
+        # An allowed account on another provider: the build's model would not exist there.
+        res = self.fx.run_bin(
+            "fabrikmsta", "resume", f"demo/{self.JOB}", "--account", "claude-a"
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("pick a codex account", res.stderr)
+        self.assertEqual(len(self._calls()), before)
+        self.assertEqual(self._job()["stage"], "paused")
+
+    def test_resume_continues_from_commits_the_builder_already_pushed(self) -> None:
+        self._run_until_paused(push_first=True)
+        self._assert_paused_with_wip("quota-paused")
+        branch = self._job()["branch"]
+        early = git(self.fx.origin, "rev-parse", branch)
+        self.assertNotEqual(early, self._job()["stage_commit"])  # remote is ahead
+        res = self.fx.run_bin("fabrikmsta", "resume", f"demo/{self.JOB}")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job()["stage"], "ready")
+        # No force-push: the early commit is still in the branch's history.
+        git(self.fx.origin, "merge-base", "--is-ancestor", early, branch)
+        self.assertEqual(
+            git(self.fx.origin, "show", f"{branch}:early.txt"), "pushed before quota"
+        )
+        handoff = (self._job_dir() / "handoff-1.md").read_text()
+        self.assertIn(f"## Resumed from origin/{branch}", handoff)
+        self.assertIn(early, handoff)
+
+    def test_resume_refuses_when_the_remote_branch_diverged(self) -> None:
+        self._run_until_paused(push_first=True)
+        branch = self._job()["branch"]
+        # Someone else rewrites the remote branch (the test, not the runner).
+        other = self.fx.tmp / "other"
+        git(self.fx.tmp, "clone", "-q", str(self.fx.origin), str(other))
+        git(other, "checkout", "-q", "--orphan", "rewritten")
+        (other / "x.txt").write_text("x\n")
+        git(other, "add", "x.txt")
+        git(other, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "x")
+        git(other, "push", "-q", "--force", "origin", f"HEAD:{branch}")
+        before = len(self._calls())
+        res = self.fx.run_bin("fabrikmsta", "resume", f"demo/{self.JOB}")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("have diverged", res.stderr)
+        self.assertEqual(len(self._calls()), before)
+        self.assertEqual(self._job()["stage"], "paused")
+
+    def test_pause_logs_ignored_files_left_in_the_worktree(self) -> None:
+        self._run_until_paused(ignored=True)
+        job = self._job()
+        self.assertEqual(job["stage"], "paused")
+        wt = Path(job["worktree"])
+        self.assertEqual(git(wt, "status", "--porcelain"), "?? scratch.log")
+        events = [
+            json.loads(ln)
+            for ln in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()
+        ]
+        paused = [e for e in events if e["event"] == "paused"]
+        self.assertEqual(paused[0]["left_untracked"], ["scratch.log"])
+
+    def test_killed_provider_pauses_as_interrupted(self) -> None:
+        self._run_until_paused("kill-self")
+        self._assert_paused_with_wip("interrupted")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual([a["outcome"] for a in build], ["interrupted"])
+
+    def _kill_driver_mid_build(self) -> None:
+        self._builder_fails_once("kill-driver")
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", "--issue", "31")
+        self.assertLess(res.returncode, 0, res.stderr + res.stdout)  # killed
+        self.assertEqual(self._job()["stage"], "build")
+        self.assertTrue((self._job_dir() / "running.json").exists())
+        for g in self._agent_groups():
+            self._wait_group_gone(g)  # run-agent finishes its telemetry after the kill
+
+    def _agent_groups(self) -> list[int]:
+        running = json.loads((self._job_dir() / "running.json").read_text())
+        return running.get("agent_groups", [])
+
+    def _wait_group_gone(self, pgid: int) -> None:
+        for _ in range(300):
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        self.fail(f"process group {pgid} did not end")
+
+    def _assert_failed_run_pauses(self, mode: str, reason: str) -> None:
+        self._run_until_paused(mode)
+        job = self._job()
+        self.assertEqual((job["stage"], job["stop_reason"]), ("paused", reason))
+        self._assert_paused_with_wip(reason)
+        before = len(self._calls())
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(len(self._calls()), before)  # no automatic retry
+        self.assertEqual(self._job()["stop_reason"], reason)
+
+    def test_auth_failure_pauses_with_stop_reason_auth(self) -> None:
+        # AC-8
+        self._assert_failed_run_pauses("auth", "auth")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual([a["outcome"] for a in build], ["auth"])
+
+    def test_other_failure_pauses_with_stop_reason_error(self) -> None:
+        # AC-8
+        self._assert_failed_run_pauses("other", "error")
+
+    def test_model_unavailable_without_fallback_pauses_with_error(self) -> None:
+        # AC-8: build has no fallback in the template, so exit 4 is the last try.
+        self._assert_failed_run_pauses("no-model", "error")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual([a["outcome"] for a in build], ["model-unavailable"])
+
+    def test_provider_that_outlives_its_driver_is_left_alone(self) -> None:
+        # AC-9
+        self._builder_fails_once("outlive-driver")
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", "--issue", "31")
+        self.assertLess(res.returncode, 0, res.stderr + res.stdout)
+        groups = self._agent_groups()
+        self.assertEqual(len(groups), 1)
+        before = len(self._calls())
+        for args in (["status", "--project", "demo"], ["run", "--project", "demo"]):
+            res = self.fx.run_bin("fabrikmsta", *args)
+            self.assertIn(
+                f"agent process group {groups[0]} is still running", res.stderr
+            )
+            self.assertIn(f"`kill -TERM -{groups[0]}`", res.stderr)
+            self.assertEqual(self._job()["stage"], "build")
+            self.assertTrue((self._job_dir() / "running.json").exists())
+        self.assertEqual(len(self._calls()), before)
+
+        (self.fx.tmp / "release").write_text("go")
+        self._wait_group_gone(groups[0])
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._assert_paused_with_wip("interrupted")
+        wip = f"{self._job()['branch']}-wip-1"
+        self.assertEqual(git(self.fx.origin, "show", f"{wip}:late.txt"), "late")
+
+    def test_recycled_group_id_does_not_hold_the_job(self) -> None:
+        # AC-9 guard: a live group whose processes do not name the job is not its agent.
+        self._kill_driver_mid_build()
+        other = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        running = self._job_dir() / "running.json"
+        record = json.loads(running.read_text())
+        running.write_text(json.dumps({**record, "agent_groups": [other.pid]}))
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertNotIn("still running", res.stderr)
+        self._assert_paused_with_wip("interrupted")
+
+    def test_second_round_builder_that_writes_nothing_fails_the_stage(self) -> None:
+        # AC-10: round 1's build.md must not pass for round 2's empty run.
+        real = self.fx.fake_bin / "codex-real"
+        (self.fx.fake_bin / "codex").rename(real)
+        flag = self.fx.tmp / "builder-ran-once"
+        (self.fx.fake_bin / "codex").write_text(f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+flag = Path({str(flag)!r})
+if not flag.exists():
+    flag.write_text("x")
+    os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
+with open({str(self.calls)!r}, "a") as f:
+    f.write(json.dumps({{"bin": "codex", "model": "-", "env": {{}}}}) + "\\n")
+print(json.dumps({{"usage": {{"input_tokens": 1, "output_tokens": 1}}}}))
+""")
+        os.chmod(self.fx.fake_bin / "codex", 0o755)
+        marker = self.fx.tmp / "gate-failed-once"
+        (self.fx.hub / "projects" / "demo.checks.sh").write_text(
+            f"#!/usr/bin/env bash\nif [ ! -f {marker} ]; then touch {marker}; exit 1; fi\n"
+        )
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job()
+        self.assertEqual(
+            (job["stage"], job["paused_from"], job["stop_reason"], job["round"]),
+            ("paused", "build", "error", 2),
+        )
+        self.assertFalse((self._job_dir() / "build.md").exists())
+        build = [a["outcome"] for a in job["attempts"] if a["role"] == "build"]
+        self.assertEqual(build, ["ok", "other"])
+
+    def test_killed_driver_is_paused_by_the_next_run(self) -> None:
+        # Owner decision O3: detected on the next run, without a provider call.
+        self._kill_driver_mid_build()
+        before = len(self._calls())
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(len(self._calls()), before)
+        self._assert_paused_with_wip("interrupted")
+        self.assertFalse((self._job_dir() / "running.json").exists())
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual(
+            [(a["account"], a["outcome"]) for a in build], [("codex-a", "interrupted")]
+        )
+
+    def test_status_pauses_a_dead_worker_but_not_a_live_one(self) -> None:
+        self._kill_driver_mid_build()
+        running = self._job_dir() / "running.json"
+        record = json.loads(running.read_text())
+        # A live process whose command line names fabrikmsta stands in for a worker.
+        live = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)", "fabrikmsta"]
+        )
+        self.addCleanup(live.wait)
+        self.addCleanup(live.kill)
+        running.write_text(json.dumps({**record, "pid": live.pid}))
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job()["stage"], "build")
+        self.assertTrue(running.exists())
+
+        live.kill()
+        live.wait()
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._assert_paused_with_wip("interrupted")
+        self.assertIn("demo: records not pushed: records_remote is empty", res.stdout)
+
+    def test_failed_pause_is_retried_without_a_second_attempt(self) -> None:
+        self._kill_driver_mid_build()
+        wt = Path(self._job()["worktree"])
+        wip = f"{self._job()['branch']}-wip-1"
+        git(wt, "branch", wip)  # save_wip refuses an existing wip branch
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertIn("was interrupted but could not pause", res.stderr)
+        self.assertEqual(self._job()["stage"], "build")
+        self.assertEqual(git(wt, "status", "--porcelain"), "?? hello.txt")  # untouched
+        git(wt, "branch", "-D", wip)
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self._assert_paused_with_wip("interrupted")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual([a["outcome"] for a in build], ["interrupted"])
+
+    def test_unreadable_running_file_is_reported_not_paused(self) -> None:
+        self._kill_driver_mid_build()
+        (self._job_dir() / "running.json").write_text("not json")
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertIn("running.json is unreadable", res.stderr)
+        self.assertEqual(self._job()["stage"], "build")
+        self.assertFalse((self._job_dir() / "running.json").exists())
+
+    def test_paused_review_resumes_one_reviewer_on_a_named_account(self) -> None:
+        # Comment of 2026-12-04: --account on a paused review needs --reviewer.
+        real = self.fx.fake_bin / "claude-real"
+        (self.fx.fake_bin / "claude").rename(real)
+        flag = self.fx.tmp / "reviewer-failed-once"
+        (self.fx.fake_bin / "claude").write_text(f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+flag = Path({str(flag)!r})
+if args[args.index("--model") + 1] == "haiku" and not flag.exists():
+    flag.write_text("x")
+    print(json.dumps({{"is_error": True, "result": "FAKE-QUOTA: out of credit"}}))
+    sys.exit(1)
+os.execv({str(real)!r}, [{str(real)!r}, *args])
+""")
+        os.chmod(self.fx.fake_bin / "claude", 0o755)
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job()
+        self.assertEqual((job["stage"], job["paused_from"]), ("paused", "review"))
+
+        before = len(self._calls())
+        res = self.fx.run_bin(
+            "fabrikmsta", "resume", f"demo/{self.JOB}", "--account", "claude-a"
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("--reviewer (code)", res.stderr)
+        self.assertEqual(len(self._calls()), before)
+
+        res = self.fx.run_bin(
+            "fabrikmsta",
+            "resume",
+            f"demo/{self.JOB}",
+            "--account",
+            "claude-a",
+            "--reviewer",
+            "code",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job()
+        self.assertEqual(job["stage"], "ready")
+        reviews = [a["outcome"] for a in job["attempts"] if a["role"] == "review-code"]
+        self.assertEqual(reviews, ["quota", "ok"])
+
+    def test_resume_help_shows_account(self) -> None:
+        res = self.fx.run_bin("fabrikmsta", "resume", "--help")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("--account", res.stdout)
+
+
+class TestRecordsLock(unittest.TestCase):
+    """Two jobs of one project ending a stage at the same moment both commit."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo")
+        env = mock.patch.dict(
+            os.environ, {**GIT_ID, "FABRIKMSTA_HOME": str(self.fx.hub)}
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        path = REAL_HUB / "bin" / "fabrikmsta"
+        loader = importlib.machinery.SourceFileLoader("fabrikmsta_mod", str(path))
+        spec = importlib.util.spec_from_loader("fabrikmsta_mod", loader)
+        self.mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.mod)
+
+    def test_concurrent_stage_commits_do_not_collide(self) -> None:
+        jobs = self.fx.hub / "state" / "demo" / "jobs"
+        errors: list[BaseException] = []
+
+        def worker(job_id: str) -> None:
+            (jobs / job_id).mkdir(parents=True)
+            try:
+                for i in range(5):
+                    (jobs / job_id / "job.json").write_text(json.dumps({"i": i}))
+                    self.mod._commit_stage(
+                        self.fx.hub, "demo", job_id, f"{job_id} build r{i} -> gate"
+                    )
+            except BaseException as exc:  # reported by the assert below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker, args=(j,)) for j in ("001-a", "002-b")
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        # One commit may carry both jobs' files (a known limit), so up to 10.
+        self.assertLessEqual(len(log), 10)
+        self.assertEqual(
+            git(self.fx.hub / "state" / "demo", "status", "--porcelain"), ""
+        )
+        for j in ("001-a", "002-b"):
+            self.assertEqual(
+                git(self.fx.hub / "state" / "demo", "show", f"HEAD:jobs/{j}/job.json"),
+                '{"i": 4}',
+            )
+        self.assertTrue(all(re.fullmatch(r"\S+ build r\d -> gate", ln) for ln in log))
 
 
 if __name__ == "__main__":
