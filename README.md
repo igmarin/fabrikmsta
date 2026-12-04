@@ -1,14 +1,31 @@
 # fabrikmsta
 
-Turn GitHub issues labeled `a-chambear` into tested, reviewed pull requests, for any local repository, from one central hub on your Mac.
+A personal software factory: it turns GitHub issues labeled `a-chambear` into tested, reviewed pull requests, for any local repository, from one hub on your Mac.
 
-fabrikmsta runs a fixed pipeline (intake → spec → build → gate → review → approve) where each role is an AI coding CLI you choose per project: Claude Code, OpenAI Codex, or a local Apple Silicon model through `rapid-mlx`. All job state, worktrees, prompts and check scripts live in this hub, so your target repositories stay clean.
+It is built for one person who runs agent teams across personal, open source and client projects at the same time, on several accounts (Claude, ChatGPT/Codex, local models through `rapid-mlx`). Planning stays with you: you and an agent write each ticket (description, acceptance criteria, steps to verify) and you set the label. fabrikmsta does the building, checking and reviewing, and shows where every job stands.
+
+## Status
+
+| | |
+| :--- | :--- |
+| **Works today** | A fixed pipeline (intake → spec → build → gate → review → approve), roles on Claude Code, Codex or `rapid-mlx` chosen per project, a kanban board. Documented below. Proof of concept: its only real job so far (rs-nightshift) stopped in `build` |
+| **Being designed** | Jobs whose state lives in files and git instead of a chat session, so they survive a crash or an empty quota and resume on another account; per-project stops (plan, build, review; end at draft PR, ready PR or merge); executed proof for each acceptance criterion; review by a provider other than the builder's. See [the design](docs/designs/durable_agent_jobs_design.md), under review |
+| **Decision** | [ADR-002](docs/decisions.md): grow this runner. machinist is the fallback engine |
 
 - **Orchestrator:** Fable 5.2 at `medium` effort; falls back to Opus 5.5 at `high` effort when Fable is unavailable.
 - **Safety default:** nothing merges without you. Approved PRs stop at the `a-chambear:ready` label.
 - **No dependencies:** Python 3.10+ standard library only.
 
-Design and contracts: [`docs/plan.md`](docs/plan.md). The state machine and safety model are a clean-room adaptation of [zazencodes/software-factory-claude-code-v2](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2).
+The state machine and safety model are a clean-room adaptation of [zazencodes/software-factory-claude-code-v2](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2).
+
+## Documentation
+
+| Document | What it holds |
+| :--- | :--- |
+| [docs/plan.md](docs/plan.md) | Architecture and contracts of the runner as it works today |
+| [docs/decisions.md](docs/decisions.md) | Decision log (ADRs) |
+| [docs/designs/](docs/designs/) | Designs: [durable agent jobs RFC](docs/designs/durable_agent_jobs.md) and [design](docs/designs/durable_agent_jobs_design.md); [kanban board and roles](docs/designs/kanban_dashboard_and_roles.md) (built) |
+| [docs/reviews/](docs/reviews/) | Reviewer reports behind those decisions, one folder per review |
 
 ---
 
@@ -315,7 +332,7 @@ fabrikmsta/
 ├── bin/          fabrikmsta (CLI), job, gate, route, run-agent, doctor; _common, _skills, _board helpers
 ├── prompts/      Role prompt templates
 ├── projects/     _template.json, plus <name>.json and <name>.checks.sh per registered repo
-├── docs/plan.md  Architecture, contracts, verification checklist
+├── docs/        plan.md (contracts), decisions.md (ADRs), designs/, reviews/
 ├── tests/        Unit and integration tests
 ├── dashboard.html  The board served by fabrikmsta serve
 ├── state/        Runtime job state and logs (gitignored)
