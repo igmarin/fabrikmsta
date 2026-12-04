@@ -102,29 +102,36 @@ def commit_stage(hub: Path, project: str, job_id: str, message: str) -> dict[str
     if not (jobs_dir(hub, project) / job_id).is_dir():
         raise FabrikmstaError(f"no job folder for {job_id} in {repo}")
     secrets = secret_values(load_global_config(hub), load_project_config(hub, project))
-    # The scan covers every file this commit would add or change, not only the job folder.
-    changed = _git(
-        repo, "ls-files", "-z", "--others", "--modified", "--exclude-standard"
-    ).stdout
-    # Files left staged by an earlier failed commit match the index, so --modified misses them.
-    changed += _git(repo, "diff", "--cached", "--name-only", "-z").stdout
+    # Stage first, then scan the staged blobs: other jobs of the project may still be
+    # writing, so the working files can differ from what the commit will hold.
+    _git(repo, "add", "-A", ".")
     hits = []
-    for rel in sorted(set(filter(None, changed.split("\0")))):
-        file = repo / rel
-        if not file.is_file():
-            continue
-        data = file.read_bytes()
-        names = [var for var, value in secrets.items() if value.encode() in data]
-        if names:
-            hits.append(f"{rel} ({', '.join(sorted(names))})")
+    if secrets:
+        # Everything staged against HEAD, including files an earlier failed call left staged.
+        staged = _git(
+            repo, "diff", "--cached", "--name-only", "--diff-filter=d", "-z"
+        ).stdout
+        for rel in sorted(filter(None, staged.split("\0"))):
+            blob = subprocess.run(
+                ["git", "cat-file", "blob", f":{rel}"], cwd=repo, capture_output=True
+            )
+            if blob.returncode != 0:  # a gitlink (nested repo) has no blob to read
+                continue
+            names = [v for v, value in secrets.items() if value.encode() in blob.stdout]
+            if names:
+                hits.append(f"{rel} ({', '.join(sorted(names))})")
     if hits:
+        # Index only: the working files are left as they are.
+        if _git(repo, "rev-parse", "-q", "--verify", "HEAD", check=False).returncode:
+            _git(repo, "rm", "-r", "-q", "--cached", "--ignore-unmatch", ".")
+        else:
+            _git(repo, "reset", "-q")
         raise FabrikmstaError(
             "refusing to commit records: secret values found in "
             + "; ".join(hits)
             + ". Remove them from the files, then commit the stage again."
         )
 
-    _git(repo, "add", "-A", ".")
     commit = None
     if _git(repo, "diff", "--cached", "--quiet", check=False).returncode != 0:
         _git(repo, "commit", "-q", "-m", message)

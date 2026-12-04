@@ -160,6 +160,52 @@ class TestCommitStage(RecordCase):
         with secret_env, self.assertRaises(FabrikmstaError):
             _record.commit_stage(self.hub, "demo", "001-x", "001-x build r1 -> gate")
         self.assertEqual(git(self.records, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.records, "diff", "--cached", "--name-only"), "")
+
+    def test_scan_reads_staged_blobs_not_working_files(self) -> None:
+        """AC-7: another writer changes a file around `git add`; the staged blob decides."""
+        self.add_secret_account()
+        _record.ensure_records_repo(self.hub, "demo", "")
+        _record.commit_stage(self.hub, "demo", "001-x", "first")
+        head = git(self.records, "rev-parse", "HEAD")
+        notes = self.job_dir / "notes.md"
+        notes.write_text("clean\n")
+        real_git = _record._git
+
+        def racing_git(cwd: Path, *args: str, check: bool = True):
+            if args[:1] != ("add",):
+                return real_git(cwd, *args, check=check)
+            # Secret lands just before the add and is gone again right after it:
+            # a scan of the working files, before or after the add, sees only "clean".
+            notes.write_text(f"key is {SECRET}\n")
+            res = real_git(cwd, *args, check=check)
+            notes.write_text("clean\n")
+            return res
+
+        secret_env = mock.patch.dict(os.environ, {"FAKE_SECRET": SECRET})
+        with (
+            secret_env,
+            mock.patch.object(_record, "_git", racing_git),
+            self.assertRaises(FabrikmstaError) as ctx,
+        ):
+            _record.commit_stage(self.hub, "demo", "001-x", "001-x build r1 -> gate")
+        self.assertIn("jobs/001-x/notes.md (FAKE_SECRET)", str(ctx.exception))
+        self.assertNotIn(SECRET, str(ctx.exception))
+        self.assertEqual(git(self.records, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.records, "diff", "--cached", "--name-only"), "")
+        self.assertEqual(notes.read_text(), "clean\n")
+
+    def test_refusal_before_first_commit_leaves_index_empty(self) -> None:
+        self.add_secret_account()
+        _record.ensure_records_repo(self.hub, "demo", "")
+        (self.job_dir / "notes.md").write_text(f"key is {SECRET}\n")
+        with (
+            mock.patch.dict(os.environ, {"FAKE_SECRET": SECRET}),
+            self.assertRaises(FabrikmstaError),
+        ):
+            _record.commit_stage(self.hub, "demo", "001-x", "first")
+        self.assertEqual(git(self.records, "ls-files"), "")
+        self.assertEqual(git(self.records, "rev-list", "--all"), "")
 
     def test_push_failure_does_not_raise_and_keeps_commit(self) -> None:
         _record.ensure_records_repo(
