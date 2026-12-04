@@ -97,8 +97,18 @@ Try these before a plain text search:
 ## Code review with ocr
 
 Every PR is reviewed by a provider other than the one that built it. The
-default reviewer is ocr (Open Code Review) on OpenAI `gpt-6.1-sol`, medium
-effort. Reviewer agents follow `~/.agents/skills/open-code-review/SKILL.md`.
+default reviewer is ocr (Open Code Review) through Cline,
+`cline-pass/glm-5.3-flash`, medium effort, both locally and in the GitHub
+workflow. Reviewer agents follow `~/.agents/skills/open-code-review/SKILL.md`.
+
+Cline often fails large reviews with stream errors or rate limits. So:
+
+- Review one commit at a time (`--commit`); it completes more often than a
+  whole branch.
+- If a run fails, retry once, then report plainly that there is no machine
+  review. Do not loop.
+- The GitHub `code-review` check is advisory: red with "Not reviewed" means
+  the provider failed, not that the code did.
 
 ```bash
 # The key only exists in interactive shells on this Mac, so wrap the call.
