@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Replay one check script per acceptance criterion, write evidence.json and the PR evidence table.
+
+No model runs here. Exit 0 if every criterion passed, 1 if any failed, 2 if the
+no-progress rule triggers, 3 on a usage or environment error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import (
+    FabrikmstaError,
+    hub_root,
+    jobs_dir,
+    load_json,
+    load_project_config,
+    run_cmd,
+)
+
+TAIL_LINES = 40
+TAIL_BYTES = 64 * 1024  # read only the end of the output, however much was printed
+CELL_CHARS = 1500  # per observed cell in the PR body, which GitHub caps at 65536
+FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+CRITERION_ID = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
+START = "<!-- fabrikmsta:evidence -->"
+END = "<!-- /fabrikmsta:evidence -->"
+REGULAR_MODES = ("100644", "100755")
+# Everything that could end a cell, open HTML (or a marker), or format text.
+_CELL = str.maketrans({c: f"&#{ord(c)};" for c in "&<>|*_`~[]\\@"})
+
+
+def git(wt: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    # A refs/replace entry must not make a commit or blob read as another one.
+    return run_cmd(
+        ["git", "--no-replace-objects", "--literal-pathspecs", *args], cwd=wt
+    )
+
+
+def resolve_checks_commit(wt: Path, value: Any) -> str:
+    """Return checks_commit if it is a full SHA naming a commit, else raise."""
+    if not isinstance(value, str) or not FULL_SHA.fullmatch(value):
+        raise FabrikmstaError(
+            f"checks_commit {value!r} must be a full commit SHA (40 or 64 "
+            "lowercase hex characters); fix job.json or re-run the verifier"
+        )
+    found = run_cmd(
+        [
+            "git",
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{value}^{{commit}}",
+        ],
+        cwd=wt,
+        check=False,
+    )
+    if found.returncode != 0:
+        raise FabrikmstaError(
+            f"checks_commit {value} is not a commit in {wt}; fix job.json or "
+            "re-run the verifier"
+        )
+    return value
+
+
+@contextlib.contextmanager
+def check_script(
+    wt: Path, checks_dir: str, checks_commit: str | None, cid: str
+) -> Iterator[tuple[Path | None, str]]:
+    """Yield (script to run, why there is none). The one place that decides where checks come from.
+
+    Without checks_commit the worktree file runs. With it, the regular files under
+    checks_dir in that commit are written to a fresh temporary directory, so a
+    worktree edit hidden with skip-worktree, an ignored extra file, or a symlink
+    cannot change what runs. The directory is removed afterwards.
+    """
+    rel = f"{checks_dir}/{cid}.sh"
+    if not checks_commit:
+        script = wt / rel
+        yield (
+            (script, "")
+            if script.is_file()
+            else (None, f"missing: {rel} is not a file in the worktree")
+        )
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="fabrikmsta-verify-"))
+    try:
+        listing = git(wt, "ls-tree", "-r", "-z", checks_commit, "--", f"{checks_dir}/")
+        modes: dict[str, str] = {}
+        for entry in listing.stdout.split("\0"):
+            if not entry:
+                continue
+            meta, _, path = entry.partition("\t")
+            mode, kind, obj = meta.split()
+            modes[path] = mode
+            if kind != "blob" or mode not in REGULAR_MODES:
+                continue
+            dest = tmp / PurePosixPath(path).relative_to(checks_dir)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            blob = subprocess.run(
+                ["git", "--no-replace-objects", "cat-file", "blob", obj],
+                cwd=wt,
+                capture_output=True,
+                check=True,
+            )
+            dest.write_bytes(blob.stdout)
+        if rel in modes and modes[rel] not in REGULAR_MODES:
+            yield (
+                None,
+                f"not a regular file in checks_commit {checks_commit}: {rel} (mode {modes[rel]})",
+            )
+        elif rel not in modes:
+            yield None, f"missing: {rel} is not in checks_commit {checks_commit}"
+        else:
+            yield tmp / f"{cid}.sh", ""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_check(script: Path, wt: Path, timeout: int) -> tuple[int, str]:
+    """Run one check with the worktree as cwd; return (exit status, last 40 lines).
+
+    Output goes to a file, so a background child holding it open cannot stall
+    verify, and the whole process group is killed when the script ends, so
+    nothing it started keeps running after its row is written.
+    """
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.Popen(
+            ["bash", str(script)],
+            cwd=str(wt),
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        note = ""
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            code = 124
+            note = f"\n[verify] check timed out after {timeout}s\n"
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        size = out.seek(0, os.SEEK_END)
+        out.seek(max(0, size - TAIL_BYTES))
+        text = out.read().decode("utf-8", errors="replace") + note
+    return code, "\n".join(text.rstrip().splitlines()[-TAIL_LINES:])
+
+
+def load_criteria(path: Path) -> list[dict[str, Any]]:
+    criteria: Any = load_json(path)
+    if not isinstance(criteria, list) or not criteria:
+        raise FabrikmstaError(
+            f"{path} must be a non-empty list of criteria; re-create the job"
+        )
+    for c in criteria:
+        if (
+            not isinstance(c, dict)
+            or not isinstance(c.get("id"), str)
+            or not CRITERION_ID.fullmatch(c["id"])
+            or not isinstance(c.get("text"), str)
+        ):
+            raise FabrikmstaError(
+                f"{path} has a criterion without a safe id (such as AC-1) and "
+                f"text: {c!r}; re-create the job"
+            )
+    return criteria
+
+
+def earlier_evidence(job_dir: Path, round_no: int) -> list[tuple[int, dict[str, bool]]]:
+    """Return [(round, {criterion: passed})] for earlier rounds with evidence, newest first."""
+    found = []
+    for n in range(round_no - 1, 0, -1):
+        path = job_dir / f"round-{n}" / "evidence.json"
+        if not path.exists():
+            continue  # verify never ran in that round (the gate failed)
+        rows = load_json(path)
+        if not isinstance(rows, list) or not all(
+            isinstance(r, dict) and "criterion" in r for r in rows
+        ):
+            raise FabrikmstaError(f"{path} is not a list of evidence rows")
+        found.append((n, {r["criterion"]: r.get("exit_status") == 0 for r in rows}))
+    return found
+
+
+def no_progress(
+    rows: list[dict[str, Any]],
+    earlier: list[tuple[int, dict[str, bool]]],
+    round_no: int,
+) -> list[str]:
+    reasons = []
+    for row in rows:
+        cid = row["criterion"]
+        if row["exit_status"] == 0:
+            continue
+        if earlier and earlier[0][1].get(cid) is False:
+            reasons.append(
+                f"{cid} failed in round {earlier[0][0]} and round {round_no}"
+            )
+            continue
+        passed = [n for n, results in earlier if results.get(cid)]
+        if passed:
+            reasons.append(
+                f"{cid} passed in round {passed[0]} and fails in round {round_no}"
+            )
+    return reasons
+
+
+def cell(text: str, code: bool = False) -> str:
+    s = text.replace("\r", "").translate(_CELL).replace("\n", "<br>")
+    return f"<code>{s}</code>" if code and s else s
+
+
+def evidence_block(
+    rows: list[dict[str, Any]], round_no: int, commit: str, checks_commit: str | None
+) -> str:
+    passed = sum(r["exit_status"] == 0 for r in rows)
+    source = f"checks_commit `{checks_commit}`" if checks_commit else "the worktree"
+    lines = [
+        START,
+        f"### Evidence, round {round_no}",
+        "",
+        f"Run by `bin/verify` (no model) on commit `{commit}`, checks from "
+        f"{source}. {passed} of {len(rows)} criteria passed.",
+        "",
+        "| Criterion | Result | Exit | Command | Expected | Observed (last 40 lines) | Commit |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in rows:
+        observed = r["observed"]
+        if len(observed) > CELL_CHARS:
+            observed = (
+                f"[cut to the last {CELL_CHARS} characters; evidence.json has "
+                f"the last {TAIL_LINES} lines]\n" + observed[-CELL_CHARS:]
+            )
+        status = "-" if r["exit_status"] is None else str(r["exit_status"])
+        lines.append(
+            f"| {cell(r['criterion'])} | {'PASS' if r['exit_status'] == 0 else 'FAIL'} "
+            f"| {status} | {cell(r['command'], code=True)} | {cell(r['expected'])} "
+            f"| {cell(observed, code=True)} | `{r['commit'][:7]}` |"
+        )
+    lines.append(END)
+    return "\n".join(lines)
+
+
+def replace_block(body: str, block: str) -> str:
+    """Put block where the first evidence block was (or at the end); drop any other."""
+    pattern = re.compile(re.escape(START) + ".*?" + re.escape(END), re.S)
+    m = pattern.search(body)
+    if m:
+        before, after = body[: m.start()], pattern.sub("", body[m.end() :])
+    else:
+        before = body.rstrip("\n") + "\n\n" if body.strip() else ""
+        after = "\n"
+
+    def strip(s: str) -> str:
+        return s.replace(START, "").replace(END, "")
+
+    return strip(before) + block + strip(after)
+
+
+def update_pr(repo: str, pr: int, block: str) -> None:
+    view = run_cmd(["gh", "pr", "view", str(pr), "--json", "body"], cwd=repo)
+    body = json.loads(view.stdout).get("body") or ""
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+        f.write(replace_block(body, block))
+    try:
+        run_cmd(["gh", "pr", "edit", str(pr), "--body-file", f.name], cwd=repo)
+    finally:
+        os.unlink(f.name)
+
+
+def run_verify(project: str, job_id: str) -> int:
+    hub = hub_root()
+    pcfg = load_project_config(hub, project)
+    job_dir = jobs_dir(hub, project) / job_id
+    job = load_json(job_dir / "job.json")
+    round_no = job.get("round")
+    if not isinstance(round_no, int) or round_no < 1:
+        raise FabrikmstaError(f"{job_id} has not started a build round")
+    wt = Path(job["worktree"])
+    if not wt.is_dir():
+        raise FabrikmstaError(f"worktree {wt} does not exist; recreate the job")
+    checks_dir = (pcfg.get("checks_dir") or ".fabrikmsta/checks").strip("/")
+    if (
+        PurePosixPath(checks_dir).is_absolute()
+        or ".." in PurePosixPath(checks_dir).parts
+    ):
+        raise FabrikmstaError(
+            f"checks_dir {checks_dir!r} must be a path inside the repository; "
+            f"fix projects/{project}.json"
+        )
+    criteria = load_criteria(job_dir / "criteria.json")
+    checks_commit = None
+    if job.get("checks_commit"):
+        checks_commit = resolve_checks_commit(wt, job["checks_commit"])
+    earlier = earlier_evidence(job_dir, round_no)
+    timeout = int(pcfg["checks_timeout"])
+
+    commit = git(wt, "rev-parse", "HEAD").stdout.strip()
+    rows = []
+    for c in criteria:
+        command = f"bash {checks_dir}/{c['id']}.sh"
+        if checks_commit:
+            command += f" (from checks_commit {checks_commit})"
+        with check_script(wt, checks_dir, checks_commit, c["id"]) as (script, why):
+            code, observed = run_check(script, wt, timeout) if script else (None, why)
+        rows.append(
+            {
+                "criterion": c["id"],
+                "command": command,
+                "expected": c["text"],
+                "observed": observed,
+                "exit_status": code,
+                "commit": commit,
+            }
+        )
+    after = git(wt, "rev-parse", "HEAD").stdout.strip()
+    if after != commit:
+        raise FabrikmstaError(
+            f"HEAD moved from {commit} to {after} while the checks ran, so no "
+            "evidence was written; a check must not commit or check out"
+        )
+
+    round_dir = job_dir / f"round-{round_no}"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    tmp = round_dir / "evidence.json.tmp"
+    tmp.write_text(json.dumps(rows, indent=2) + "\n")
+    os.replace(tmp, round_dir / "evidence.json")
+
+    if job.get("pr"):
+        update_pr(
+            pcfg["repo_path"],
+            job["pr"],
+            evidence_block(rows, round_no, commit, checks_commit),
+        )
+    else:
+        print(
+            f"verify: {job_id} has no PR yet; evidence table not posted",
+            file=sys.stderr,
+        )
+
+    failed = [r["criterion"] for r in rows if r["exit_status"] != 0]
+    reasons = no_progress(rows, earlier, round_no)
+    for reason in reasons:
+        print(f"no-progress: {reason}")
+    verdict = "NO-PROGRESS" if reasons else "FAIL" if failed else "PASS"
+    print(
+        f"VERIFY: {verdict} ({project}/{job_id} round {round_no}, "
+        f"{len(rows) - len(failed)} of {len(rows)} passed)"
+    )
+    return 2 if reasons else 1 if failed else 0
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        self.print_usage(sys.stderr)
+        self.exit(3, f"verify: {message}\n")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = _Parser(prog="verify")
+    p.add_argument("--project", required=True)
+    p.add_argument("job")
+    args = p.parse_args(argv)
+    try:
+        sys.exit(run_verify(args.project, args.job))
+    except FabrikmstaError as exc:
+        print(f"verify: {exc}", file=sys.stderr)
+        sys.exit(3)
+
+
+if __name__ == "__main__":
+    main()

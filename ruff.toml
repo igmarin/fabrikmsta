@@ -11,6 +11,7 @@ extend-include = [
     "bin/gate",
     "bin/route",
     "bin/doctor",
+    "bin/verify",
 ]
 
 [lint]
