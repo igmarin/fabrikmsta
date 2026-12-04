@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -111,7 +112,11 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         gcfg = json.loads(gcfg_path.read_text())
         gcfg["error_patterns"] = {
             "claude": {"quota": ["FAKE-QUOTA"], "model-unavailable": ["FAKE-NO-MODEL"]},
-            "codex": {"quota": ["FAKE-QUOTA"]},
+            "codex": {
+                "quota": ["FAKE-QUOTA"],
+                "auth": ["FAKE-AUTH"],
+                "model-unavailable": ["FAKE-NO-MODEL"],
+            },
         }
         gcfg_path.write_text(json.dumps(gcfg, indent=2))
 
@@ -450,7 +455,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         flag = self.fx.tmp / "builder-failed-once"
         jobs = self.fx.hub / "state" / "demo" / "jobs"
         (self.fx.fake_bin / "codex").write_text(f"""#!/usr/bin/env python3
-import json, os, signal, subprocess, sys
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 flag = Path({str(flag)!r})
@@ -472,13 +477,27 @@ if {ignored!r}:
     (wt / "scratch.log").write_text("agent scratch\\n")
 (wt / "hello.txt").write_text("partial\\n")
 mode = {mode!r}
-if mode == "quota":
-    print(json.dumps({{"type": "error", "message": "FAKE-QUOTA: out of credit"}}))
+errors = {{
+    "quota": "FAKE-QUOTA: out of credit",
+    "auth": "FAKE-AUTH: not logged in",
+    "other": "disk exploded",
+    "no-model": "FAKE-NO-MODEL: gone",
+}}
+if mode in errors:
+    print(json.dumps({{"type": "error", "message": errors[mode]}}))
     sys.exit(1)
 if mode == "kill-self":
     os.kill(os.getpid(), signal.SIGKILL)
 running = next(Path({str(jobs)!r}).glob("*/running.json"))
 os.kill(json.loads(running.read_text())["pid"], signal.SIGKILL)
+if mode == "outlive-driver":
+    # Keep writing after the driver is gone, until the test lets go.
+    release = Path({str(self.fx.tmp / "release")!r})
+    for _ in range(600):
+        if release.exists():
+            break
+        time.sleep(0.1)
+    (wt / "late.txt").write_text("late\\n")
 sys.exit(1)
 """)
         os.chmod(self.fx.fake_bin / "codex", 0o755)
@@ -643,6 +662,91 @@ sys.exit(1)
         self.assertLess(res.returncode, 0, res.stderr + res.stdout)  # killed
         self.assertEqual(self._job()["stage"], "build")
         self.assertTrue((self._job_dir() / "running.json").exists())
+        for g in self._agent_groups():
+            self._wait_group_gone(g)  # run-agent finishes its telemetry after the kill
+
+    def _agent_groups(self) -> list[int]:
+        running = json.loads((self._job_dir() / "running.json").read_text())
+        return running.get("agent_groups", [])
+
+    def _wait_group_gone(self, pgid: int) -> None:
+        for _ in range(300):
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        self.fail(f"process group {pgid} did not end")
+
+    def _assert_failed_run_pauses(self, mode: str, reason: str) -> None:
+        self._run_until_paused(mode)
+        job = self._job()
+        self.assertEqual((job["stage"], job["stop_reason"]), ("paused", reason))
+        self._assert_paused_with_wip(reason)
+        before = len(self._calls())
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(len(self._calls()), before)  # no automatic retry
+        self.assertEqual(self._job()["stop_reason"], reason)
+
+    def test_auth_failure_pauses_with_stop_reason_auth(self) -> None:
+        # AC-8
+        self._assert_failed_run_pauses("auth", "auth")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual([a["outcome"] for a in build], ["auth"])
+
+    def test_other_failure_pauses_with_stop_reason_error(self) -> None:
+        # AC-8
+        self._assert_failed_run_pauses("other", "error")
+
+    def test_model_unavailable_without_fallback_pauses_with_error(self) -> None:
+        # AC-8: build has no fallback in the template, so exit 4 is the last try.
+        self._assert_failed_run_pauses("no-model", "error")
+        build = [a for a in self._job()["attempts"] if a["role"] == "build"]
+        self.assertEqual([a["outcome"] for a in build], ["model-unavailable"])
+
+    def test_provider_that_outlives_its_driver_is_left_alone(self) -> None:
+        # AC-9
+        self._builder_fails_once("outlive-driver")
+        self.fx.set_issue(31, title="Pause me")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", "--issue", "31")
+        self.assertLess(res.returncode, 0, res.stderr + res.stdout)
+        groups = self._agent_groups()
+        self.assertEqual(len(groups), 1)
+        before = len(self._calls())
+        for args in (["status", "--project", "demo"], ["run", "--project", "demo"]):
+            res = self.fx.run_bin("fabrikmsta", *args)
+            self.assertIn(
+                f"agent process group {groups[0]} is still running", res.stderr
+            )
+            self.assertIn(f"`kill -TERM -{groups[0]}`", res.stderr)
+            self.assertEqual(self._job()["stage"], "build")
+            self.assertTrue((self._job_dir() / "running.json").exists())
+        self.assertEqual(len(self._calls()), before)
+
+        (self.fx.tmp / "release").write_text("go")
+        self._wait_group_gone(groups[0])
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._assert_paused_with_wip("interrupted")
+        wip = f"{self._job()['branch']}-wip-1"
+        self.assertEqual(git(self.fx.origin, "show", f"{wip}:late.txt"), "late")
+
+    def test_recycled_group_id_does_not_hold_the_job(self) -> None:
+        # AC-9 guard: a live group whose processes do not name the job is not its agent.
+        self._kill_driver_mid_build()
+        other = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        running = self._job_dir() / "running.json"
+        record = json.loads(running.read_text())
+        running.write_text(json.dumps({**record, "agent_groups": [other.pid]}))
+        res = self.fx.run_bin("fabrikmsta", "status", "--project", "demo")
+        self.assertNotIn("still running", res.stderr)
+        self._assert_paused_with_wip("interrupted")
 
     def test_killed_driver_is_paused_by_the_next_run(self) -> None:
         # Owner decision O3: detected on the next run, without a provider call.

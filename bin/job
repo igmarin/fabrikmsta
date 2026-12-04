@@ -52,7 +52,8 @@ TRANSITIONS: dict[str, set[str]] = {
 TERMINAL = {"merged", "rejected"}
 WAITING = {"needs-info", "needs-human", "ready", "paused"}
 # quota-paused: run-agent exit 3. interrupted: the worker or the provider was killed.
-STOP_REASONS = {"quota-paused", "interrupted"}
+# auth, error: an auth failure or any other failed run (#12: they wait for the owner).
+STOP_REASONS = {"quota-paused", "interrupted", "auth", "error"}
 ATTEMPT_KEYS = (
     "role",
     "account",

@@ -11,8 +11,10 @@ import http.server
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from collections.abc import Iterator
@@ -50,6 +52,8 @@ TERMINAL_OR_WAIT = {
 # Stages `bin/job` lets pause; elsewhere quota or a kill fails the stage as before.
 PAUSABLE = {"build", "gate", "review"}
 EXIT_OUTCOMES = {0: "ok", 3: "quota", 4: "model-unavailable"}
+# Attempt outcome -> stop reason; anything else (model-unavailable last, other) is "error".
+STOP_REASON = {"quota": "quota-paused", "interrupted": "interrupted", "auth": "auth"}
 
 
 class Paused(FabrikmstaError):
@@ -83,6 +87,10 @@ def _log_event(hub: Path, project: str, event: dict[str, Any]) -> None:
         f.write(json.dumps(event) + "\n")
 
 
+# Parallel reviewers update one running.json; this keeps their read-modify-writes apart.
+_RUNNING_LOCK = threading.Lock()
+
+
 def _write_running(job_dir: Path, **fields: Any) -> None:
     """Write running.json atomically: the board's proof that a worker is alive in this stage."""
     tmp = job_dir / "running.json.tmp"
@@ -93,19 +101,88 @@ def _write_running(job_dir: Path, **fields: Any) -> None:
 def _update_running_engine(
     job_dir: Path, spec: dict[str, Any], gcfg: dict[str, Any]
 ) -> None:
-    path = job_dir / "running.json"
-    try:
-        fields = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return
     account = gcfg.get("accounts", {}).get(spec["account"], {})
-    fields["engine"] = {
+    engine = {
         "account": spec["account"],
         "provider": account.get("provider"),
         "model": spec["model"],
         "effort": spec.get("effort"),
     }
-    _write_running(job_dir, **fields)
+    _edit_running(job_dir, lambda fields: fields.update(engine=engine))
+
+
+def _edit_running(job_dir: Path, change: Any) -> None:
+    """Apply `change(fields)` to running.json, if it exists, under _RUNNING_LOCK."""
+    with _RUNNING_LOCK:
+        try:
+            fields = json.loads((job_dir / "running.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            return
+        change(fields)
+        _write_running(job_dir, **fields)
+
+
+def _set_agent_group(job_dir: Path, pgid: int, add: bool) -> None:
+    """Record or drop a run-agent process group in running.json (`agent_groups`)."""
+
+    def change(fields: dict[str, Any]) -> None:
+        groups = [g for g in fields.get("agent_groups", []) if g != pgid]
+        fields["agent_groups"] = [*groups, pgid] if add else groups
+
+    _edit_running(job_dir, change)
+
+
+def _group_alive(pgid: int, job_id: str) -> bool:
+    """True if process group `pgid` still has a process whose command line names `job_id`.
+
+    The job id check guards against a recycled group id: run-agent's command line
+    holds `--job <id>` and the provider's holds the job's worktree or folder path,
+    so an unrelated group that reuses the number does not block the job.
+    """
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # exists, owned by someone else; the command-line check decides
+    except OSError:
+        return False
+    res = subprocess.run(
+        ["ps", "-A", "-o", "pgid=,command="], capture_output=True, text=True
+    )
+    for line in res.stdout.splitlines():
+        group, _, command = line.strip().partition(" ")
+        if group == str(pgid) and job_id in command and "<defunct>" not in command:
+            return True
+    return False
+
+
+def _run_agent_process(
+    hub: Path, job_dir: Path, args: list[str]
+) -> subprocess.CompletedProcess[str]:
+    """Run bin/run-agent in its own process group, recorded in running.json while it runs.
+
+    If the driver dies, the group stays recorded, so detection can see that the
+    provider outlived it. Ctrl-C in the driver is passed on to the group, which is
+    no longer in the terminal's foreground group.
+    """
+    cmd = [sys.executable, str(hub / "bin" / "run-agent"), *args]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    _set_agent_group(job_dir, proc.pid, add=True)
+    try:
+        out, err = proc.communicate()
+    except KeyboardInterrupt:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGINT)
+        raise  # the group stays recorded: the next run or status waits for it
+    _set_agent_group(job_dir, proc.pid, add=False)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 @contextlib.contextmanager
@@ -187,15 +264,18 @@ def _pause(
     (_commit_locked if locked else _commit_stage)(hub, project, job_id, message)
 
 
-def _detect_interrupted(hub: Path, project: str) -> None:
+def _detect_interrupted(hub: Path, project: str) -> set[str]:
     """Pause each job whose recorded worker died mid-stage (owner decision O3 on #15).
 
-    A live worker is left alone. A dead worker's stage that had already ended,
-    or that cannot pause, only loses its stale running.json.
+    A live worker is left alone. A dead driver whose agent process group still
+    runs is left alone too; those job ids are returned so `run` does not drive
+    them. A dead worker's stage that had already ended, or that cannot pause,
+    only loses its stale running.json.
     """
+    held: set[str] = set()
     root = jobs_dir(hub, project)
     if not root.is_dir():
-        return
+        return held
     for job_dir in sorted(root.iterdir()):
         rf = job_dir / "running.json"
         if not rf.exists() or not (job_dir / "job.json").exists():
@@ -218,6 +298,26 @@ def _detect_interrupted(hub: Path, project: str) -> None:
                 running = {}
             pid = running.get("pid")
             if isinstance(pid, int) and _board.is_alive(pid):
+                continue
+            groups = running.get("agent_groups") or []
+            alive = [
+                g
+                for g in groups
+                if isinstance(g, int) and _group_alive(g, job_dir.name)
+            ]
+            if alive:
+                # The provider outlived its driver and may still write: never reset under it.
+                print(
+                    f"[{project}/{job_dir.name}] {running.get('stage')}: its driver "
+                    f"(pid {pid}) is gone, but agent process group "
+                    f"{', '.join(map(str, alive))} is still running, so the job is left "
+                    "alone. Wait for it to end, or stop it with "
+                    + " and ".join(f"`kill -TERM -{g}`" for g in alive)
+                    + ", then run `fabrikmsta status` again.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                held.add(job_dir.name)
                 continue
             job = load_json(job_dir / "job.json")
             stage_round = (job.get("stage"), job.get("round"))
@@ -259,6 +359,7 @@ def _detect_interrupted(hub: Path, project: str) -> None:
                 )
                 continue
             rf.unlink(missing_ok=True)
+    return held
 
 
 def _record_attempt(
@@ -374,8 +475,9 @@ def _run_role(
     worktree: Path,
 ) -> None:
     """Run a role on its account; try the next `fallback` entry only when run-agent
-    exits 4 (model unavailable). Quota or a killed run raises Paused; any other
-    failure raises FabrikmstaError. Every call appends one `attempts` entry."""
+    exits 4 (model unavailable). Every failed run raises Paused with its stop
+    reason (quota-paused, interrupted, auth or error); the caller pauses or fails
+    the stage. Every call appends one `attempts` entry."""
     job_dir = jobs_dir(hub, project) / job["id"]
     prompt_file = job_dir / "logs" / f"{stage}-r{job['round']}.prompt.md"
     stage_vars = _stage_vars(job, pcfg, job_dir, output_file)
@@ -435,21 +537,21 @@ def _run_role(
         if spec.get("effort"):
             args += ["--effort", spec["effort"]]
         start, t0 = utc_now(), time.time()
-        res = _py_bin(hub, "run-agent", *args, check=False)
+        res = _run_agent_process(hub, job_dir, args)
         outcome = _record_attempt(
             hub, project, job, stage, spec, gcfg, res.returncode, start, t0
         )
         if res.returncode == 0:
             return
         detail = (res.stderr or res.stdout).strip()
-        if outcome in {"quota", "interrupted"}:
+        if res.returncode != 4 or i == len(attempts) - 1:
             output_file.unlink(missing_ok=True)
+            # #12: auth and every other failure stop for the owner; no automatic retry.
+            reason = STOP_REASON.get(outcome, "error")
             raise Paused(
-                "quota-paused" if outcome == "quota" else "interrupted",
+                reason,
                 f"run-agent failed (exit {res.returncode}, {outcome}): {detail}",
             )
-        if res.returncode != 4 or i == len(attempts) - 1:
-            raise FabrikmstaError(f"run-agent failed (exit {res.returncode}): {detail}")
         nxt = attempts[i + 1]
         print(
             f"[{project}/{job['id']}] {stage}: {spec['account']}:{spec['model']} "
@@ -607,8 +709,8 @@ def drive_job(
                         "interrupted", f"gate killed by signal {-res.returncode}"
                     )
                 else:
-                    raise FabrikmstaError(
-                        res.stderr.strip() or f"gate error ({res.returncode})"
+                    raise Paused(
+                        "error", res.stderr.strip() or f"gate error ({res.returncode})"
                     )
 
             elif stage == "review":
@@ -710,7 +812,7 @@ def drive_job(
             elif isinstance(exc, Paused):
                 exc = FabrikmstaError(
                     f"{exc}; {stage} cannot pause, so the stage failed: run it again "
-                    "once the account can work"
+                    "once its cause is fixed"
                 )
             elif not isinstance(exc, Exception):
                 # Ctrl-C or exit: keep running.json so the next run or status pauses the stage.
@@ -741,7 +843,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
     pcfg = load_project_config(hub, project)
     concurrency = int(pcfg["concurrency"])
     touched: list[str] = []
-    _detect_interrupted(hub, project)
+    held = _detect_interrupted(hub, project)
 
     if issue is not None:
         q = _py_bin(hub, "job", "queue", "--project", project).stdout
@@ -757,6 +859,9 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
                 hub, "job", "create", "--project", project, str(issue)
             ).stdout.strip()
         )
+        if job_id in held:
+            print(f"{project}/{job_id}: left alone, see above", file=sys.stderr)
+            return 1
         try:
             final = drive_job(hub, project, job_id)
         except FabrikmstaError as exc:
@@ -781,6 +886,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
                     action == "resume"
                     and jid not in active.values()
                     and jid not in failed
+                    and jid not in held
                     and len(active) < concurrency
                 ):
                     if jid not in touched:
