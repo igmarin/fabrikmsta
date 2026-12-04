@@ -371,6 +371,48 @@ class TestJobSpine(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("ends at ready-pr, not merge", res.stderr)
 
+    def _job_at_ready(self) -> str:
+        job_id, job_dir, wt = self._job_in_build()
+        self._commit(wt, "a.txt", push=True)
+        self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        run = self.fx.run_bin
+        for step in ("gate", "review", "approve", "ready"):
+            if step == "review":
+                self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
+            if step == "approve":
+                (job_dir / "round-1" / "review-code.md").write_text("VERDICT: PASS\n")
+            if step == "ready":
+                (job_dir / "decision.md").write_text("APPROVE\n\n## Summary\n- Ok.\n")
+            res = run("job", "advance", "--project", "demo", job_id, step)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["stop_reason"], "pr-ready")
+        return job_id
+
+    def _gh_merge_calls(self) -> list[list[str]]:
+        calls = [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
+        return [c for c in calls if c[:2] == ["pr", "merge"]]
+
+    def test_merge_refuses_a_ready_job_whose_end_is_not_merge(self) -> None:
+        job_id = self._job_at_ready()
+        res = self.fx.run_bin("job", "merge", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(
+            f"{job_id} ends at ready-pr: the owner merges the PR on GitHub", res.stderr
+        )
+        self.assertEqual(self._gh_merge_calls(), [])
+        self.assertEqual(self._job(job_id)["stage"], "ready")
+
+    def test_merge_records_a_pr_the_owner_merged(self) -> None:
+        job_id = self._job_at_ready()
+        state = json.loads(self.fx.gh_state.read_text())
+        state["prs"][0]["state"] = "MERGED"
+        self.fx.gh_state.write_text(json.dumps(state))
+        res = self.fx.run_bin("job", "merge", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["stage"], "merged")
+        self.assertEqual(self._gh_merge_calls(), [])
+
     def test_create_refuses_when_config_has_no_stop_labels(self) -> None:
         cfg_path = self.fx.hub / "config.json"
         gcfg = json.loads(cfg_path.read_text())

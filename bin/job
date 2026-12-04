@@ -801,6 +801,13 @@ class JobContext:
             self.save(self.advance(self.sync(job), "merged"))
             print(f"{job['id']}: merged PR #{job['pr']}")
             return
+        end = end_in_force(job, self.pcfg)
+        # Any process with the hub can run this; only a merge end lets it merge.
+        require(
+            job["stage"] != "ready" or end == "merge",
+            f"{job['id']} ends at {end}: the owner merges the PR on GitHub; "
+            "run this again afterwards to record it",
+        )
 
         def fail(why: str) -> None:
             self._escalate_doc(job, why)
