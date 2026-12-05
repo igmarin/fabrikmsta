@@ -44,19 +44,20 @@ TRANSITIONS: dict[str, set[str]] = {
     "needs-info": {"build", "rejected"},
     "build": {"gate", "needs-human", "paused"},
     "gate": {"review", "build", "needs-human", "paused"},
-    "review": {"approve", "build", "needs-human", "paused"},
-    "approve": {"ready", "merging", "needs-human"},
+    # After review the job goes to its end: ready (draft-pr, ready-pr) or merging.
+    "review": {"ready", "merging", "build", "needs-human", "paused"},
     "ready": {"merged", "build", "rejected"},
     "merging": {"merged", "needs-human"},
     "needs-human": {"build", "rejected"},
     # Only back to the stage it left (`paused_from`); `advance` enforces that.
-    "paused": {"build", "gate", "review", "approve"},
+    "paused": {"build", "gate", "review", "ready", "merging"},
 }
 # (from, to) -> the stop it passes. The job waits paused at the start of `to`
 # until `job approve`: after a gate PASS for build, after every review round for review.
 APPROVAL_STOPS = {
     ("gate", "review"): "build",
-    ("review", "approve"): "review",
+    ("review", "ready"): "review",
+    ("review", "merging"): "review",
     ("review", "build"): "review",
 }
 
@@ -345,7 +346,6 @@ class JobContext:
             job["gate"] = parse_header(checks).get("GATE") if checks.exists() else None
             if job["stage"] in {
                 "review",
-                "approve",
                 "ready",
                 "merging",
                 "merged",
@@ -513,7 +513,8 @@ class JobContext:
                 else f"{target} is paused ({job['stop_reason']}), not waiting for "
                 f"approval; continue it with `fabrikmsta resume {target}`",
             )
-            self.require_slot(job["id"])
+            if stage not in WAITING:  # leaving a review stop for `ready` takes no slot
+                self.require_slot(job["id"])
 
         elif old == "needs-info":  # -> build: the owner edited the ticket
             self.require_slot(job["id"])
@@ -611,8 +612,18 @@ class JobContext:
         elif old == "review":
             self._check_reviews_done(job)
             changes = [r for r, v in job["reviews"].items() if v == "CHANGES"]
-            if stage == "approve":
+            if stage in {"ready", "merging"}:
                 require(not changes, f"reviews requested CHANGES: {', '.join(changes)}")
+                end = end_in_force(job, self.pcfg)
+                require(
+                    stage == "ready" or end == "merge",
+                    f"{job['id']} ends at {end}, not merge; advance to `ready` instead",
+                )
+                # No approver (#25): the runner writes why the job reached its end.
+                (d / "decision.md").write_text(
+                    f"READY\n\n## Summary\n- Round {job['round']}: gate PASS, "
+                    f"reviews PASS ({', '.join(job['reviews'])}).\n"
+                )
             else:
                 require(changes, "all reviews passed")
                 last = job["round"] >= job["round_limit"]
@@ -627,17 +638,6 @@ class JobContext:
                     )
                 else:
                     self._next_round(job)
-
-        elif old == "approve":
-            want = "APPROVE" if stage in {"ready", "merging"} else "ESCALATE"
-            line = first_line(d / "decision.md")
-            require(line == want, f"decision.md starts with {line!r}, not {want}")
-            if stage == "merging":
-                end = end_in_force(job, self.pcfg)
-                require(
-                    end == "merge",
-                    f"{job['id']} ends at {end}, not merge; advance to `ready` instead",
-                )
 
         elif old in {"needs-human", "ready"} and stage == "build":
             feedback = sorted(d.glob("feedback-*.md"))
@@ -654,6 +654,14 @@ class JobContext:
                 else self.labels["ready"]
             )
             self.label("issue", job["issue"], remove=rem)
+
+        stop = APPROVAL_STOPS.get((old, stage))
+        # A job made before stops existed has no list: the project's current one is used.
+        # Before the ready side effects: a review stop holds the PR as it is.
+        if stop and stop in job.get("stops_in_force", self.pcfg["stops"]):
+            job["paused_from"], job["stop_reason"] = stage, f"approval: {stop}"
+            job["handoff"] = None
+            stage = "paused"
 
         if stage in {"needs-human", "ready"}:
             heading = (
@@ -680,12 +688,6 @@ class JobContext:
 
         if old in {"build", "gate"} and Path(job["worktree"]).exists():
             job["stage_commit"] = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
-        stop = APPROVAL_STOPS.get((old, stage))
-        # A job made before stops existed has no list: the project's current one is used.
-        if stop and stop in job.get("stops_in_force", self.pcfg["stops"]):
-            job["paused_from"], job["stop_reason"] = stage, f"approval: {stop}"
-            job["handoff"] = None
-            stage = "paused"
         if stage == "ready":
             end = end_in_force(job, self.pcfg)
             job["stop_reason"] = "pr-draft" if end == "draft-pr" else "pr-ready"
@@ -867,11 +869,9 @@ class JobContext:
 
     def cmd_merge(self, job: dict[str, Any]) -> None:
         self.sync(job)
-        if job["stage"] == "approve":
-            self.save(self.advance(job, "merging"))
         if job["stage"] not in {"merging", "ready"}:
             raise FabrikmstaError(
-                f"{job['id']} is in {job['stage']}, not approve/merging/ready"
+                f"{job['id']} is in {job['stage']}, not merging/ready"
             )
         if job["pr"] and self.pr_state(job) == "MERGED":
             self.save(self.advance(self.sync(job), "merged"))

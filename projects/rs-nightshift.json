@@ -32,15 +32,6 @@
         "~/.agents/skills/rust-best-practices"
       ]
     },
-    "approver": {
-      "profile": "orchestrator",
-      "fallback": [
-        {
-          "profile": "reviewer-cross",
-          "effort": "high"
-        }
-      ]
-    },
     "plan": {
       "profile": "builder",
       "skills": [

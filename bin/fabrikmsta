@@ -720,10 +720,9 @@ def drive_job(
                 _py_bin(hub, "job", "sync", "--project", project, job_id)
                 synced = load_json(job_dir / "job.json")
                 changes = [r for r, v in synced["reviews"].items() if v == "CHANGES"]
-                if not changes:
-                    _py_bin(
-                        hub, "job", "advance", "--project", project, job_id, "approve"
-                    )
+                if not changes:  # on to the job's end; no approver (#25)
+                    end = "merging" if end_in_force(job, pcfg) == "merge" else "ready"
+                    _py_bin(hub, "job", "advance", "--project", project, job_id, end)
                 else:
                     nxt = (
                         "needs-human"
@@ -731,43 +730,6 @@ def drive_job(
                         else "build"
                     )
                     _py_bin(hub, "job", "advance", "--project", project, job_id, nxt)
-
-            elif stage == "approve":
-                out = job_dir / "decision.md"
-                _run_role(
-                    hub,
-                    project,
-                    pcfg,
-                    job,
-                    "approve",
-                    "approver.md",
-                    roles["approver"],
-                    "read-only",
-                    out,
-                    Path(job["worktree"]),
-                )
-                dec = first_line(out)
-                if dec == "APPROVE":
-                    if end_in_force(job, pcfg) == "merge":
-                        _py_bin(hub, "job", "merge", "--project", project, job_id)
-                    else:
-                        _py_bin(
-                            hub, "job", "advance", "--project", project, job_id, "ready"
-                        )
-                elif dec == "ESCALATE":
-                    _py_bin(
-                        hub,
-                        "job",
-                        "advance",
-                        "--project",
-                        project,
-                        job_id,
-                        "needs-human",
-                    )
-                else:
-                    raise FabrikmstaError(
-                        f"{job_id}: invalid decision.md header {dec!r}"
-                    )
 
             elif stage == "merging":
                 _py_bin(hub, "job", "merge", "--project", project, job_id)

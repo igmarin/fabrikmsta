@@ -153,17 +153,7 @@ class TestJobSpine(unittest.TestCase):
         self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))  # AC-6
 
         _reviews(job_dir, "PASS")
-        self.assertEqual(
-            self.fx.run_bin(
-                "job", "advance", "--project", "demo", job_id, "approve"
-            ).returncode,
-            0,
-        )
-
-        (job_dir / "decision.md").write_text(
-            "APPROVE\n\n## Summary\n- Ready for merge.\n"
-        )
-        # end: ready-pr -> merging is refused, ready succeeds
+        # No approver (#25): review goes to the end. ready-pr refuses merging.
         refused = self.fx.run_bin(
             "job", "advance", "--project", "demo", job_id, "merging"
         )
@@ -176,6 +166,35 @@ class TestJobSpine(unittest.TestCase):
         self.assertEqual(job_after["stage"], "ready")
         self.assertEqual(job_after["pr"], 99)
         self.assertEqual(job_after["stop_reason"], "pr-ready")
+        # The runner, not an approver, writes why the job reached its end.
+        self.assertEqual(
+            (job_dir / "decision.md").read_text(),
+            "READY\n\n## Summary\n- Round 1: gate PASS, reviews PASS (code, security).\n",
+        )
+        calls = [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
+        self.assertIn(["pr", "ready", "99"], calls)
+
+    def test_review_with_changes_cannot_reach_the_end(self) -> None:
+        job_id, job_dir, wt = self._job_in_build()
+        self._commit(wt, "a.txt", push=True)
+        self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        run = self.fx.run_bin
+        self.assertEqual(
+            run("job", "advance", "--project", "demo", job_id, "gate").returncode, 0
+        )
+        self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
+        self.assertEqual(
+            run("job", "advance", "--project", "demo", job_id, "review").returncode, 0
+        )
+        _reviews(job_dir, "CHANGES")
+        res = run("job", "advance", "--project", "demo", job_id, "ready")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("reviews requested CHANGES: code, security", res.stderr)
+        (job_dir / "round-1" / "review-security.md").unlink()
+        res = run("job", "advance", "--project", "demo", job_id, "ready")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("round 1 missing reviews: security", res.stderr)
 
     def _head(self, wt: Path) -> str:
         return subprocess.run(
@@ -367,9 +386,6 @@ class TestJobSpine(unittest.TestCase):
         res = run("job", "approve", "--project", "demo", job_id)
         self.assertEqual(res.returncode, 0, res.stderr)
         _reviews(job_dir, "PASS")
-        res = run("job", "advance", "--project", "demo", job_id, "approve")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        (job_dir / "decision.md").write_text("APPROVE\n\n## Summary\n- Ok.\n")
         res = run("job", "advance", "--project", "demo", job_id, "merging")
         self.assertEqual(res.returncode, 1)
         self.assertIn("ends at ready-pr, not merge", res.stderr)
@@ -380,13 +396,11 @@ class TestJobSpine(unittest.TestCase):
         self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
         (job_dir / "build.md").write_text("STATUS: READY\n")
         run = self.fx.run_bin
-        for step in ("gate", "review", "approve", "ready"):
+        for step in ("gate", "review", "ready"):
             if step == "review":
                 self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
-            if step == "approve":
-                _reviews(job_dir, "PASS")
             if step == "ready":
-                (job_dir / "decision.md").write_text("APPROVE\n\n## Summary\n- Ok.\n")
+                _reviews(job_dir, "PASS")
             res = run("job", "advance", "--project", "demo", job_id, step)
             self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._job(job_id)["stop_reason"], "pr-ready")

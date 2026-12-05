@@ -32,15 +32,6 @@
     "build": {
       "profile": "builder"
     },
-    "approver": {
-      "profile": "orchestrator",
-      "fallback": [
-        {
-          "profile": "reviewer-cross",
-          "effort": "high"
-        }
-      ]
-    },
     "plan": {
       "profile": "builder"
     },

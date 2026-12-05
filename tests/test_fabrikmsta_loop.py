@@ -50,21 +50,15 @@ class TestFabrikmstaLoop(unittest.TestCase):
         self.fx.cleanup()
 
     def _install_fake_providers(self) -> None:
-        # Fake claude handles the approver (fable) and any claude reviewer
+        # Fake claude answers as any claude reviewer; `first` is the prompt's first line.
         claude_bin = self.fx.fake_bin / "claude"
         self.calls = self.fx.tmp / "provider-calls.jsonl"
         claude_bin.write_text(f"""#!/usr/bin/env python3
 import json, os, sys
-from pathlib import Path
-with open({str(self.calls)!r}, "a") as f:
-    f.write(json.dumps({{"bin": "claude", "model": sys.argv[sys.argv.index("--model") + 1], "env": dict(os.environ)}}) + "\\n")
 prompt = sys.argv[-1]
-if "final **approver**" in prompt:
-    out = prompt.split("Write exactly one file: `", 1)[1].split("`", 1)[0]
-    Path(out).write_text("APPROVE\\n\\n## Summary\\n- All checks and reviews passed.\\n")
-    print(json.dumps({{"result": "APPROVE", "total_cost_usd": 0.03}}))
-else:
-    print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Local MLX review ok.\\n"}}))
+with open({str(self.calls)!r}, "a") as f:
+    f.write(json.dumps({{"bin": "claude", "model": sys.argv[sys.argv.index("--model") + 1], "first": prompt.splitlines()[0], "env": dict(os.environ)}}) + "\\n")
+print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Review ok.\\n", "total_cost_usd": 0.02}}))
 """)
         os.chmod(claude_bin, 0o755)
 
@@ -76,7 +70,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 with open({str(self.calls)!r}, "a") as f:
-    f.write(json.dumps({{"bin": "codex", "model": args[args.index("-m") + 1], "env": dict(os.environ)}}) + "\\n")
+    f.write(json.dumps({{"bin": "codex", "model": args[args.index("-m") + 1], "first": args[-1].splitlines()[0], "env": dict(os.environ)}}) + "\\n")
 wt = Path(args[args.index("-C") + 1])
 prompt = args[-1]
 out_file = prompt.split("Write your final build report to `", 1)[1].split("`", 1)[0]
@@ -139,8 +133,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(
             log,
             [
-                f"{jid} approve r1 -> ready",
-                f"{jid} review r1 -> approve",
+                f"{jid} review r1 -> ready",
                 f"{jid} gate r1 -> review",
                 f"{jid} build r1 -> gate",
                 f"{jid} create r0 -> build",
@@ -150,12 +143,16 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             self.assertRegex(line, rf"^{jid} \S+ r\d+ -> \S+$")
         self.assertEqual(
             [(a["role"], a["outcome"]) for a in job["attempts"]],
-            [
-                ("build", "ok"),
-                ("review-code", "ok"),
-                ("approve", "ok"),
-            ],
+            [("build", "ok"), ("review-code", "ok")],
         )
+        # AC-7: the providers saw only the builder and the reviewer, no other role.
+        self.assertEqual(
+            [(c["bin"], c["first"].split("**")[1]) for c in self._calls()],
+            [("codex", "builder"), ("claude", "code reviewer")],
+        )
+        self.assertEqual(
+            (job_dir / "decision.md").read_text().splitlines()[0], "READY"
+        )  # written by the runner, not by a model
 
     def test_ticket_without_criteria_waits_until_its_body_is_edited(self) -> None:
         # AC-2: needs-info at create with a comment naming the section; an edit moves it on.
@@ -227,6 +224,23 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         job = self._run_one(43, "Merge end")
         self.assertEqual((job["stage"], job["stop_reason"]), ("merged", None))
         self.assertIn(["pr", "merge", "42", "--squash"], self._gh_calls())
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(
+            log[:2],
+            [f"{job['id']} merging r1 -> merged", f"{job['id']} review r1 -> merging"],
+        )
+
+    def test_review_stop_then_approve_merges_on_a_merge_end(self) -> None:
+        self._set_project(end="merge", review_mode="blocking", stops=["review"])
+        job = self._run_one(44, "Merge after stop")
+        self.assertEqual(
+            (job["paused_from"], job["stop_reason"]), ("merging", "approval: review")
+        )
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
+        res = self._approve(job["id"])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job_by_id(job["id"])["stage"], "merged")
+        self.assertIn(["pr", "merge", "42", "--squash"], self._gh_calls())
 
     def test_project_edited_away_from_merge_stops_a_running_job_at_ready(self) -> None:
         # The job was created with end: merge; the file now says ready-pr. It must not merge.
@@ -265,16 +279,17 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         return [a["role"] for a in job["attempts"]]
 
     def test_project_review_stop_waits_for_approval(self) -> None:
-        # AC-2, first half: the job stops after review, before the approver runs.
+        # AC-2, first half: the job stops after review, before it reaches its end.
         self._set_project(stops=["review"])
         job = self._run_one(46, "Review stop")
         self.assertEqual(
             (job["stage"], job["stop_reason"], job["paused_from"]),
-            ("paused", "approval: review", "approve"),
+            ("paused", "approval: review", "ready"),
         )
         self.assertEqual(job["stops_in_force"], ["review"])
-        self.assertNotIn("approve", self._roles_run(job))
-        self.assertTrue(self._pr()["isDraft"])
+        self.assertEqual(self._roles_run(job), ["build", "review-code"])
+        self.assertTrue(self._pr()["isDraft"])  # not marked ready before he approves
+        self.assertFalse(any(c[:2] == ["pr", "comment"] for c in self._gh_calls()))
         log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
         self.assertEqual(log[0], f"{job['id']} review r1 -> paused")
 
@@ -373,16 +388,15 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         job = self._job_by_id(job["id"])
         self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
-        self.assertEqual(self._roles_run(job)[-1], "approve")
-        self.assertIn(["pr", "ready", "42"], self._gh_calls())
+        self.assertEqual(self._roles_run(job), ["build", "review-code"])
+        self.assertEqual(
+            [c for c in self._gh_calls() if c[:2] == ["pr", "ready"]],
+            [["pr", "ready", "42"]],
+        )
         log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
         self.assertEqual(
-            log[:3],
-            [
-                f"{job['id']} approve r1 -> ready",
-                f"{job['id']} paused r1 -> approve",
-                f"{job['id']} review r1 -> paused",
-            ],
+            log[:2],
+            [f"{job['id']} paused r1 -> ready", f"{job['id']} review r1 -> paused"],
         )
         again = self._approve(job["id"])  # AC-7: nothing left to approve
         self.assertEqual(again.returncode, 1)
@@ -397,8 +411,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         job = self._job_by_id(job["id"])
         self.assertEqual(job["stop_reason"], "approval: review")
-        self.assertIn("review-code", self._roles_run(job))
-        self.assertNotIn("approve", self._roles_run(job))
+        self.assertEqual(self._roles_run(job), ["build", "review-code"])
         res = self._approve(job["id"])
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertEqual(self._job_by_id(job["id"])["stop_reason"], "pr-ready")

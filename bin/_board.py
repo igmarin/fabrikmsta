@@ -25,7 +25,6 @@ from _common import (
 
 STAGE_ROLE = {
     "build": "build",
-    "approve": "approver",
 }
 WAITING = {"needs-info", "needs-human"}
 # Stages where the job waits for the owner (bin/job WAITING minus nothing: it stops there).
@@ -319,7 +318,7 @@ def roles_summary(
     used = pcfg.get("profiles_used") or {}
     rows = [
         _role_row(r, spec, accounts, used.get(f"roles.{r}"))
-        for r in ("plan", "build", "verifier", "approver")
+        for r in ("plan", "build", "verifier")
         if isinstance(spec := (pcfg.get("roles") or {}).get(r), dict)
     ]
     rows += [
