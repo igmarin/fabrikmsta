@@ -165,6 +165,10 @@ class TestWaitingStatus(unittest.TestCase):
                 {"stage": "needs-info", "stop_reason": None},
                 "answer on issue #29, then fabrikmsta run --project demo",
             ),
+            30: (
+                {"stage": "ready", "stop_reason": "pr-ready", "pr": None},
+                'fabrikmsta feedback --project demo 030-x "<what to change>"',
+            ),
         }
         for n, (fields, _) in cases.items():
             self._job("demo", f"{n:03d}-x", **fields)

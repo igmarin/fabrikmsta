@@ -891,9 +891,11 @@ def _cap_line(hub: Path, project: str, cap: int) -> str | None:
     ]
     if len(waiting) < cap:
         return None
+    if not waiting:
+        return f"{project}: no new job, max_waiting_prs is 0 in config.json; raise it to start new jobs"
     return (
         f"{project}: no new job, {len(waiting)} PRs wait for you and max_waiting_prs "
-        f"is {cap} ({', '.join(waiting) or 'none'}); merge or reject one first"
+        f"is {cap} ({', '.join(waiting)}); merge or reject one first"
     )
 
 
@@ -1278,7 +1280,7 @@ def _moves_on(project: str, job: dict[str, Any]) -> str:
         return f"fabrikmsta {'approve' if approval else 'resume'} {project}/{jid}"
     feedback = f'fabrikmsta feedback --project {project} {jid} "<what to change>"'
     if stage == "ready":
-        return f"merge PR #{job.get('pr')}, or {feedback}"
+        return f"merge PR #{job['pr']}, or {feedback}" if job.get("pr") else feedback
     if stage == "needs-human":
         return f'{feedback}, or fabrikmsta reject --project {project} {jid} "<why>"'
     return (

@@ -1236,6 +1236,23 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.assertEqual(self._demo_jobs(), [])
         self.assertEqual(len(self._cap_lines(res.stdout)), 1)
         self.assertNotIn("no runnable", res.stdout)
+        (line,) = self._cap_lines(res.stdout)
+        self.assertIn("max_waiting_prs is 0 in config.json", line)
+        self.assertNotIn("merge or reject", line)
+
+    def test_cap_counts_a_project_whose_file_fails_to_load(self) -> None:
+        self._set_cap(1)
+        (waiting,) = self._jobs_elsewhere(("ready", "pr-ready"))
+        (self.fx.hub / "projects" / "other.json").write_text("{broken")
+        corrupt = self.fx.hub / "state/other/jobs/009-corrupt"
+        corrupt.mkdir()
+        (corrupt / "job.json").write_text("[")  # left out of the count, no crash
+        self.fx.set_issue(60, title="Still held")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._demo_jobs(), [])
+        (line,) = self._cap_lines(res.stdout)
+        self.assertIn(waiting, line)
 
     def test_cap_missing_from_config_is_three(self) -> None:
         self._set_cap(None)
