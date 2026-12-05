@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
 import subprocess
 import urllib.parse
 from datetime import datetime, timezone
@@ -29,6 +30,8 @@ STAGE_ROLE = {
     "approve": "approver",
 }
 WAITING = {"needs-info", "needs-human"}
+# Stages where the job waits for the owner (bin/job WAITING minus nothing: it stops there).
+OWNER_STAGES = {"needs-info", "needs-human", "ready", "paused"}
 ALLOWED_EXACT = {"/", "/dashboard.html", "/api/state"}
 
 
@@ -175,6 +178,55 @@ def _review_status(job_dir: Path, job: dict[str, Any]) -> dict[str, str]:
     return status
 
 
+def _last_account(job: dict[str, Any]) -> str | None:
+    attempts = job.get("attempts")
+    last = attempts[-1] if isinstance(attempts, list) and attempts else None
+    account = last.get("account") if isinstance(last, dict) else None
+    return account if isinstance(account, str) else None
+
+
+def _criteria_passing(job_dir: Path) -> str | None:
+    """ "n/m" from the newest round's evidence.json, or None if absent or malformed.
+
+    Only `exit_status` is read. A row passes on the integer 0; a bool, string or
+    missing key is malformed (False == 0 in Python, so bool is checked first).
+    """
+    rounds = [
+        (int(m.group(1)), p)
+        for p in job_dir.glob("round-*/evidence.json")
+        if (m := re.fullmatch(r"round-(\d+)", p.parent.name))
+    ]
+    if not rounds:
+        return None
+    try:
+        rows = json.loads(max(rounds)[1].read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rows, list) or not rows:
+        return None
+    passed = 0
+    for row in rows:
+        if not isinstance(row, dict) or "exit_status" not in row:
+            return None
+        code = row["exit_status"]
+        if code is not None and (isinstance(code, bool) or not isinstance(code, int)):
+            return None
+        passed += code == 0
+    return f"{passed}/{len(rows)}"
+
+
+def _waiting_since(job: dict[str, Any]) -> str | None:
+    """When the job started waiting for the owner (bin/job stamps `ended` on entry)."""
+    ended = job.get("ended")
+    if job["stage"] not in OWNER_STAGES or not isinstance(ended, str):
+        return None
+    try:
+        _epoch(ended)
+    except ValueError:
+        return None
+    return ended
+
+
 def job_view(
     hub: Path,
     project: str,
@@ -225,6 +277,12 @@ def job_view(
         if running
         else _last_error(job_dir, job, started, event_error),
         "waiting_reason": _waiting_reason(job_dir, stage),
+        "stop_reason": job["stop_reason"]
+        if isinstance(job.get("stop_reason"), str)
+        else None,
+        "account": _last_account(job),
+        "criteria_passing": _criteria_passing(job_dir),
+        "waiting_since": _waiting_since(job),
         "review_status": _review_status(job_dir, job),
     }
 
@@ -289,6 +347,42 @@ def roles_summary(
     return rows
 
 
+def _waiting_list(projects: dict[str, Any]) -> list[dict[str, Any]]:
+    """Jobs waiting for the owner across projects, oldest first; no timestamp sorts last."""
+    rows = [
+        {
+            "project": name,
+            **{
+                k: v[k]
+                for k in (
+                    "id",
+                    "issue",
+                    "title",
+                    "stage",
+                    "stop_reason",
+                    "waiting_reason",
+                    "account",
+                    "criteria_passing",
+                    "waiting_since",
+                )
+                if k in v
+            },
+        }
+        for name, p in projects.items()
+        for v in p["jobs"]
+        if v["stage"] in OWNER_STAGES and not v["running"]
+    ]
+    rows.sort(
+        key=lambda r: (
+            r["waiting_since"] is None,
+            _epoch(r["waiting_since"]) if r["waiting_since"] else 0.0,
+            r["project"],
+            str(r["id"]),
+        )
+    )
+    return rows
+
+
 def build_state(hub: Path) -> dict[str, Any]:
     """The /api/state payload for every registered project."""
     # Read once per render for display. load_project_config still reads and
@@ -319,7 +413,7 @@ def build_state(hub: Path) -> dict[str, Any]:
             "roles": roles_summary(pcfg, accounts),
             "jobs": views,
         }
-    return {"projects": projects}
+    return {"projects": projects, "waiting": _waiting_list(projects)}
 
 
 def serve_route(url_path: str) -> str | None:
