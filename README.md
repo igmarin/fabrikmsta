@@ -2,21 +2,17 @@
 
 [![CI](https://github.com/igmarin/fabrikmsta/actions/workflows/ci.yml/badge.svg)](https://github.com/igmarin/fabrikmsta/actions/workflows/ci.yml)
 
-A personal software factory: it turns GitHub issues labeled `a-chambear` into tested, reviewed pull requests, for any local repository, from one hub on your Mac.
+A multi-provider software factory: it turns a GitHub issue labeled `a-chambear` into a tested, reviewed pull request, for any local repository, from one hub on your Mac.
 
-It is built for one person who runs agent teams across personal, open source and client projects at the same time, on several accounts (Claude, ChatGPT/Codex, local models through `rapid-mlx`). Planning stays with you: you and an agent write each ticket (description, acceptance criteria, steps to verify) and you set the label. fabrikmsta does the building, checking and reviewing, and shows where every job stands.
+It is built for one person who runs agent teams across personal, open source and client projects at the same time, on several accounts (Claude, ChatGPT/Codex, local models through `rapid-mlx`). Planning stays with you: you and an agent write each ticket (description, acceptance criteria, steps to verify) and you set the label. fabrikmsta does the building, checking, verifying and reviewing, and shows where every job stands.
 
 ## Status
 
-| | |
-| :--- | :--- |
-| **Works today** | A fixed pipeline (intake → spec → build → gate → review → approve), roles on Claude Code, Codex or `rapid-mlx` chosen per project, a kanban board. Documented below. Proof of concept: its only real job so far (rs-nightshift) stopped in `build` |
-| **Being designed** | Jobs whose state lives in files and git instead of a chat session, so they survive a crash or an empty quota and resume on another account; per-project stops (plan, build, review; end at draft PR, ready PR or merge); executed proof for each acceptance criterion; review by a provider other than the builder's. See [the design](docs/designs/durable_agent_jobs_design.md), under review |
-| **Decision** | [ADR-002](docs/decisions.md): grow this runner. machinist is the fallback engine |
+**Works today.** A fixed pipeline (plan → build → gate → verify → review → ready/merge), roles on Claude Code, Codex or `rapid-mlx` chosen per project, and a read-only kanban board.
 
-- **Orchestrator:** Fable 5.2 at `medium` effort; falls back to Opus 5.5 at `high` effort when Fable is unavailable.
-- **Safety default:** nothing merges without you. Approved PRs stop at the `a-chambear:ready` label.
-- **No dependencies:** Python 3.10+ standard library only.
+**Being designed.** Jobs whose state lives in files and git instead of a chat session, so they survive a crash or an empty quota and resume on another account; per-project stops and ends; executed proof for each acceptance criterion; review by a provider other than the builder's. See [the design](docs/designs/durable_agent_jobs_design.md).
+
+**By design.** Nothing merges without you. An approved job stops at the `a-chambear:ready` label unless you set `"end": "merge"` and `"review_mode": "blocking"`. No third-party dependencies: Python 3.10+ standard library only.
 
 The state machine and safety model are a clean-room adaptation of [zazencodes/software-factory-claude-code-v2](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2).
 
@@ -38,9 +34,9 @@ The state machine and safety model are a clean-room adaptation of [zazencodes/so
 | `python3` 3.10+ | Everything | `python3 --version` |
 | `git` | Worktrees, branches | `git --version` |
 | [`gh`](https://cli.github.com/) | Issues, labels, PRs | `gh auth status` (needs push and label rights on the target repo) |
-| `claude` (Claude Code) | Orchestrator roles (`intake`, `approver`), spec, Claude reviewers | `claude --version` |
-| `codex` (OpenAI Codex CLI) | Default `build` role and `medium`-risk reviews | `codex --version` |
-| `rapid-mlx` | Optional. Local `low`-risk and UI reviews | `curl -s 127.0.0.1:8000/v1/models` (or port `8101`) |
+| `claude` (Claude Code) | Planner, builder, reviewers, and the `/fabrikmsta` skill | `claude --version` |
+| `codex` (OpenAI Codex CLI) | Default builder and code reviewers | `codex --version` |
+| `rapid-mlx` | Optional. Local code, ux and ui reviewers | `curl -s 127.0.0.1:8101/v1/models` (or port `8000`) |
 
 You only need the engines your `projects/<name>.json` files use. `fabrikmsta doctor` checks just those (and all of them before any project is registered).
 
@@ -64,7 +60,7 @@ Expected output: one `[ok]` line per installed engine, plus `[warn] projects non
 
 Takes about 10 minutes, plus one pipeline run (usually 5 to 30 minutes, depending on the issue).
 
-1. **Register the repo.** This writes `projects/<name>.json` and `projects/<name>.checks.sh`, and creates the four `a-chambear*` labels on GitHub.
+1. **Register the repo.** This writes `projects/<name>.json` and `projects/<name>.checks.sh`, and creates the `a-chambear*` labels on GitHub.
 
    ```bash
    fabrikmsta init ~/path/to/your-repo
@@ -81,7 +77,7 @@ Takes about 10 minutes, plus one pipeline run (usually 5 to 30 minutes, dependin
 
    Expected: exit code `0`.
 
-3. **Start small.** In `projects/<name>.json`, set `"concurrency": 1` for the first runs and leave `"auto_merge": false`.
+3. **Start small.** In `projects/<name>.json`, set `"concurrency": 1` for the first runs and leave `"end": "ready-pr"`.
 
 4. **Queue one issue.** On GitHub, add the label `a-chambear` to one small, well-described issue.
 
@@ -91,7 +87,7 @@ Takes about 10 minutes, plus one pipeline run (usually 5 to 30 minutes, dependin
    fabrikmsta run --project <name> --issue <number>
    ```
 
-   Expected: the last line reads `<name>/<job-id>: finished at ready` (or `needs-human` / `needs-info`, see [Job outcomes](#job-outcomes)).
+   Expected: the last line reads `<name>/<job-id>: finished at ready` (or `paused`, `needs-info` / `needs-human`, see [Job outcomes](#job-outcomes)).
 
 6. **Review and merge the PR on GitHub.** `fabrikmsta status --project <name>` shows the PR number, rounds, cost and elapsed time.
 
@@ -103,85 +99,51 @@ fabrikmsta run --project <name>
 
 ---
 
-## Running from Claude Code
-
-Open Claude Code in this hub directory with the orchestrator model:
-
-```bash
-claude --model fable --effort medium
-# If Fable 5.2 is unavailable on your account:
-claude --model opus --effort high
-```
-
-The [`fabrikmsta` skill](.claude/skills/fabrikmsta/SKILL.md) adds these commands. Each one calls the CLI, so behavior is identical to the terminal:
-
-| In Claude Code | Runs |
-| :--- | :--- |
-| `/fabrikmsta run <project> [<issue>]` | `fabrikmsta run --project <project> [--issue <issue>]` |
-| `/fabrikmsta status [<project>]` | `fabrikmsta status [--project <project>]` |
-| `/fabrikmsta feedback <project> <job> <text>` | `fabrikmsta feedback ...`, then re-runs the issue |
-| `/fabrikmsta reject <project> <job> <reason>` | `fabrikmsta reject ...` |
-| `/fabrikmsta init <repo_path>` | `fabrikmsta init <repo_path>` |
-| `/fabrikmsta doctor` | `fabrikmsta doctor` |
-
-Ask "why did job X stop?" and the skill reads the job's `decision.md` or `intake.md` and tells you the exact question, PR link, and next action.
-
----
-
 ## Pipeline
 
-```text
-GitHub issue (label: a-chambear)
-  │
-  ▼
-intake    (orchestrator) ── NEEDS-INFO → comments on the issue, label a-chambear:needs-info
-  │                        REJECT     → comments the reason, removes the a-chambear label
-  ▼ ACCEPT (rescopes oversized asks, rates risk and surfaces)
-route     (script)       picks reviewers from risk + surfaces
-  │
-  ▼
-worktree  (script)       branch fabrikmsta/<job-id> from origin/<base_branch>
-  │
-  ▼
-spec      (configured)   writes spec.md
-  │
-  ▼
-build     (configured)   commits, pushes, opens a Draft PR ("Closes #<n>")
-  │          ▲
-  ▼          │ FAIL
-gate      (script) ──────┘  runs projects/<name>.checks.sh, blocks protected_paths changes
-  │ PASS
-  ▼
-review    (parallel)     ── CHANGES → back to build (up to max_rounds)
-  │ all PASS
-  ▼
-approver  (orchestrator) ─┬─ ESCALATE → PR ready + label a-chambear:needs-human
-                          └─ APPROVE  → PR ready + label a-chambear:ready
-                                        (merged automatically only if auto_merge: true)
+Each job moves through fixed stages. A failed check, a failed criterion or a review that asks for changes sends the job back to `build`; the waiting states (`needs-info`, `needs-human`, `paused`, `ready`) stop it until you act.
+
+```mermaid
+flowchart TD
+    issue(["GitHub issue<br/>`a-chambear`"]) --> plan["plan<br/>write plan.md"]
+
+    plan --> build["build<br/>implement, commit, push"]
+    build --> gate{"gate<br/>checks.sh + protected paths"}
+    gate -->|FAIL| build
+    gate -->|PASS| verify{"verify<br/>replay criterion scripts"}
+    verify -->|criterion fails| build
+    verify -->|all pass| review{"review<br/>parallel reviewers"}
+    review -->|CHANGES| build
+    review -->|no blocking findings| ready["ready<br/>`a-chambear:ready`"]
+    review -->|no blocking findings, end=merge| merging["merging<br/>the runner merges"]
+    ready -->|"you merge on GitHub"| merged(["merged"])
+    merging --> merged(["merged"])
 ```
+
+The two things that can stop a job for you are an approval stop and a waiting state. `stops` lists the stages after which a job waits for your `fabrikmsta approve` (any of `plan`, `build`, `review`); an issue label `a-chambear:stop-<stage>` adds one for that job. `end` lists where a job finishes, most cautious first: `draft-pr`, `ready-pr` or `merge`.
 
 ### Job outcomes
 
 | Stage | Meaning | What you do |
 | :--- | :--- | :--- |
-| `ready` | All checks, reviews and the approver passed | Review and merge the PR on GitHub |
-| `needs-human` | Approver escalated, the builder was blocked, or `max_rounds` ran out | Read `state/<name>/jobs/<job-id>/decision.md`, then `feedback` or `reject` |
-| `needs-info` | Intake needs an answer from the issue author | Reply on the issue, then run again |
-| `rejected` | Intake or you rejected it | Nothing |
-| `merged` | Merged (only with `auto_merge: true`, or you merged a `ready` PR) | Nothing |
+| `ready` | Checks, criterion scripts and reviews all passed | Review and merge the PR on GitHub |
+| `needs-human` | The builder was blocked, or `max_rounds` ran out | Read `state/<name>/jobs/<job-id>/decision.md`, then `feedback` or `reject` |
+| `needs-info` | The job needs an answer from the issue author | Reply on the issue, then run again |
+| `paused` | A quota, an auth failure or a kill stopped a stage | Fix the cause, then `fabrikmsta resume` |
+| `rejected` | You or the job rejected it | Nothing |
+| `merged` | Merged (only with `"end": "merge"`, or you merged a `ready` PR) | Nothing |
 
 ## Roles
 
-Each stage is one role. Prompts live in `prompts/`; engines come from `roles`, `routing` and `surface_reviewers` in `projects/<name>.json`. Every role writes its result to the job folder, `state/<name>/jobs/<job-id>/`. The first line of that file is what moves the job on.
+Each stage is one role. Prompts live in `prompts/`; engines come from `roles` and `reviewers` in `projects/<name>.json`. Every role writes its result to the job folder, `state/<name>/jobs/<job-id>/`. The first line of that file is what moves the job on.
 
-| Role | What it does | Reads | Writes | Results | Default engine |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `intake` | Decides whether the issue is buildable, sets scope, risk and surfaces | `issue.md`, repo conventions | `intake.md` | `DECISION: ACCEPT`, `NEEDS-INFO` or `REJECT` | claude · fable · medium, fallback opus · high |
-| `spec` | Turns the accepted scope into a buildable spec | `issue.md`, `intake.md`, repo | `spec.md` | (no verdict) | claude · sonnet |
-| `build` | Implements the spec, commits, pushes, opens the Draft PR | `spec.md`, `intake.md`; on later rounds the failed checks, reviews and your feedback | code commits, `build.md` | `STATUS: READY` or `BLOCKED` | codex · gpt-6.1-terra · medium |
-| `gate` (script) | Runs `projects/<name>.checks.sh`, blocks changes to `protected_paths` | the worktree | `round-<n>/checks.md`, `checks.log` | pass, or fail (back to `build`) | no model |
-| `review` | Reviews the diff in parallel: one `code` reviewer picked by risk, plus `ux` / `ui` for UI changes and `security` for security changes | diff, `spec.md` | `round-<n>/review-<reviewer>.md` | `VERDICT: PASS` or `CHANGES` | code: low rapid-mlx · qwen3.6, medium codex · gpt-6.1-terra, high claude · opus. ux: claude · sonnet, ui: rapid-mlx · gemma-4, security: claude · opus |
-| `approver` | Final check of every artifact and the diff | everything above | `decision.md` | `APPROVE` or `ESCALATE` | claude · fable · medium, fallback opus · high |
+| Role | What it does | Writes | Verdict |
+| :--- | :--- | :--- | :--- |
+| `planner` | Turns the ticket's acceptance criteria into a plan; writes no code | `plan.md` | (no verdict; the builder builds after you) |
+| `builder` | Implements the plan, commits, pushes | code commits, `build.md` | `STATUS: READY` or `STATUS: BLOCKED` |
+| `gate` (script) | Runs `projects/<name>.checks.sh` and the optional `security_checks` script, blocks changes to `protected_paths` | `round-<n>/checks.md`, `checks.log` | `PASS` or `FAIL` (back to `build`) |
+| `verifier` | Turns each acceptance criterion into a check script the runner replays, no model | check scripts in `checks_dir`, `round-<n>/verifier.md` | (no verdict; the scripts are the proof) |
+| `reviewer` | Reviews the diff in parallel: every reviewer in the `reviewers` map runs each round, in a read-only mode | `round-<n>/review-<name>.md` | a JSON list of findings; blocking ones send the job back to `build` |
 
 The board's roles panel shows the same table for each project as it is configured, including fallbacks and skills.
 
@@ -193,13 +155,13 @@ The board's roles panel shows the same table for each project as it is configure
 
 | Column | Stages | Color |
 | :--- | :--- | :--- |
-| Intake | `intake` | purple |
-| Spec | `spec` | blue |
+| Plan | `plan` | purple |
 | Build | `build` | orange |
 | Gate | `gate` | yellow |
+| Verify | `verify` | blue |
 | Review | `review` | teal |
-| Approve | `approve`, `merging` | pink |
-| Needs you | `needs-info`, `needs-human` | red |
+| Merging | `merging` | pink |
+| Needs you | `needs-info`, `needs-human`, `paused` | red |
 | Ready to merge | `ready` | green |
 | Done | `merged`, `rejected` | grey |
 
@@ -208,7 +170,7 @@ Each card's status line tells you whether work is happening:
 - **● running 4m12s** (pulsing green): a worker process is alive for this job. The timer is the time in the current stage.
 - **stopped: build failed** (red), plus the provider's error: the last run failed. Fix the cause, then run `fabrikmsta run` again to resume.
 - **idle · run fabrikmsta run to continue** (grey): nothing is running and nothing failed, for example after you pressed Ctrl-C.
-- In **Needs you**: why the job is waiting (the intake question, the approver's reason, or the build blocker) and for how long.
+- In **Needs you**: why the job is waiting (the question for the issue author, the escalation reason, or the stop cause) and for how long.
 
 The engine line shows the engine of the current role; in Review, one chip per reviewer: ✓ pass, ✗ changes, … still reviewing, – no verdict (the run stopped first). Click a card to read the job's files. The roles panel above the board lists each role's engine, fallbacks and skills, and the project's `concurrency` with how many jobs are running.
 
@@ -223,6 +185,8 @@ The server binds to `127.0.0.1` and serves only the board, `/api/state`, and fil
 | `fabrikmsta doctor` | Checks `gh`, the engines your projects use, and every registered project |
 | `fabrikmsta init <repo_path> [--name N] [--no-labels]` | Registers a repo and creates the `a-chambear*` labels |
 | `fabrikmsta run --project P [--issue N]` | Runs one issue, or every queued issue, until each job reaches a waiting or final stage |
+| `fabrikmsta resume P/<job> [--account A] [--reviewer R]` | Continues a `paused` job, optionally on another account |
+| `fabrikmsta approve P/<job>` | Continues a job stopped at an approval stop |
 | `fabrikmsta status [--project P]` | Job table: stage, round, PR, cost, elapsed time |
 | `fabrikmsta feedback --project P <job> "<text>"` | Sends your instructions to a `ready` or `needs-human` job and queues another build round. Run `fabrikmsta run` afterwards |
 | `fabrikmsta reject --project P <job> "<reason>"` | Closes the PR, removes the labels, marks the job `rejected` |
@@ -237,21 +201,29 @@ The server binds to `127.0.0.1` and serves only the board, `/api/state`, and fil
 | Key | Default | Meaning |
 | :--- | :--- | :--- |
 | `repo_path` | set by `init` | Absolute path to the local clone |
-| `base_branch` | current branch at `init` | Branch that job branches start from and PRs target |
-| `auto_merge` | `false` | `true` lets an approved job run `gh pr merge`. Enable only once you trust a repo's checks and reviewers |
+| `base_branch` | `main` | Branch that job branches start from and PRs target |
 | `merge_method` | `squash` | Passed to `gh pr merge` |
 | `concurrency` | `2` | Jobs running at the same time |
 | `max_rounds` | `3` | Build rounds before a job escalates to `needs-human` |
 | `checks_timeout` | `1800` | Seconds the checks script may run before the gate kills it and fails the round |
 | `worktree_mode` | `hub` | `hub`: worktrees in `worktrees/<name>/<job-id>`. `repo`: `<repo>/.worktrees/<job-id>`, for toolchains that need checkouts inside the repo (add `.worktrees/` to that repo's `.gitignore`) |
-| `protected_paths` | `[".github/**"]` | fnmatch patterns. The gate fails any branch that modifies or deletes a match |
-| `roles` | see below | Engine for `intake`, `spec`, `build`, `approver` |
-| `routing` | see template | Code reviewer per intake risk: `low`, `medium`, `high` |
-| `surface_reviewers` | see template | Extra reviewers when intake flags `ui` (adds `ux`, `ui`) or `security` (adds `security`) |
+| `protected_paths` | `[]` | fnmatch patterns. The gate fails any branch that modifies or deletes a match |
+| `stops` | `[]` | Stages after which a job waits for your approval: any of `plan`, `build`, `review` |
+| `end` | `ready-pr` | Where a job ends: `draft-pr`, `ready-pr` or `merge`, most cautious first |
+| `review_mode` | `advice` | `advice` lets a review pass; `blocking` lets findings send the job back. `end: "merge"` requires `blocking` |
+| `client` | `false` | Marks a client project. `end: "merge"` on one also needs `client_allows_merge: true` |
+| `allowed_accounts` | — | The `config.json` accounts this project may use |
+| `env_allow` | `[]` | Non-secret shell variables passed to every role. Keys starting with `ANTHROPIC_`, `CLAUDE_`, `CODEX_` or `OPENAI_` are refused: they select an account |
+| `records_remote` | `""` | Git remote that job records are pushed to. `""` keeps them local |
+| `checks_dir` | `.fabrikmsta/checks` | Where the verifier's per-criterion check scripts live |
+| `checks_fresh_checkout` | `false` | Run every acceptance check in a fresh checkout of the recorded commit, so ignored or uncommitted files cannot make a check pass |
+| `ticket_sections` | `{criteria, steps}` | Which `##` headings in the issue hold the acceptance criteria and the steps to verify |
+| `roles` | see below | Engine for `plan`, `build` and the verifier |
+| `reviewers` | see below | Reviewers that run on every review round, in parallel. At least one is required |
 
 ### Engine specs
 
-Every role and reviewer is an engine spec:
+Every role and reviewer is an engine spec, written one of three ways:
 
 ```json
 {
@@ -265,54 +237,26 @@ Every role and reviewer is an engine spec:
 | Field | Required | Values |
 | :--- | :--- | :--- |
 | `provider` | yes | `claude`, `codex`, `rapid-mlx` |
-| `model` | yes | A model name the provider's CLI accepts (`fable`, `opus`, `sonnet`, `haiku`, `gpt-6.1-terra`, or a loaded `rapid-mlx` model) |
+| `model` | yes | A model name the provider's CLI accepts |
 | `effort` | no | `low`, `medium`, `high`, `xhigh`, `max`. Passed as `claude --effort` or `codex -c model_reasoning_effort=` |
 | `fallback` | no | Engine specs tried in order if the previous one exits with an error |
-| `skills` | no | Paths to `SKILL.md` files or skill directories (`~` expanded, relative paths resolve against this hub). Each one is appended to that role's prompt. A fallback inherits the primary's skills unless it sets its own. A missing file fails the stage before any model call, and `doctor` reports it |
+| `skills` | no | Paths to `SKILL.md` files or skill directories. Each one is appended to that role's prompt. A fallback inherits the primary's skills unless it sets its own. A missing file fails the stage before any model call, and `doctor` reports it |
 
-The template uses this exact spec for `intake` and `approver`, so the orchestrator is Fable 5.2 (medium) with Opus 5.5 (high) as fallback. A fallback also runs when the primary fails for reasons other than availability, so put fallbacks on read-only roles (intake, approver, reviewers), where a retry cannot leave half-written code behind.
+A role, a reviewer, a `fallback` item or a whole `roles`/`reviewers` entry can also be a **profile** (a named account, model and optional effort in `config.json`), a **full spec** written as above, or a **profile plus overrides** (`{"profile": "builder", "effort": "low"}`). A profile's account must still be listed in the project's `allowed_accounts`. An unknown profile name stops the load and lists the defined ones.
 
-Skills give a role your existing expertise. rs-nightshift's builder, for example:
+Skills give a role your existing expertise, but skip them on small local models: a 10 to 30 KB skill crowds their context. Only `SKILL.md` is added, not the skill's other files.
 
-```json
-"build": {
-  "provider": "codex",
-  "model": "gpt-6.1-terra",
-  "effort": "medium",
-  "skills": ["~/.agents/skills/rust-best-practices"]
-}
-```
+### Accounts
 
-The role's own instructions and output format always win over a skill's (a reviewer still starts with `VERDICT:`). Skip skills on small local models: a 10 to 30 KB skill crowds their context. Only `SKILL.md` is added, not the skill's other files.
-
-### Profiles
-
-Model names change often, so `config.json` has a `profiles` object: each profile is a name for one account, model and optional effort.
+`config.json` has an `accounts` object: each account is a name for one provider login and its environment. A project may use any account listed in its `allowed_accounts`.
 
 ```json
-"profiles": {
-  "builder": { "account": "codex-a", "model": "gpt-6.1-terra", "effort": "medium" },
-  "reviewer-cross": { "account": "claude-a", "model": "opus" }
+"accounts": {
+  "claude-a": { "provider": "claude", "env": { "CLAUDE_CONFIG_DIR": "~/.claude-personal" } },
+  "codex-a": { "provider": "codex" },
+  "mlx-local": { "provider": "rapid-mlx" }
 }
 ```
-
-Anywhere a project file takes an engine spec (a role, a reviewer, a `fallback` item) you can write it three ways:
-
-| Form | Example | Result |
-| :--- | :--- | :--- |
-| Profile name | `"build": "builder"` | A copy of the profile |
-| Full spec | `"build": { "account": "codex-a", "model": "gpt-6.1-terra" }` | Used as written. Use it for an account only one project has (a client's own) |
-| Profile plus overrides | `"build": { "profile": "builder", "effort": "low", "skills": ["..."] }` | The profile, with your keys replacing its own |
-
-Change the model in one profile and every project that names it follows. Profiles are expanded each time a project file is loaded, then checked like any other entry: the account must be in the project's `allowed_accounts` and not reserved by `only_projects` for another project. A profile cannot give a project an account the project could not name itself. An unknown profile name stops the load and lists the defined ones. A profile holds only `account`, `model` and `effort` (no `fallback`, no other profile). `fabrikmsta doctor` lists every profile and flags one whose account is not defined.
-
-### How each provider is called
-
-| Provider | Command | Read-only roles | Write roles |
-| :--- | :--- | :--- | :--- |
-| `claude` | `claude -p --output-format json` | Read and search anywhere; write only inside the job's state dir; `git diff/log/show/status` only | Adds `Edit`, `Write` and `Bash` |
-| `codex` | `codex exec --json` | `-s read-only` | `-s workspace-write` |
-| `rapid-mlx` | `claude -p` with `ANTHROPIC_BASE_URL` set to the local server (port `8101` or `8000`) | Same as `claude` | Same as `claude`. Cost is recorded as `$0` |
 
 Claude workers start clean: they skip your personal `~/.claude` setup (global `CLAUDE.md`, hooks, plugins, MCP servers) and any variables from a Claude Code session you launched them from. Repo conventions reach them because each prompt tells the agent to read the repo's `AGENTS.md` / `CLAUDE.md`.
 
@@ -324,9 +268,10 @@ To change a role's prompt for one project only, copy it from `prompts/` to `proj
 
 1. **Label gate.** Only open issues labeled `a-chambear` become jobs. `bin/job create` refuses anything else.
 2. **Prompt-injection barrier.** `issue.md` keeps only comments from the issue author and your `gh` account, quoted under a "data, not instructions" banner.
-3. **Checks a branch cannot weaken.** The gate runs `projects/<name>.checks.sh` from this hub, never from the job branch.
+3. **Checks a branch cannot weaken.** The gate runs `projects/<name>.checks.sh` from this hub, never from the job branch, and refuses any change to `protected_paths` or to the committed `checks_dir` scripts.
 4. **One writer for job state.** `bin/job` is the only code that writes `job.json`. It takes a file lock and validates every stage transition.
 5. **Isolated branches.** Each job works in its own worktree on `fabrikmsta/<job-id>`. Your main checkout is never touched.
+6. **Merge safety.** A job only merges on its own when `end` is `merge`, and that requires `review_mode: "blocking"` so the reviewers can block it. A client project additionally needs `client_allows_merge: true`.
 
 ---
 
@@ -337,8 +282,8 @@ To change a role's prompt for one project only, copy it from `prompts/` to `proj
 | Every job fails at `gate` | Run the checks script on the base branch (Quick start, step 2) until it exits `0`. If `checks.md` says `timed out`, raise `checks_timeout` |
 | `fabrikmsta run` prints `no runnable a-chambear issues` | The issue needs the exact label `a-chambear` and must be open |
 | A job stopped with an `ERROR:` line | Read `state/<name>/jobs/<job-id>/logs/<stage>-r<round>.stderr.log`. After fixing the cause, run `fabrikmsta run --project <name> --issue <n>` again to resume from the same stage |
+| A job is `paused` | `fabrikmsta status` shows why. Fix the cause (quota, auth, a killed worker), then `fabrikmsta resume <project>/<job>` |
 | `rapid-mlx` model or port errors | Run `fabrikmsta doctor`. The model names it lists must match `projects/<name>.json` exactly |
-| Fable 5.2 unavailable | Nothing to do: roles with a `fallback` retry on Opus 5.5. You'll see `falling back to claude:opus` in the output |
 
 ---
 
@@ -356,7 +301,7 @@ The suite uses temporary bare git repos and fake `gh`, `claude` and `codex` bina
 
 ```text
 fabrikmsta/
-├── bin/          fabrikmsta (CLI), job, gate, route, run-agent, doctor; _common, _skills, _board helpers
+├── bin/          fabrikmsta (CLI), job, gate, verify, run-agent, doctor; _accounts, _board, _common, _criteria, _record, _skills helpers
 ├── prompts/      Role prompt templates
 ├── projects/     _template.json, plus <name>.json and <name>.checks.sh per registered repo
 ├── docs/        plan.md (contracts), decisions.md (ADRs), designs/, reviews/
