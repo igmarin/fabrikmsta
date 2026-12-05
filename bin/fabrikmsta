@@ -25,8 +25,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _board
 import _record
+from _accounts import accounts_of, role_env
 from _accounts import resolve as resolve_account
-from _accounts import role_env
 from _common import (
     FabrikmstaError,
     end_in_force,
@@ -1576,6 +1576,8 @@ def _waiting_table(hub: Path, projects: list[str]) -> list[str]:
 
 
 def cmd_status(hub: Path, project: str | None) -> int:
+    # A broken accounts section hits every project alike: fail once, not per project.
+    accounts_of(load_global_config(hub))
     targets = [project] if project else list_projects(hub)
     if not targets:
         print("No projects registered. Run: fabrikmsta init <repo_path>")

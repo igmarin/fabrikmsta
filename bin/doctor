@@ -20,6 +20,7 @@ from _accounts import (
     GATEWAY_URL_PREFIXES,
     SELECTING_VARS,
     _account_entries,
+    accounts_problem,
     profile_problem,
     reviewer_warnings,
 )
@@ -334,13 +335,9 @@ def used_providers(pcfgs: list[dict[str, Any]], accounts: dict[str, Any]) -> set
 def _config_problem(gcfg: Any) -> str | None:
     """Why config.json cannot be checked at all (wrong JSON types where doctor
     reads it), or None. Reported as one fail line instead of a traceback."""
-    if not isinstance(gcfg, dict):
-        return f"must be a JSON object, got {_short(gcfg)}"
-    if not isinstance(gcfg.get("accounts", {}), dict):
-        return f'"accounts" must be a JSON object, got {_short(gcfg["accounts"])}'
-    for name, account in gcfg.get("accounts", {}).items():
-        if not isinstance(account, dict):  # _accounts.resolve would crash on it
-            return f'account "{name}" must be a JSON object, got {_short(account)}'
+    problem = accounts_problem(gcfg)  # the same wording the runner uses
+    if problem:
+        return problem
     providers = gcfg.get("providers")
     if not isinstance(providers, dict):
         return f'"providers" must be a JSON object, got {_short(providers)}'

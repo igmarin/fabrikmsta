@@ -68,6 +68,45 @@ def _names(value: Any, where: str) -> list[str]:
     return value
 
 
+def _short(value: Any) -> str:
+    text = repr(value)
+    return text if len(text) <= 30 else text[:27] + "..."
+
+
+def accounts_problem(gcfg: Any) -> str | None:
+    """Why `gcfg["accounts"]` is not a JSON object of JSON objects, or None.
+
+    Shared with bin/doctor so the runner and doctor word it the same way.
+    """
+    if not isinstance(gcfg, dict):
+        return f"must be a JSON object, got {_short(gcfg)}"
+    accounts = gcfg.get("accounts", {})
+    if not isinstance(accounts, dict):
+        return (
+            '"accounts" must be a JSON object of accounts, like '
+            f'{{"claude-a": {{"provider": "claude"}}}}, got {_short(accounts)}'
+        )
+    for name, account in accounts.items():
+        if not isinstance(account, dict):
+            return (
+                f'account "{name}" must be a JSON object, like '
+                f'{{"provider": "claude"}}, got {_short(account)}'
+            )
+    return None
+
+
+def accounts_of(gcfg: dict[str, Any]) -> dict[str, Any]:
+    """Return `gcfg["accounts"]`, or raise FabrikmstaError if it is malformed.
+
+    Every reader of the accounts goes through this, so a hand-edited
+    config.json is one line to fix, not a traceback.
+    """
+    problem = accounts_problem(gcfg)
+    if problem:
+        raise FabrikmstaError(f"config.json: {problem}; fix config.json and run again")
+    return gcfg.get("accounts", {})
+
+
 def resolve(gcfg: dict[str, Any], pcfg: dict[str, Any], name: str) -> dict[str, Any]:
     """Return `gcfg["accounts"][name]` if project `pcfg` may use it.
 
@@ -76,7 +115,7 @@ def resolve(gcfg: dict[str, Any], pcfg: dict[str, Any], name: str) -> dict[str, 
     `only_projects` list that does not include `pcfg["name"]`.
     """
     project = pcfg.get("name", "?")
-    accounts = gcfg.get("accounts", {})
+    accounts = accounts_of(gcfg)
     if not isinstance(name, str) or name not in accounts:
         known = ", ".join(sorted(accounts)) or "none"
         raise FabrikmstaError(
@@ -331,7 +370,7 @@ def _foreign_secrets(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> list[str]:
     except FabrikmstaError as exc:
         return [f"env_allow: {exc}"]
     problems = []
-    for name, account in sorted(gcfg.get("accounts", {}).items()):
+    for name, account in sorted(accounts_of(gcfg).items()):
         try:
             resolve(gcfg, pcfg, name)
             continue
@@ -355,7 +394,7 @@ def _provider(gcfg: dict[str, Any], entry: dict[str, Any]) -> str | None:
     """The provider of `entry`'s account, or None if it names none that exists
     (validate_project reports that on its own)."""
     name = entry.get("account")
-    account = gcfg.get("accounts", {}).get(name) if isinstance(name, str) else None
+    account = accounts_of(gcfg).get(name) if isinstance(name, str) else None
     provider = account.get("provider") if isinstance(account, dict) else None
     return provider if isinstance(provider, str) else None
 

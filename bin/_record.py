@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from _accounts import accounts_of
 from _common import (
     FabrikmstaError,
     hub_root,
@@ -80,7 +81,7 @@ def secret_values(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> dict[str, str]:
     Unset variables and values shorter than MIN_SECRET_LEN are skipped. Unknown
     account names are skipped too: rejecting them is _accounts.validate_project's job.
     """
-    accounts = gcfg.get("accounts", {})
+    accounts = accounts_of(gcfg)
     found: dict[str, str] = {}
     for name in pcfg.get("allowed_accounts", []):
         for var in accounts.get(name, {}).get("secrets", []):
