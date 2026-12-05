@@ -44,8 +44,6 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN }}
           # Given, so the action uses it and does not ask for an OIDC token.
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          # Temporary: the first run failed in 2 s with no error text. Remove once it works.
-          show_full_output: true
           claude_args: >-
             --model claude-sonnet-5-5
             --effort medium
