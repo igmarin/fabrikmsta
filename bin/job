@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _board import _criteria_passing, _last_account
 from _common import (
     STOP_STAGES,
     FabrikmstaError,
@@ -35,6 +36,8 @@ from _common import (
 )
 
 MARKER = "<!-- fabrikmsta -->"
+# Its own marker: `replied_since_question` keys on MARKER and must not see it.
+STATUS_MARKER = "<!-- fabrikmsta:status -->"
 
 TRANSITIONS: dict[str, set[str]] = {
     "intake": {"needs-info", "rejected", "spec"},
@@ -63,6 +66,12 @@ WAITING = {"needs-info", "needs-human", "ready", "paused"}
 # quota-paused: run-agent exit 3. interrupted: the worker or the provider was killed.
 # auth, error: an auth failure or any other failed run (#12: they wait for the owner).
 STOP_REASONS = {"quota-paused", "interrupted", "auth", "error"}
+# Every stop_reason `advance` can set; the status comment shows only these.
+STATUS_STOP_REASONS = (
+    STOP_REASONS
+    | {f"approval: {s}" for s in APPROVAL_STOPS.values()}
+    | {"pr-draft", "pr-ready"}
+)
 ATTEMPT_KEYS = (
     "role",
     "account",
@@ -84,6 +93,32 @@ def die(msg: str) -> None:
 def require(cond: Any, msg: str) -> None:
     if not cond:
         raise FabrikmstaError(msg)
+
+
+def _known(value: Any, allowed: Any) -> str:
+    return value if isinstance(value, str) and value in allowed else "-"
+
+
+def status_body(job: dict[str, Any], job_dir: Path, accounts: Any) -> str:
+    """The status comment: stage, stop reason, criteria passing, round, account.
+
+    The issue is public (clients read it), so each value must be a known stage,
+    a known stop reason or a configured account name: never a path, URL or log text.
+    """
+    criteria = _criteria_passing(job_dir)
+    rnd = job.get("round")
+    return "\n".join(
+        [
+            STATUS_MARKER,
+            "### fabrikmsta status",
+            "",
+            f"- Stage: {_known(job.get('stage'), TRANSITIONS.keys() | TERMINAL)}",
+            f"- Stop reason: {_known(job.get('stop_reason'), STATUS_STOP_REASONS)}",
+            f"- Criteria passing: {criteria.replace('/', ' of ') if criteria else '-'}",
+            f"- Round: {rnd if type(rnd) is int else '-'}",
+            f"- Account: {_known(_last_account(job), accounts)}",
+        ]
+    )
 
 
 class JobContext:
@@ -206,7 +241,10 @@ class JobContext:
             quote(issue.get("body") or ""),
         ]
         comments = [
-            c for c in issue.get("comments", []) if c["author"]["login"] in trusted
+            c
+            for c in issue.get("comments", [])
+            if c["author"]["login"] in trusted
+            and not c["body"].startswith(STATUS_MARKER)
         ]
         if comments:
             lines += ["", "## Comments"]
@@ -227,6 +265,8 @@ class JobContext:
         replied = False
         trusted = {issue["author"]["login"], self.operator()}
         for c in issue.get("comments", []):
+            if c["body"].startswith(STATUS_MARKER):
+                continue  # posted as the operator, but neither a question nor a reply
             if c["body"].startswith(MARKER):
                 last_bot, replied = c["createdAt"], False
             elif last_bot and c["author"]["login"] in trusted:
@@ -235,6 +275,40 @@ class JobContext:
 
     def comment(self, kind: str, number: int, body: str) -> None:
         self.gh(kind, "comment", str(number), "--body", f"{MARKER}\n{body}")
+
+    def post_status(self, job: dict[str, Any]) -> None:
+        """Edit the issue's one status comment, or create it; failure only warns."""
+        issue = job.get("issue")
+        try:
+            accounts = self.gcfg.get("accounts") or {}
+            body = status_body(job, self.job_dir(job["id"]), accounts)
+            me = self.operator()
+            # By id, never "edit my last comment": the runner posts as the owner,
+            # so his last comment may be his own words.
+            listed = self.gh(
+                "api",
+                "--paginate",
+                f"repos/{{owner}}/{{repo}}/issues/{issue}/comments",
+                "--jq",
+                ".[] | {id, user: .user.login, body}",
+            )
+            ids = [
+                c["id"]
+                for c in map(json.loads, filter(str.strip, listed.splitlines()))
+                if c["user"] == me and (c["body"] or "").startswith(STATUS_MARKER)
+            ]
+            if ids:
+                path = f"repos/{{owner}}/{{repo}}/issues/comments/{ids[0]}"
+                self.gh("api", "-X", "PATCH", path, "-f", f"body={body}")
+            else:
+                path = f"repos/{{owner}}/{{repo}}/issues/{issue}/comments"
+                self.gh("api", "-X", "POST", path, "-f", f"body={body}")
+        except Exception as exc:  # the status is a view: it never fails a transition
+            print(
+                f"job: warning: status comment on issue #{issue} not updated ({exc}); "
+                "the next transition tries again (check `gh auth status`)",
+                file=sys.stderr,
+            )
 
     def label(
         self, kind: str, number: int, add: str | None = None, remove: str | None = None
@@ -636,6 +710,7 @@ class JobContext:
             job["handoff"] = None  # the resumed stage ended; later prompts skip it
         job["stage"] = stage
         job["ended"] = utc_now() if stage in TERMINAL | WAITING else None
+        self.post_status(job)
         return job
 
     # ---- Commands ----------------------------------------------------------
