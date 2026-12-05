@@ -422,12 +422,19 @@ def _review_done(rec: Any) -> bool:
     return isinstance(rec, dict) and rec.get("status") in ("done", "skipped")
 
 
-def _count_advice(hub: Path, project: str, pr: int) -> None:
+def _count_advice(hub: Path, project: str, pr: Any) -> None:
     """Add `pr` to the project's PRs reviewed in advice mode (#32, decision 1).
 
     A set, not a counter, so a second round or a resume never counts a PR twice.
     The records commit at the stage end carries the file.
     """
+    if type(pr) is not int:
+        print(
+            f"[{project}] advice count not updated: the job has no PR number ({pr!r})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
     path = project_state_dir(hub, project) / "review_stats.json"
     with _records_lock(hub, project):
         try:
@@ -436,7 +443,8 @@ def _count_advice(hub: Path, project: str, pr: int) -> None:
             if pr in prs:
                 return
             stats["advice_prs"] = sorted(prs | {pr})
-        except (FabrikmstaError, AttributeError, TypeError) as exc:
+        # ValueError: load_json lets a non-UTF-8 file's UnicodeDecodeError through.
+        except (FabrikmstaError, AttributeError, TypeError, ValueError, OSError) as exc:
             # Never overwrite it: the count is the owner's evidence for blocking mode.
             print(
                 f"[{project}] advice count not updated: {path} is malformed ({exc}); "
@@ -1101,7 +1109,13 @@ def drive_job(
                             file=sys.stderr,
                             flush=True,
                         )
-                    _count_advice(hub, project, synced["pr"])
+                    # Evidence for blocking mode only if some reviewer's findings were
+                    # read: all unreadable or all skipped reviewed nothing.
+                    if any(
+                        isinstance(rec, dict) and rec.get("status") == "done"
+                        for rec in synced["reviews"].values()
+                    ):
+                        _count_advice(hub, project, synced["pr"])
                 if advice or not blocking:  # on to the job's end; no approver (#25)
                     end = "merging" if end_in_force(job, pcfg) == "merge" else "ready"
                     _py_bin(hub, "job", "advance", "--project", project, job_id, end)

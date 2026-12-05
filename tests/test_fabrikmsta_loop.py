@@ -94,10 +94,13 @@ if "**verifier**" in prompt.splitlines()[0]:
     print(json.dumps({{"result": "# Checks\\n\\n- Wrote one check per criterion.\\n", "total_cost_usd": 0.01}}))
     sys.exit(0)
 queue_file = Path({str(self.review_queue)!r})
-queue = json.loads(queue_file.read_text()) if queue_file.exists() else []
-text = queue.pop(0) if queue else "## Summary\\n- Review ok.\\n\\n```json\\n[]\\n```\\n"
-if queue_file.exists():
-    queue_file.write_text(json.dumps(queue))
+import fcntl  # parallel reviewers: one pop at a time, so each answer is used once
+with open(str(queue_file) + ".lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    queue = json.loads(queue_file.read_text()) if queue_file.exists() else []
+    text = queue.pop(0) if queue else "## Summary\\n- Review ok.\\n\\n```json\\n[]\\n```\\n"
+    if queue_file.exists():
+        queue_file.write_text(json.dumps(queue))
 print(json.dumps({{"result": text, "total_cost_usd": 0.02}}))
 """)
         os.chmod(claude_bin, 0o755)
@@ -862,6 +865,82 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertNotIn(
             "s3cr3t-value-for-scan", (state / "review_stats.json").read_text()
         )
+
+    def _no_count(self) -> None:
+        self.assertNotIn(
+            "review_stats.json",
+            git(self.fx.hub / "state" / "demo", "ls-files"),
+        )
+
+    def test_a_pr_with_no_readable_review_is_not_counted(self) -> None:
+        # Every reviewer unreadable twice: the job ends, the comment names it,
+        # but the PR is no evidence for blocking mode.
+        self._queue_reviews("VERDICT: PASS\n", "VERDICT: PASS\n")
+        job = self._run_one(88, "All unreadable")
+        self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+        (post,) = self._advice_posts()
+        self.assertIn("code: did not produce readable findings", post)
+        self._no_count()
+
+    def test_a_pr_whose_reviewers_were_all_skipped_is_not_counted(self) -> None:
+        self._set_project(
+            reviewers={
+                "ux": {
+                    "account": "claude-a",
+                    "model": "haiku",
+                    "when_paths": ["docs/**"],
+                }
+            }
+        )
+        job = self._run_one(89, "All skipped")
+        self.assertEqual(
+            (job["stage"], job["reviews"]["ux"]["status"]), ("ready", "skipped")
+        )
+        (post,) = self._advice_posts()
+        self.assertIn("ux: skipped", post)
+        self._no_count()
+
+    def test_one_done_and_one_unreadable_review_is_counted(self) -> None:
+        self._set_project(
+            reviewers={
+                "code": {"account": "claude-a", "model": "haiku"},
+                "ux": {"account": "claude-a", "model": "haiku"},
+            }
+        )
+        # Whichever reviewer answers first: one reads, one never does (retry too).
+        self._queue_reviews([], "VERDICT: PASS\n", "VERDICT: PASS\n")
+        job = self._run_one(90, "Half readable")
+        self.assertEqual(
+            sorted(r["status"] for r in job["reviews"].values()), ["done", "unreadable"]
+        )
+        self.assertEqual(
+            json.loads(self._records_file("review_stats.json")), {"advice_prs": [42]}
+        )
+
+    def test_a_job_without_a_pr_number_is_not_called_malformed(self) -> None:
+        loader = importlib.machinery.SourceFileLoader(
+            "fabrikmsta_count", str(REAL_HUB / "bin" / "fabrikmsta")
+        )
+        spec = importlib.util.spec_from_loader("fabrikmsta_count", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        with mock.patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            mod._count_advice(self.fx.hub, "demo", None)
+        self.assertIn("has no PR number", err.getvalue())
+        self.assertNotIn("malformed", err.getvalue())
+        self.assertFalse((self.fx.hub / "state/demo/review_stats.json").exists())
+        # A file that is not JSON, or not even UTF-8, warns and is never overwritten.
+        path = self.fx.hub / "state/demo/review_stats.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for raw in (b"{not json", b"\xff\xfe\x00", b"[1, 2]"):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                with mock.patch(
+                    "sys.stderr", new_callable=__import__("io").StringIO
+                ) as err:
+                    mod._count_advice(self.fx.hub, "demo", 42)
+                self.assertIn("is malformed", err.getvalue())
+                self.assertEqual(path.read_bytes(), raw)
 
     def test_blocking_mode_counts_no_advice_pr(self) -> None:
         self._set_project(review_mode="blocking")
