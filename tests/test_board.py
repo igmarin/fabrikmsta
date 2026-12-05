@@ -668,6 +668,8 @@ class TestDashboardGrid(unittest.TestCase):
         self.assertIn("grid-auto-flow: column", body)
         self.assertIn("grid-auto-columns", body)
         self.assertNotIn("grid-template-columns", body)
+
+
 IDS = {"AC-1", "AC-2"}
 FENCE = "```"
 
