@@ -113,6 +113,12 @@ args = sys.argv[1:]
 with LOG_PATH.open("a") as f:
     f.write(json.dumps(args) + "\\n")
 
+def thread(num):
+    # An issue's comments, else a PR's (the same API on GitHub; PRs keep their own here).
+    if num in state["issues"]:
+        return state["issues"][num]["comments"]
+    return next(p for p in state["prs"] if str(p["number"]) == num).setdefault("comments", [])
+
 if args[:3] == ["api", "user", "--jq"]:
     print(state["user"])
 elif args[:1] == ["api"] and state.get("fail_api"):
@@ -122,7 +128,7 @@ elif args[:1] == ["api"] and "-X" not in args:
     # Like GitHub: 30 per page, and without --paginate only the first page.
     path = next(a for a in args[1:] if a.startswith("repos/"))
     num = re.fullmatch(r"repos/\\{{owner\\}}/\\{{repo\\}}/issues/(\\d+)/comments", path).group(1)
-    comments = state["issues"][num]["comments"]
+    comments = thread(num)
     if "--paginate" not in args:
         comments = comments[:30]
     for c in comments:
@@ -130,7 +136,7 @@ elif args[:1] == ["api"] and "-X" not in args:
 elif args[:3] == ["api", "-X", "POST"]:
     num = re.fullmatch(r"repos/\\{{owner\\}}/\\{{repo\\}}/issues/(\\d+)/comments", args[3]).group(1)
     state["next_comment_id"] = state.get("next_comment_id", 1000) + 1
-    state["issues"][num]["comments"].append(
+    thread(num).append(
         {{
             "id": state["next_comment_id"],
             "author": {{"login": state["user"]}},
@@ -142,7 +148,9 @@ elif args[:3] == ["api", "-X", "POST"]:
 elif args[:3] == ["api", "-X", "PATCH"]:
     cid = int(re.fullmatch(r"repos/\\{{owner\\}}/\\{{repo\\}}/issues/comments/(\\d+)", args[3]).group(1))
     # Editing keeps the comment's place and createdAt, as on GitHub.
-    c = next(c for i in state["issues"].values() for c in i["comments"] if c.get("id") == cid)
+    threads = [i["comments"] for i in state["issues"].values()]
+    threads += [p.get("comments", []) for p in state["prs"]]
+    c = next(c for t in threads for c in t if c.get("id") == cid)
     c["body"] = args[args.index("-f") + 1].removeprefix("body=")
     STATE_PATH.write_text(json.dumps(state))
 elif args[:2] == ["issue", "view"]:
