@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -526,6 +527,69 @@ class TestBoard(unittest.TestCase):
         before = snapshot()
         _board.build_state(self.hub)
         self.assertEqual(snapshot(), before)
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page script")
+    def test_dashboard_renders_and_escapes_the_new_fields(self) -> None:
+        """Run the page's own script under node with a stub DOM and read what it writes."""
+        html = (REAL_HUB / "dashboard.html").read_text()
+        script = html.split("<script>")[1].split("</script>")[0]
+        evil = '<script>alert(1)</script>"x'
+        job = {
+            "id": "001-a",
+            "issue": 1,
+            "title": "T",
+            "stage": "paused",
+            "round": 1,
+            "round_limit": 3,
+            "cost_usd": 0,
+            "stop_reason": evil,
+            "account": evil,
+            "criteria_passing": "2/3",
+            "waiting_since": T0,
+        }
+        bare = dict(
+            job, id="002-b", stop_reason=None, account=None, criteria_passing=None
+        )
+        bare["waiting_since"] = None
+        state = {
+            "projects": {
+                evil: {
+                    "jobs": [job, bare],
+                    "roles": [],
+                    "concurrency": 1,
+                    "running_count": 0,
+                }
+            },
+            "waiting": [
+                {**job, "project": evil, "waiting_reason": None},
+                {**bare, "project": evil, "waiting_reason": None},
+            ],
+        }
+        harness = (
+            "const els = {};\n"
+            "const el = id => els[id] || (els[id] = { value: 'all', innerHTML: '', textContent: '', options: [],"
+            " addEventListener() {} });\n"
+            "global.document = { getElementById: el, querySelectorAll: () => [] };\n"
+            "global.localStorage = { getItem: () => null, setItem() {} };\n"
+            "global.setInterval = () => 0;\n"
+            "global.fetch = async () => ({ json: async () => STATE_IN });\n"
+            "const STATE_IN = "
+            + json.dumps(state)
+            + ";\n"
+            + script
+            + "\nloadState().then(() => console.log(els.board.innerHTML));\n"
+        )
+        out = subprocess.run(
+            ["node", "-e", harness], capture_output=True, text=True, check=True
+        ).stdout
+        self.assertNotIn("<script>alert", out)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;&quot;x", out)
+        self.assertIn("criteria: 2/3", out)
+        self.assertIn("stop: - · account: - · criteria: -", out)
+        self.assertIn('Waiting on me<span class="count">2</span>', out)
+        # The same job appears in the waiting column and in its stage column.
+        self.assertEqual(out.count('data-job="001-a"'), 2)
+        self.assertIn("waiting -", out)
 
     def test_serve_route_is_the_checked_path(self) -> None:
         self.assertEqual(_board.serve_route("/./"), "/")
