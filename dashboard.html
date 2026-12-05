@@ -27,7 +27,7 @@
     .roles td.role { color: var(--muted); }
     .roles td.skills { white-space: normal; }
 
-    .board { display: grid; grid-template-columns: repeat(10, minmax(150px, 1fr)); gap: 10px;
+    .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(150px, 1fr); gap: 10px;
              overflow-x: auto; padding-bottom: 8px; align-items: start; }
     .col { background: #10151c; border: 1px solid #21262d; border-radius: 8px; padding: 8px; min-height: 120px; }
     .col h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
