@@ -27,6 +27,6 @@ Never edit `job.json` directly or bypass `bin/job`, `bin/gate` or `bin/verify`. 
 
 When the user asks why a job stopped or what needs their review:
 1. Run `bin/fabrikmsta status`. Its table lists each waiting job (`needs-info`, `needs-human`, `paused`, `ready`) with its stop reason, criteria passing, round, account and the command that moves it on.
-2. Read only the relevant file in `state/<project>/jobs/<job-id>/`: `needs-info.md` for `needs-info` (the issue body has no usable acceptance criteria), `decision.md` for `needs-human` and `ready`, the newest `handoff-<n>.md` for a `paused` job. Summarize the exact question, the PR link and the next action.
+2. Read only the relevant file in `state/<project>/jobs/<job-id>/`: `needs-info.md` for `needs-info` (the issue body has no usable acceptance criteria), `decision.md` for `needs-human` and `ready`, the newest `handoff-<n>.md` for a job paused by a failure (an approval stop has none). Summarize the exact question, the PR link and the next action.
 3. A `paused` job with stop reason `approval: <stage>` continues only with `approve`; any other paused job with `resume`. Only the user decides to approve.
 4. Never merge a PR unless the project's `end` is `merge` in `projects/<project>.json`; with any other `end`, the user merges on GitHub. Never run `gh pr merge` yourself.

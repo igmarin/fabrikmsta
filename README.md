@@ -52,7 +52,7 @@ ln -sf "$PWD/bin/fabrikmsta" ~/.local/bin/fabrikmsta
 fabrikmsta doctor
 ```
 
-Expected output: one `[ok]` line per installed engine, plus `[warn] projects none registered yet` until you register a repo. If `fabrikmsta` is not found, add `~/.local/bin` to your `PATH`.
+Expected output: one `[ok]` line per installed engine and per profile in `config.json`, plus `[warn] projects none registered yet` until you register a repo. If `fabrikmsta` is not found, add `~/.local/bin` to your `PATH`.
 
 ---
 
@@ -68,7 +68,7 @@ Takes about 10 minutes, plus one pipeline run (usually 5 to 30 minutes, dependin
 
    `<name>` defaults to the folder name, lowercased. Override it with `--name <name>`. Skip label creation with `--no-labels`.
 
-2. **Check the accounts.** Every role runs on a named account from `config.json` (see [Accounts](#accounts)). The template lets the project use `claude-a`, `codex-a` and `mlx-local`; point their login folders at your own and run `fabrikmsta doctor` until each `acct:` line is `[ok]`.
+2. **Check the accounts.** Every role runs on a named account from `config.json` (see [Accounts](#accounts)). The template lets the project use `claude-a`, `codex-a` and `mlx-local`; point their login folders at your own and run `fabrikmsta doctor` until no `acct:` line is `[fail]` (a `[warn]` names a setting worth fixing, such as a codex account without its own `CODEX_HOME`).
 
 3. **Make the checks script pass on your base branch.** `init` guesses a test command from `Cargo.toml`, `Gemfile`, `package.json` or `pyproject.toml`. Every job must pass this script, so if it fails on `main`, every job fails.
 
@@ -126,7 +126,7 @@ flowchart TD
     merging --> merged
 ```
 
-When `max_rounds` runs out, or verify sees no progress (a criterion that failed twice in a row, or that passed before and fails now), the job goes to `needs-human` instead of back to `build`.
+When `max_rounds` runs out, or verify sees no progress (a criterion that also failed the last time verify ran, or that passed before and fails now), the job goes to `needs-human` instead of back to `build`.
 
 ### Stops and ends
 
@@ -307,7 +307,7 @@ To change a role's prompt for one project only, copy it from `prompts/` to `proj
 
 ### Job records
 
-`state/<name>/` is a git repository: the runner commits the job folders at the end of every stage and pushes them to `records_remote` when it is set. A paused stage first saves the worktree to a `fabrikmsta/<job-id>-wip-<n>` branch and writes `handoff-<n>.md`, so `fabrikmsta resume` can continue where it stopped. `fabrikmsta doctor` checks the records remote; `fabrikmsta status` says when records are not pushed.
+`state/<name>/` is a git repository: the runner commits the job folders at the end of every stage and pushes them to `records_remote` when it is set. A stage paused by a quota, an auth failure, an error or a kill (not an approval stop) first saves the worktree to a `fabrikmsta/<job-id>-wip-<n>` branch and writes `handoff-<n>.md`, so `fabrikmsta resume` can continue where it stopped. `fabrikmsta doctor` checks the records remote; `fabrikmsta status` says when records are not pushed.
 
 ---
 
@@ -332,8 +332,8 @@ To change a role's prompt for one project only, copy it from `prompts/` to `proj
 | `fabrikmsta run` prints `no runnable a-chambear issues` | The issue needs the exact label `a-chambear` and must be open |
 | `fabrikmsta run` prints `no new job, ... max_waiting_prs` | Merge or reject a `ready` PR, or raise `max_waiting_prs` in `config.json` |
 | A job is in `needs-info` | The `fabrikmsta: needs info` comment on the issue says what is missing. Add an `## Acceptance criteria` list to the issue body, then run again |
-| A job stopped with an `ERROR:` line | Read `state/<name>/jobs/<job-id>/logs/<stage>-r<round>.stderr.log`. After fixing the cause, run `fabrikmsta run --project <name> --issue <n>` again to resume from the same stage |
-| A job is `paused` | `fabrikmsta status` shows why and the command to run. `approval: <stage>`: `fabrikmsta approve <project>/<job>`. Otherwise fix the cause (quota, auth, a killed worker), then `fabrikmsta resume <project>/<job>`, with `--account` to move it to another account |
+| A job stopped with an `ERROR:` line (and is not `paused`) | The line names the cause. After fixing it, run `fabrikmsta run --project <name> --issue <n>` again to resume from the same stage |
+| A job is `paused` | `fabrikmsta status` shows why and the command to run. `approval: <stage>`: `fabrikmsta approve <project>/<job>`. Otherwise read `handoff-<n>.md` and, for a failed model run, `logs/<stage>-r<round>.stderr.log` in `state/<name>/jobs/<job-id>/`; fix the cause (quota, auth, a killed worker), then `fabrikmsta resume <project>/<job>`, with `--account` to move it to another account |
 | A project does not load | The error names the key. Common causes: a role or reviewer on the builder's provider, an account missing from `allowed_accounts`, or `"end": "merge"` without `"review_mode": "blocking"` |
 | `rapid-mlx` model or port errors | Run `fabrikmsta doctor`. The model names it lists must match `projects/<name>.json` exactly |
 
