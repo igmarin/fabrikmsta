@@ -5,9 +5,9 @@
 # Runs on PR opened/synchronize/reopened, and on a PR comment from the owner or
 # a collaborator that starts with '/open-code-review' or '@open-code-review'.
 #
-# Model: glm-5.3-flash through the owner's Cline account (cline-pass), medium
-# reasoning effort, medium review effort (2 rounds). The only secret used is
-# CLINE_API_KEY.
+# Model: nvidia/nemotron-3.5-lightning-free through the owner's Cline account,
+# medium reasoning effort, medium review effort (2 rounds). The only secret used
+# is CLINE_API_KEY.
 # Both triggers run the copy of this file on the default branch.
 
 name: OpenCodeReview PR Review
@@ -114,8 +114,8 @@ jobs:
           ocr_version: '1.14.8'
           llm_url: https://api.cline.bot/api/v1
           llm_auth_token: ${{ secrets.CLINE_API_KEY }}
-          # Cline needs the cline-pass/ prefix; the bare model name is rejected.
-          llm_model: cline-pass/glm-5.3-flash
+          # No cline-pass/ prefix for this one: with it Cline answers "model not found".
+          llm_model: nvidia/nemotron-3.5-lightning-free
           llm_use_anthropic: 'false'
           llm_protocol: openai
           # stream must be true: without it Cline wraps the reply in a way ocr
