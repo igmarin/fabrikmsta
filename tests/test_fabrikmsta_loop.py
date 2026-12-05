@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1151,6 +1152,182 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         res = self.fx.run_bin("fabrikmsta", "resume", "--help")
         self.assertEqual(res.returncode, 0)
         self.assertIn("--account", res.stdout)
+
+    # ---- waiting status and the cap on waiting PRs (#19) ------------------
+
+    def _set_cap(self, value) -> None:
+        path = self.fx.hub / "config.json"
+        cfg = json.loads(path.read_text())
+        if value is None:
+            cfg.pop("max_waiting_prs", None)
+        else:
+            cfg["max_waiting_prs"] = value
+        path.write_text(json.dumps(cfg, indent=2))
+
+    def _jobs_elsewhere(self, *waits: tuple[str, str | None]) -> list[str]:
+        """Write jobs of project `other` at (stage, stop_reason); return their names."""
+        self.fx.register_project("other")
+        names = []
+        for i, (stage, reason) in enumerate(waits, 1):
+            d = self.fx.hub / "state/other/jobs" / f"{i:03d}-waits"
+            d.mkdir(parents=True)
+            job = {"id": d.name, "issue": 900 + i, "stage": stage}
+            job.update(stop_reason=reason, round=1, ended="2026-12-01T00:00:00Z")
+            (d / "job.json").write_text(json.dumps(job))
+            names.append(f"other/{d.name}")
+        return names
+
+    def _demo_jobs(self) -> list[str]:
+        root = self.fx.hub / "state/demo/jobs"
+        return sorted(p.name for p in root.iterdir()) if root.exists() else []
+
+    def _issue_viewed(self, num: int) -> bool:
+        calls = self._gh_calls() if self.fx.gh_log.exists() else []
+        return ["issue", "view", str(num)] in [c[:3] for c in calls]
+
+    def _cap_lines(self, out: str) -> list[str]:
+        return [ln for ln in out.splitlines() if "max_waiting_prs" in ln]
+
+    def test_cap_holds_a_new_job_and_drives_a_started_one(self) -> None:
+        # AC-3
+        self._set_cap(1)
+        (waiting,) = self._jobs_elsewhere(("ready", "pr-ready"))
+        self.fx.set_issue(61, title="Already started")
+        started = self.fx.run_bin("job", "create", "--project", "demo", "61")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.fx.set_issue(60, title="Held back")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._demo_jobs(), [started.stdout.strip()])
+        self.assertEqual(self._job_by_id(started.stdout.strip())["stage"], "ready")
+        self.assertFalse(self._issue_viewed(60))
+        (line,) = self._cap_lines(res.stdout)
+        self.assertIn("max_waiting_prs is 1", line)
+        self.assertIn(waiting, line)
+
+    def test_cap_counts_a_pr_this_run_opened(self) -> None:
+        self._set_cap(1)
+        self._set_project(concurrency=1)
+        self.fx.set_issue(60, title="First")
+        self.fx.set_issue(61, title="Second")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._demo_jobs(), ["001-first"])
+        self.assertFalse(self._issue_viewed(61))
+        (line,) = self._cap_lines(res.stdout)
+        self.assertIn("demo/001-first", line)
+
+    def test_cap_counts_only_prs_waiting(self) -> None:
+        self._set_cap(1)
+        self._jobs_elsewhere(
+            ("needs-human", None), ("paused", "approval: build"), ("merged", None)
+        )
+        self.fx.set_issue(60, title="Goes ahead")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._demo_jobs(), ["001-goes-ahead"])
+        self.assertEqual(self._cap_lines(res.stdout), [])
+
+    def test_cap_zero_starts_no_new_job(self) -> None:
+        self._set_cap(0)
+        self.fx.set_issue(60, title="Never")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._demo_jobs(), [])
+        self.assertEqual(len(self._cap_lines(res.stdout)), 1)
+        self.assertNotIn("no runnable", res.stdout)
+        (line,) = self._cap_lines(res.stdout)
+        self.assertIn("max_waiting_prs is 0 in config.json", line)
+        self.assertNotIn("merge or reject", line)
+
+    def test_cap_counts_a_project_whose_file_fails_to_load(self) -> None:
+        self._set_cap(1)
+        (waiting,) = self._jobs_elsewhere(("ready", "pr-ready"))
+        (self.fx.hub / "projects" / "other.json").write_text("{broken")
+        corrupt = self.fx.hub / "state/other/jobs/009-corrupt"
+        corrupt.mkdir()
+        (corrupt / "job.json").write_text("[")  # left out of the count, no crash
+        self.fx.set_issue(60, title="Still held")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._demo_jobs(), [])
+        (line,) = self._cap_lines(res.stdout)
+        self.assertIn(waiting, line)
+
+    def test_cap_skips_a_record_whose_stop_reason_is_not_a_string(self) -> None:
+        self._set_cap(1)
+        self._jobs_elsewhere(("ready", ["pr-ready"]), ("ready", 5))
+        self.fx.set_issue(60, title="Not held by a bad record")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertNotIn("Traceback", res.stderr + res.stdout)
+        self.assertEqual(self._demo_jobs(), ["001-not-held-by-a"])
+        self.assertEqual(self._cap_lines(res.stdout), [])
+
+    def test_cap_missing_from_config_is_three(self) -> None:
+        self._set_cap(None)
+        self._jobs_elsewhere(*[("ready", "pr-draft")] * 3)
+        self.fx.set_issue(60, title="Held by default")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._demo_jobs(), [])
+        (line,) = self._cap_lines(res.stdout)
+        self.assertIn("max_waiting_prs is 3", line)
+
+    def test_malformed_cap_is_refused_before_any_job(self) -> None:
+        self.fx.set_issue(60, title="Not with a bad cap")
+        for value in ("3", True, -1, 1.5):
+            with self.subTest(value=value):
+                self._set_cap(value)
+                res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("config.json max_waiting_prs must be", res.stderr)
+                self.assertEqual(self._demo_jobs(), [])
+
+    def test_cap_holds_run_issue_for_a_new_job(self) -> None:
+        self._set_cap(1)
+        self._jobs_elsewhere(("ready", "pr-ready"))
+        self.fx.set_issue(60, title="Asked for by number")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", "--issue", "60")
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(self._demo_jobs(), [])
+        self.assertFalse(self._issue_viewed(60))
+        self.assertEqual(len(self._cap_lines(res.stdout)), 1)
+
+    def _status_command(self, issue: int) -> list[str]:
+        """The last column of `fabrikmsta status` for one issue, as argv."""
+        res = self.fx.run_bin("fabrikmsta", "status")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        (row,) = [
+            re.split(r"\s{2,}", ln)
+            for ln in res.stdout.splitlines()
+            if re.split(r"\s{2,}", ln)[1:2] == [f"#{issue}"]
+        ]
+        command = row[8].rpartition(", or ")[2]  # a PR row names the merge first
+        return shlex.split(command)
+
+    def test_status_command_moves_an_approval_stop_then_a_ready_pr(self) -> None:
+        self._set_project(stops=["build"])
+        job = self._run_one(70, "Approve from status")
+        argv = self._status_command(70)
+        self.assertEqual(argv, ["fabrikmsta", "approve", f"demo/{job['id']}"])
+        res = self.fx.run_bin(*argv)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job_by_id(job["id"])["stop_reason"], "pr-ready")
+
+        argv = self._status_command(70)
+        self.assertEqual(argv[:2], ["fabrikmsta", "feedback"])
+        res = self.fx.run_bin(*argv)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job_by_id(job["id"])["stage"], "build")
+
+    def test_status_command_resumes_a_quota_pause(self) -> None:
+        self._run_until_paused()
+        argv = self._status_command(31)
+        self.assertEqual(argv, ["fabrikmsta", "resume", f"demo/{self.JOB}"])
+        res = self.fx.run_bin(*argv)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job()["stage"], "ready")
 
 
 class TestRecordsLock(unittest.TestCase):

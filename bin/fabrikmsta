@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,9 @@ PAUSABLE = {"build", "gate", "review"}
 EXIT_OUTCOMES = {0: "ok", 3: "quota", 4: "model-unavailable"}
 # Attempt outcome -> stop reason; anything else (model-unavailable last, other) is "error".
 STOP_REASON = {"quota": "quota-paused", "interrupted": "interrupted", "auth": "auth"}
+WAITING = {"needs-info", "needs-human", "ready", "paused"}  # bin/job's WAITING
+# The design's starting value; an older config.json without the key gets it too.
+DEFAULT_MAX_WAITING_PRS = 3
 
 
 class Paused(FabrikmstaError):
@@ -849,9 +853,58 @@ def drive_job(
         )
 
 
+def _read_jobs(hub: Path, project: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Every job.json of a project as saved, and an error line for each unreadable one."""
+    jobs, errors = [], []
+    for path in sorted(jobs_dir(hub, project).glob("*/job.json")):
+        try:
+            job = load_json(path)
+            if not isinstance(job, dict):
+                raise FabrikmstaError(f"{path} must hold a JSON object")
+            jobs.append(job)
+        except FabrikmstaError as exc:
+            errors.append(str(exc))
+    return jobs, errors
+
+
+def _max_waiting_prs(hub: Path) -> int:
+    cap = load_global_config(hub).get("max_waiting_prs", DEFAULT_MAX_WAITING_PRS)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+        raise FabrikmstaError(
+            f"config.json max_waiting_prs must be a whole number of 0 or more, got "
+            f"{cap!r}; set it to {DEFAULT_MAX_WAITING_PRS} (0 starts no new job)"
+        )
+    return cap
+
+
+def _cap_line(hub: Path, project: str, cap: int) -> str | None:
+    """The line `run` prints when PRs waiting for him hold new jobs back, else None.
+
+    Counted from local records: a PR merged on GitHub counts until its project's next run.
+    """
+    waiting = [
+        f"{p}/{j.get('id')}"
+        for p in list_projects(hub)
+        for j in _read_jobs(hub, p)[0]
+        if j.get("stage") == "ready"
+        # A tuple compares with ==, so a malformed stop_reason (list, number) never counts.
+        and j.get("stop_reason") in ("pr-draft", "pr-ready")
+    ]
+    if len(waiting) < cap:
+        return None
+    if not waiting:
+        return f"{project}: no new job, max_waiting_prs is 0 in config.json; raise it to start new jobs"
+    return (
+        f"{project}: no new job, {len(waiting)} PRs wait for you and max_waiting_prs "
+        f"is {cap} ({', '.join(waiting)}); merge or reject one first"
+    )
+
+
 def cmd_run(hub: Path, project: str, issue: int | None) -> int:
     pcfg = load_project_config(hub, project)
     concurrency = int(pcfg["concurrency"])
+    cap = _max_waiting_prs(hub)
+    capped = False
     touched: list[str] = []
     held = _detect_interrupted(hub, project)
 
@@ -863,6 +916,10 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
             if len(parts) >= 4 and int(parts[1]) == issue and parts[2] != "-":
                 existing_id = parts[2]
                 break
+        line = None if existing_id else _cap_line(hub, project, cap)
+        if line:
+            print(line, flush=True)
+            return 1
         job_id = (
             existing_id
             or _py_bin(
@@ -903,6 +960,12 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
                         touched.append(jid)
                     active[pool.submit(drive_job, hub, project, jid)] = jid
                 elif action == "new" and len(active) < concurrency:
+                    line = _cap_line(hub, project, cap)  # each pass: this run adds PRs
+                    if line:
+                        if not capped:
+                            print(line, flush=True)
+                        capped = True
+                        continue
                     new_id = _py_bin(
                         hub, "job", "create", "--project", project, num
                     ).stdout.strip()
@@ -928,7 +991,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
                 hub, "job", "summary", "--project", project, *touched
             ).stdout.strip()
         )
-    else:
+    elif not capped:
         print(
             f"{project}: no runnable {load_global_config(hub)['labels']['queue']} issues"
         )
@@ -1184,12 +1247,119 @@ def cmd_init(hub: Path, repo_arg: str, name: str | None, create_labels: bool) ->
     return 0
 
 
+def _waited(job: dict[str, Any], now: datetime) -> tuple[float, str]:
+    """Seconds since the job began to wait, for sorting, and the same for reading."""
+    try:
+        since = datetime.fromisoformat(job["ended"].replace("Z", "+00:00"))
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return float("inf"), "?"  # no usable time: listed first, so it is not missed
+    secs = max((now - since).total_seconds(), 0.0)
+    mins = int(secs // 60)
+    if mins >= 1440:
+        return secs, f"{mins // 1440}d{mins % 1440 // 60:02d}h"
+    return secs, f"{mins // 60}h{mins % 60:02d}m" if mins >= 60 else f"{mins}m"
+
+
+def _criteria_passing(hub: Path, project: str, job: dict[str, Any]) -> str:
+    """n/m from round-<n>/evidence.json (bin/verify); '-' before the first verify."""
+    rd = jobs_dir(hub, project) / str(job.get("id")) / f"round-{job.get('round')}"
+    if not (rd / "evidence.json").exists():
+        return "-"
+    try:
+        rows = load_json(rd / "evidence.json")
+        passed = sum(1 for r in rows if r["exit_status"] == 0)
+    except (FabrikmstaError, TypeError, KeyError):
+        return "?"
+    return f"{passed}/{len(rows)}"
+
+
+def _moves_on(project: str, job: dict[str, Any]) -> str:
+    """The command that moves a waiting job on: the design's stop-reason table."""
+    jid, stage = job.get("id"), job.get("stage")
+    if stage == "paused":
+        approval = (job.get("stop_reason") or "").startswith("approval: ")
+        return f"fabrikmsta {'approve' if approval else 'resume'} {project}/{jid}"
+    feedback = f'fabrikmsta feedback --project {project} {jid} "<what to change>"'
+    if stage == "ready":
+        return f"merge PR #{job['pr']}, or {feedback}" if job.get("pr") else feedback
+    if stage == "needs-human":
+        return f'{feedback}, or fabrikmsta reject --project {project} {jid} "<why>"'
+    return (
+        f"answer on issue #{job.get('issue')}, then fabrikmsta run --project {project}"
+    )
+
+
+def _waiting_table(hub: Path, projects: list[str]) -> list[str]:
+    """One table of every waiting job across projects, oldest wait first."""
+    now = datetime.now(timezone.utc)
+    found, errors = [], []
+    for p in projects:
+        try:
+            load_project_config(hub, p)
+            _detect_interrupted(hub, p)
+        except FabrikmstaError as exc:
+            errors.append(f"{p}: ERROR: {exc}")
+        jobs, bad = _read_jobs(hub, p)
+        errors += [f"{p}: ERROR: {e}" for e in bad]
+        for j in jobs:
+            # One bad record is an error line; it must not hide the other waiting jobs.
+            try:
+                if j.get("stage") not in WAITING:
+                    continue
+                secs, waited = _waited(j, now)
+                attempts = j.get("attempts") or [{}]
+                row = (
+                    p,
+                    f"#{j.get('issue')}",
+                    str(j.get("stage")),
+                    j.get("stop_reason") or str(j.get("stage")),
+                    waited,
+                    _criteria_passing(hub, p, j),
+                    str(j.get("round")),
+                    attempts[-1].get("account") or "-",
+                    _moves_on(p, j),
+                )
+                if not all(isinstance(c, str) for c in row):
+                    raise TypeError("a column is not text")
+            except (AttributeError, TypeError, KeyError, ValueError) as exc:
+                errors.append(
+                    f"{p}: ERROR: {j.get('id')}: unreadable record "
+                    f"({type(exc).__name__})"
+                )
+                continue
+            found.append((-secs, row))
+    if not found:
+        return ["Nothing is waiting on you.", *errors]
+    rows = [
+        (
+            "project",
+            "issue",
+            "stage",
+            "stop reason",
+            "waiting",
+            "criteria",
+            "round",
+            "account",
+            "command",
+        )
+    ]
+    rows += [row for _, row in sorted(found, key=lambda f: f[0])]
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    table = [
+        "  ".join(c.ljust(w) for c, w in zip(r, widths, strict=False)).rstrip()
+        for r in rows
+    ]
+    return table + errors
+
+
 def cmd_status(hub: Path, project: str | None) -> int:
     targets = [project] if project else list_projects(hub)
     if not targets:
         print("No projects registered. Run: fabrikmsta init <repo_path>")
         return 0
-    for p in targets:
+    if not project:
+        print("\n".join(_waiting_table(hub, targets)))
+    for p in targets if project else []:
         print(f"=== {p} ===")
         try:
             _detect_interrupted(hub, p)
