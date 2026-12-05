@@ -37,6 +37,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      # TEMPORARY diagnostic: prints only the kind and length of the key, never the value.
+      - name: Which key is in CLAUDE_TOKEN
+        env:
+          K: ${{ secrets.CLAUDE_TOKEN }}
+        run: |
+          case "$K" in sk-ant-svc*) c=svc;; sk-ant-usr*) c=usr;; sk-ant-api*) c=api;; sk-ant-oat*) c=oat;; "") c=EMPTY;; *) c=other;; esac
+          echo "class=$c length=${#K}"
+
       - name: Claude review
         # anthropics/claude-code-action, the commit the v1 tag points to.
         uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1
