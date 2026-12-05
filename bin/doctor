@@ -467,6 +467,17 @@ def run_doctor() -> int:
                 emit("warn", f"proj:{proj}", warning)
             for row in (*effort_rows(proj, pcfg), *record_rows(hub, proj, pcfg)):
                 emit(*row)
+            if (
+                pcfg.get("client") is True
+                and pcfg.get("checks_fresh_checkout") is not True
+            ):
+                emit(
+                    "warn",
+                    f"proj:{proj}",
+                    "client project without checks_fresh_checkout: true: checks run "
+                    "in the work folder, where ignored or uncommitted files can make "
+                    "them pass; set it to true in the project file",
+                )
         except FabrikmstaError as exc:
             print(f"[fail]  {('proj:' + proj):14} {exc}")
             ok_all = False
