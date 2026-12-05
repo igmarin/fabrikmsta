@@ -358,7 +358,7 @@ class JobContext:
             rd = self.round_dir(job)
             checks = rd / "checks.md"
             job["gate"] = parse_header(checks).get("GATE") if checks.exists() else None
-            if job["agents"] and job["stage"] in {
+            if job["stage"] in {
                 "review",
                 "approve",
                 "ready",
@@ -367,7 +367,7 @@ class JobContext:
                 "needs-human",
             }:
                 job["reviews"] = {}
-                for r in job["agents"]["reviewers"]:
+                for r in self.pcfg["reviewers"]:
                     line = first_line(rd / f"review-{r}.md")
                     m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES)", line or "")
                     job["reviews"][r] = (
@@ -396,7 +396,8 @@ class JobContext:
 
     def _check_reviews_done(self, job: dict[str, Any]) -> None:
         rd = self.round_dir(job)
-        revs = list(job["agents"]["reviewers"])
+        revs = list(self.pcfg["reviewers"])
+        require(revs, f"projects/{self.project}.json has no reviewers; add one")
         missing = [r for r in revs if not (rd / f"review-{r}.md").exists()]
         require(
             not missing, f"round {job['round']} missing reviews: {', '.join(missing)}"
@@ -601,7 +602,7 @@ class JobContext:
             require(h.get("COMMIT") == head, "checks.md commit mismatch; re-run gate")
             if stage == "review":
                 require(h.get("GATE") == "PASS", "gate did not PASS")
-                job["reviews"] = dict.fromkeys(job["agents"]["reviewers"], "pending")
+                job["reviews"] = dict.fromkeys(self.pcfg["reviewers"], "pending")
             else:
                 require(h.get("GATE") == "FAIL", "gate PASSED")
                 last = job["round"] >= job["round_limit"]

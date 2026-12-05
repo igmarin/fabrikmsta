@@ -20,6 +20,11 @@
   ],
   "env_allow": [],
   "records_remote": "",
+  "checks_dir": ".fabrikmsta/checks",
+  "ticket_sections": {
+    "criteria": "Acceptance criteria",
+    "steps": "Steps to verify"
+  },
   "roles": {
     "intake": {
       "profile": "orchestrator",
@@ -47,6 +52,30 @@
           "profile": "reviewer-cross",
           "effort": "high"
         }
+      ]
+    },
+    "plan": {
+      "profile": "builder",
+      "skills": [
+        "~/.agents/skills/rust-best-practices"
+      ]
+    },
+    "verifier": {
+      "profile": "reviewer-cross"
+    }
+  },
+  "_reviewers_note": "reviewers run on every review round, in parallel, each with prompts/reviewer-<name>.md and its VERDICT: line. An entry is written like a role (account, model, effort, skills, or a profile). At least one is required: a project without reviewers does not load.",
+  "reviewers": {
+    "code": {
+      "profile": "reviewer-cross",
+      "skills": [
+        "~/.agents/skills/rust-review"
+      ]
+    },
+    "security": {
+      "profile": "reviewer-security",
+      "skills": [
+        "~/.agents/skills/rust-review"
       ]
     }
   },

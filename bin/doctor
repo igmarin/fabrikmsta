@@ -326,7 +326,12 @@ def used_providers(pcfgs: list[dict[str, Any]], accounts: dict[str, Any]) -> set
                 walk(v)
 
     for cfg in pcfgs:
-        walk({k: cfg.get(k) for k in ("roles", "routing", "surface_reviewers")})
+        walk(
+            {
+                k: cfg.get(k)
+                for k in ("roles", "reviewers", "routing", "surface_reviewers")
+            }
+        )
     return found
 
 

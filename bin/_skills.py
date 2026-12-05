@@ -74,5 +74,7 @@ def missing_skills(pcfg: dict[str, Any], hub: Path) -> list[str]:
             for value in node:
                 walk(value)
 
-    walk({k: pcfg.get(k) for k in ("roles", "routing", "surface_reviewers")})
+    walk(
+        {k: pcfg.get(k) for k in ("roles", "reviewers", "routing", "surface_reviewers")}
+    )
     return missing

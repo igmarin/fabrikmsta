@@ -441,6 +441,11 @@ def _render_prompt(
     proj_prompt = hub / "projects" / project / "prompts" / template_name
     base_prompt = hub / "prompts" / template_name
     src = proj_prompt if proj_prompt.exists() else base_prompt
+    if not src.exists():
+        raise FabrikmstaError(
+            f"no prompt {template_name} in prompts/ or projects/{project}/prompts/; "
+            "add it, or rename the role or reviewer to one that has a prompt"
+        )
     text = src.read_text()
     for k, v in vars_map.items():
         text = text.replace(f"{{{{{k}}}}}", str(v))
@@ -729,9 +734,7 @@ def drive_job(
 
             elif stage == "review":
                 rd = job_dir / f"round-{job['round']}"
-                reviewers: dict[str, dict[str, str]] = (job.get("agents") or {}).get(
-                    "reviewers", {}
-                )
+                reviewers: dict[str, dict[str, Any]] = pcfg["reviewers"]
                 pending = {
                     r: spec
                     for r, spec in reviewers.items()
@@ -1117,7 +1120,7 @@ def cmd_resume(
     if account:
         resolve_account(gcfg, pcfg, account)  # names the account and the project
         if stage == "review":
-            reviewers = (job.get("agents") or {}).get("reviewers", {})
+            reviewers = pcfg["reviewers"]
             if reviewer not in reviewers:
                 raise FabrikmstaError(
                     f"{project}/{job_id} paused in review: name the reviewer whose account "

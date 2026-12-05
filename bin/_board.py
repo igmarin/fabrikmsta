@@ -166,9 +166,11 @@ def _waiting_reason(job_dir: Path, stage: str) -> str | None:
     return None
 
 
-def _review_status(job_dir: Path, job: dict[str, Any]) -> dict[str, str]:
+def _review_status(
+    job_dir: Path, job: dict[str, Any], reviewers: Any
+) -> dict[str, str]:
     status: dict[str, str] = {}
-    for reviewer in (job.get("agents") or {}).get("reviewers", {}):
+    for reviewer in reviewers if isinstance(reviewers, dict) else {}:
         head = (
             first_line(job_dir / f"round-{job['round']}" / f"review-{reviewer}.md")
             or ""
@@ -256,11 +258,9 @@ def job_view(
             "%Y-%m-%dT%H:%M:%SZ"
         )
 
+    reviewers = pcfg.get("reviewers") or {}
     if stage == "review":
-        engine: Any = {
-            r: _engine(s, accounts)
-            for r, s in ((job.get("agents") or {}).get("reviewers") or {}).items()
-        }
+        engine: Any = {r: _engine(s, accounts) for r, s in reviewers.items()}
     elif running and running_file and running_file.get("engine"):
         engine = _engine(running_file["engine"], accounts)
     elif stage in STAGE_ROLE:
@@ -283,7 +283,7 @@ def job_view(
         "account": _last_account(job),
         "criteria_passing": _criteria_passing(job_dir),
         "waiting_since": _waiting_since(job),
-        "review_status": _review_status(job_dir, job),
+        "review_status": _review_status(job_dir, job, reviewers),
     }
 
 
@@ -323,6 +323,11 @@ def roles_summary(
         _role_row(r, spec, accounts, used.get(f"roles.{r}"))
         for r in ("intake", "spec", "build", "approver")
         if isinstance(spec := (pcfg.get("roles") or {}).get(r), dict)
+    ]
+    rows += [
+        _role_row(f"review:{name}", spec, accounts, used.get(f"reviewers.{name}"))
+        for name, spec in (pcfg.get("reviewers") or {}).items()
+        if isinstance(spec, dict)
     ]
     for risk, reviewers in (pcfg.get("routing") or {}).items():
         for name, spec in (reviewers or {}).items():

@@ -102,10 +102,10 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
 """)
         os.chmod(codex_bin, 0o755)
 
-        # Update demo project's low reviewer to use codex or claude so rapid-mlx live server isn't required
+        # One cheap claude reviewer, so rapid-mlx and a second review are not needed
         cfg_path = self.fx.hub / "projects" / "demo.json"
         cfg = json.loads(cfg_path.read_text())
-        cfg["routing"]["low"] = {"code": {"account": "claude-a", "model": "haiku"}}
+        cfg["reviewers"] = {"code": {"account": "claude-a", "model": "haiku"}}
         cfg_path.write_text(json.dumps(cfg, indent=2))
 
         # The tests' own error texts, so they do not depend on config.json's placeholders.
@@ -458,10 +458,15 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         return hits
 
     def test_parallel_reviewers_reach_ready(self) -> None:
+        # Owner decision O1 on #25: every reviewer in the map runs, with VERDICT: parsing.
         hits = self._start_fake_rapid_mlx()
-        claude = self.fx.fake_bin / "claude"
-        claude.write_text(
-            claude.read_text().replace("SURFACES: none", "SURFACES: ui, security")
+        self._set_project(
+            reviewers={
+                "code": {"account": "claude-a", "model": "haiku"},
+                "ux": {"account": "claude-a", "model": "sonnet"},
+                "ui": {"account": "mlx-local", "model": "gemma-4-31b-4bit"},
+                "security": "reviewer-security",
+            }
         )
         self.fx.set_issue(16, title="Multi review")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
@@ -477,7 +482,14 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             ).read_text()
         )
         self.assertEqual(job["stage"], "ready", res.stdout)
-        self.assertEqual(set(job["reviews"]), {"code", "ux", "ui", "security"})
+        self.assertEqual(
+            job["reviews"],
+            {"code": "PASS", "ux": "PASS", "ui": "PASS", "security": "PASS"},
+        )
+        reviews = {a["role"] for a in job["attempts"] if a["role"].startswith("review")}
+        self.assertEqual(
+            reviews, {"review-code", "review-ux", "review-ui", "review-security"}
+        )
         self.assertIn("/v1/models", hits)  # the fake port, not a real server
 
     def _fail_fable_with(self, text: str) -> Path:

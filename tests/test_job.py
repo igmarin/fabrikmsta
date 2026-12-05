@@ -38,6 +38,12 @@ def _comment(login: str, body: str, cid: int) -> dict:
     }
 
 
+def _reviews(job_dir: Path, verdict: str) -> None:
+    """Round 1's review files for every reviewer in the template's `reviewers`."""
+    for name in ("code", "security"):
+        (job_dir / "round-1" / f"review-{name}.md").write_text(f"VERDICT: {verdict}\n")
+
+
 class TestJobSpine(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
@@ -163,9 +169,7 @@ class TestJobSpine(unittest.TestCase):
         )
         self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))  # AC-6
 
-        (job_dir / "round-1" / "review-code.md").write_text(
-            "VERDICT: PASS\n\n## Summary\n- Looks clean.\n"
-        )
+        _reviews(job_dir, "PASS")
         self.assertEqual(
             self.fx.run_bin(
                 "job", "advance", "--project", "demo", job_id, "approve"
@@ -349,7 +353,7 @@ class TestJobSpine(unittest.TestCase):
                 self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
             res = run("job", "advance", "--project", "demo", job_id, step)
             self.assertEqual(res.returncode, 0, res.stderr)
-        (job_dir / "round-1" / "review-code.md").write_text("VERDICT: CHANGES\n")
+        _reviews(job_dir, "CHANGES")
         res = run("job", "advance", "--project", "demo", job_id, "build")
         self.assertEqual(res.returncode, 0, res.stderr)
         job = self._job(job_id)
@@ -386,7 +390,7 @@ class TestJobSpine(unittest.TestCase):
         self.assertEqual(self._job(job_id)["stop_reason"], "approval: build")
         res = run("job", "approve", "--project", "demo", job_id)
         self.assertEqual(res.returncode, 0, res.stderr)
-        (job_dir / "round-1" / "review-code.md").write_text("VERDICT: PASS\n")
+        _reviews(job_dir, "PASS")
         res = run("job", "advance", "--project", "demo", job_id, "approve")
         self.assertEqual(res.returncode, 0, res.stderr)
         (job_dir / "decision.md").write_text("APPROVE\n\n## Summary\n- Ok.\n")
@@ -404,7 +408,7 @@ class TestJobSpine(unittest.TestCase):
             if step == "review":
                 self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
             if step == "approve":
-                (job_dir / "round-1" / "review-code.md").write_text("VERDICT: PASS\n")
+                _reviews(job_dir, "PASS")
             if step == "ready":
                 (job_dir / "decision.md").write_text("APPROVE\n\n## Summary\n- Ok.\n")
             res = run("job", "advance", "--project", "demo", job_id, step)

@@ -27,6 +27,11 @@
   "env_allow": [],
   "_profiles_note": "profiles are named account, model and effort sets in config.json \"profiles\". An entry is a profile name (\"reviewer-security\"), a full object (\"account\" and \"model\", as written), or an object with \"profile\" plus keys that override it ({\"profile\": \"builder\", \"effort\": \"low\"}). The account of a profile must still be listed in allowed_accounts.",
   "records_remote": "",
+  "checks_dir": ".fabrikmsta/checks",
+  "ticket_sections": {
+    "criteria": "Acceptance criteria",
+    "steps": "Steps to verify"
+  },
   "roles": {
     "intake": {
       "profile": "orchestrator",
@@ -52,7 +57,20 @@
           "effort": "high"
         }
       ]
+    },
+    "plan": {
+      "profile": "builder"
+    },
+    "verifier": {
+      "profile": "reviewer-cross"
     }
+  },
+  "_reviewers_note": "reviewers run on every review round, in parallel, each with prompts/reviewer-<name>.md and its VERDICT: line. An entry is written like a role (account, model, effort, skills, or a profile). At least one is required: a project without reviewers does not load.",
+  "reviewers": {
+    "code": {
+      "profile": "reviewer-cross"
+    },
+    "security": "reviewer-security"
   },
   "routing": {
     "low": {

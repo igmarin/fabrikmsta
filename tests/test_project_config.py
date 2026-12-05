@@ -70,6 +70,7 @@ class TestLoadProjectConfig(unittest.TestCase):
         cfg["name"] = "clientx"
         cfg["allowed_accounts"] = ["client-gw"]
         cfg["roles"] = {"build": {"account": "client-gw", "model": "m"}}
+        cfg["reviewers"] = {"code": {"account": "client-gw", "model": "m"}}
         cfg.pop("routing")
         cfg.pop("surface_reviewers")
         (self.fx.hub / "projects" / "personal.json").write_text(json.dumps(cfg))
@@ -112,6 +113,53 @@ class TestLoadProjectConfig(unittest.TestCase):
         self.assertIn("routing.high.code.fallback[0]: account 'claude-b'", msg)
         self.assertIn('surface_reviewers.ui.ux: no "account" set', msg)
         self.assertIn("surface_reviewers.security: must be a JSON object", msg)
+
+    def test_reviewers_are_checked_like_roles(self) -> None:
+        # Owner decision O1 on #25: reviewer entries name accounts, profiles allowed.
+        cfg = json.loads(self.path.read_text())
+        cfg["reviewers"] = {
+            "code": {
+                "profile": "reviewer-cross",
+                "fallback": [{"account": "claude-b"}],
+            },
+            "ux": {"provider": "claude", "model": "x"},
+            "ui": "no-such-profile",
+            "security": {"account": "claude-b", "model": "opus"},
+        }
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        self.assertIn(
+            "reviewers.ui: unknown profile 'no-such-profile'", str(cm.exception)
+        )
+        cfg["reviewers"].pop("ui")
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        msg = str(cm.exception)
+        self.assertIn("reviewers.code.fallback[0]: account 'claude-b'", msg)
+        self.assertIn('reviewers.ux: no "account" set', msg)
+        self.assertIn("reviewers.security: account 'claude-b'", msg)
+        cfg["reviewers"] = {"code": "reviewer-cross"}
+        self.path.write_text(json.dumps(cfg))
+        self.assertEqual(self._load()["reviewers"]["code"]["account"], "claude-a")
+
+    def test_project_without_reviewers_does_not_load(self) -> None:
+        # Owner decision O1 on #25: an empty review stage would pass every PR unreviewed.
+        for value in (None, {}, [], "code"):
+            with self.subTest(reviewers=value):
+                cfg = json.loads(self.path.read_text())
+                cfg.pop("reviewers", None)
+                if value is not None:
+                    cfg["reviewers"] = value
+                self.path.write_text(json.dumps(cfg))
+                with self.assertRaises(FabrikmstaError) as cm:
+                    self._load()
+                self.assertIn("projects/demo.json has no reviewers", str(cm.exception))
+                res = self.fx.run_bin("job", "queue", "--project", "demo")
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("has no reviewers", res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
 
     def test_env_allow_refuses_provider_variables(self) -> None:
         # AC-10: these would override the named account's folder, token or URL.
