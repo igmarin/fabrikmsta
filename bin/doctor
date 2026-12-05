@@ -21,6 +21,7 @@ from _accounts import (
     SELECTING_VARS,
     _account_entries,
     profile_problem,
+    reviewer_warnings,
 )
 from _common import (
     FabrikmstaError,
@@ -465,6 +466,8 @@ def run_doctor() -> int:
                 ok_all = False
             for path in missing_skills(pcfg, hub):
                 emit("fail", f"proj:{proj}", f"skill not found: {path}")
+            for warning in reviewer_warnings(gcfg, pcfg):
+                emit("warn", f"proj:{proj}", warning)
             for row in (*effort_rows(proj, pcfg), *record_rows(hub, proj, pcfg)):
                 emit(*row)
         except FabrikmstaError as exc:

@@ -351,6 +351,67 @@ def _foreign_secrets(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> list[str]:
     return problems
 
 
+def _provider(gcfg: dict[str, Any], entry: dict[str, Any]) -> str | None:
+    """The provider of `entry`'s account, or None if it names none that exists
+    (validate_project reports that on its own)."""
+    name = entry.get("account")
+    account = gcfg.get("accounts", {}).get(name) if isinstance(name, str) else None
+    provider = account.get("provider") if isinstance(account, dict) else None
+    return provider if isinstance(provider, str) else None
+
+
+def _reviewer_entries(
+    gcfg: dict[str, Any], pcfg: dict[str, Any]
+) -> list[tuple[str, dict[str, Any], str]]:
+    """(path, entry, provider) for every reviewer and reviewer fallback."""
+    entries, _ = _account_entries(pcfg)
+    out = []
+    for path, entry in entries:
+        provider = _provider(gcfg, entry)
+        if path.startswith("reviewers.") and provider:
+            out.append((path, entry, provider))
+    return out
+
+
+def _same_provider_problems(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> list[str]:
+    """One problem per reviewer entry on the provider of `roles.build` or of one
+    of its fallbacks (G6: a reviewer must not be the builder's own provider).
+    A `claude-compatible` reviewer is only warned about (see reviewer_warnings)."""
+    entries, _ = _account_entries(pcfg)
+    builds = [
+        (path, _provider(gcfg, entry))
+        for path, entry in entries
+        if path == "roles.build" or path.startswith("roles.build.fallback[")
+    ]
+    problems = []
+    for path, entry, provider in _reviewer_entries(gcfg, pcfg):
+        if provider == "claude-compatible":
+            continue
+        for build_path, build_provider in builds:
+            if build_provider == provider:
+                problems.append(
+                    f"{path}: account '{entry['account']}' runs on provider "
+                    f"'{provider}', the same as {build_path}; a reviewer must run "
+                    f"on another provider than the build role, so change the "
+                    f"reviewer's account or the build's"
+                )
+                break
+    return problems
+
+
+def reviewer_warnings(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> list[str]:
+    """A warning for each reviewer entry on a `claude-compatible` (gateway)
+    account: its real model is unknown (design Q4), so it may be the builder's.
+    Not an error; `bin/doctor` prints each as `[warn]`."""
+    return [
+        f"{path}: account '{entry['account']}' is a claude-compatible gateway, "
+        "so the reviewer's real model is unknown and may match the build's; "
+        "use a claude or codex account for a guaranteed cross-provider review"
+        for path, entry, provider in _reviewer_entries(gcfg, pcfg)
+        if provider == "claude-compatible"
+    ]
+
+
 def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
     """Check the accounts and variables project `pcfg` asks for.
 
@@ -360,7 +421,8 @@ def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
     run on a default; so is an entry of the wrong JSON type, and an account
     `env` value that is not a string. Also refuses an `env_allow` name that is
     listed under `secrets` of any account the project may not use, and any
-    `env_allow` name starting with one of PROVIDER_PREFIXES.
+    `env_allow` name starting with one of PROVIDER_PREFIXES, and a reviewer (or
+    reviewer fallback) on the provider of `roles.build` or of a build fallback.
 
     Returns None if all is well; otherwise raises one FabrikmstaError listing
     every problem as `- <path>: <reason>`, e.g. `roles.build.fallback[0]: ...`.
@@ -375,6 +437,7 @@ def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
             _account_env(account, f"account '{entry['account']}'")
         except FabrikmstaError as exc:
             problems.append(f"{path}: {exc}")
+    problems += _same_provider_problems(gcfg, pcfg)
     problems += _foreign_secrets(gcfg, pcfg)
     env_allow = pcfg.get("env_allow", [])
     for var in env_allow if isinstance(env_allow, list) else []:
