@@ -98,7 +98,6 @@
     const WORKING = ['plan', 'build', 'gate', 'verify', 'review', 'merging'];
     const WAITING = ['needs-info', 'needs-human', 'paused'];
     const WAITING_COLOR = '#f85149';
-    const VERDICT = { PASS: '✓', CHANGES: '✗' };
     let STATE = { projects: {}, waiting: [] };
 
     function esc(v) {
@@ -133,10 +132,13 @@
       return '';
     }
 
+    // Counts from the board ("1 blocking, 2 notes"); never the findings' text.
+    const reviewText = (s, running) => (s && s !== 'pending' && s !== '-' ? s : running ? '…' : '–');
+
     function engineLine(j) {
       if (j.stage === 'review' && j.current_engine && !j.current_engine.provider) {
         const chips = Object.entries(j.current_engine).map(([r, e]) =>
-          `<span class="chip" title="${esc(engineText(e))}">${esc(r)} ${esc(VERDICT[(j.review_status || {})[r]] || (j.running ? '…' : '–'))}</span>`);
+          `<span class="chip" title="${esc(engineText(e))}">${esc(r)} ${esc(reviewText((j.review_status || {})[r], j.running))}</span>`);
         return `<div class="chips">${chips.join('')}</div>`;
       }
       if (j.stage === 'gate') return '<div class="line engine">checks script</div>';

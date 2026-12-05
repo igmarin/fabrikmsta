@@ -165,18 +165,135 @@ def _waiting_reason(job_dir: Path, stage: str) -> str | None:
     return None
 
 
+FINDING_CLASSES = {"criterion", "regression", "security", "note"}
+# A review file bigger than this is not parsed: it would bloat job.json.
+REVIEW_MAX_BYTES = 256 * 1024
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+
+
+def _json_blocks(text: str) -> list[str] | str:
+    """The top-level fenced blocks tagged `json`, or why the fences do not parse.
+
+    Fences are tracked like CommonMark: a ```json inside an outer fence is that
+    fence's content, not a block of its own.
+    """
+    blocks: list[str] = []
+    fence, info, body = "", "", []
+    for line in text.splitlines():
+        m = _FENCE.fullmatch(line.rstrip())
+        if not fence:
+            if m and not (m[1][0] == "`" and "`" in m[2]):
+                fence, info, body = m[1], m[2].strip(), []
+        elif m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not m[2].strip():
+            if info.split()[:1] == ["json"]:
+                blocks.append("\n".join(body))
+            fence = ""
+        else:
+            body.append(line)
+    return "a fenced block is never closed" if fence else blocks
+
+
+def _unreadable(reason: str) -> dict[str, Any]:
+    return {"status": "unreadable", "reason": reason}
+
+
+def parse_review(path: Path, ids: set[str] | None) -> dict[str, Any]:
+    """One reviewer's record from its review file (#30).
+
+    `pending`: no file yet. `unreadable`: the review did not run (owner
+    decision O2): never a pass, never zero findings. `done`: the findings, each
+    rebuilt from its four known keys, and how many block. A `criterion` finding
+    blocks only with an `ac` that is an ID in criteria.json (exact match after
+    strip); a `regression` or `security` finding only with non-empty `steps`.
+    Any other is stored as a `note` that keeps its class and the reason.
+    """
+    try:
+        if not path.exists():
+            return {"status": "pending"}
+        if path.stat().st_size > REVIEW_MAX_BYTES:
+            return _unreadable(f"the file is over {REVIEW_MAX_BYTES} bytes")
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return _unreadable("the file cannot be read as UTF-8 text")
+    blocks = _json_blocks(text)
+    if isinstance(blocks, str):
+        return _unreadable(blocks)
+    if len(blocks) != 1:
+        return _unreadable(f"{len(blocks)} ```json blocks, not exactly one")
+    try:
+        raw = json.loads(blocks[0])
+    except (ValueError, RecursionError):
+        return _unreadable("the ```json block is not valid JSON")
+    if not isinstance(raw, list):
+        return _unreadable("the ```json block is not a list of findings")
+    if ids is None:
+        return _unreadable("criteria.json is missing or unreadable")
+    findings = []
+    for n, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            return _unreadable(f"finding {n} is not an object")
+        cls, text = item.get("class"), item.get("text")
+        if not isinstance(cls, str) or cls not in FINDING_CLASSES:
+            return _unreadable(
+                f"finding {n} has no class from {sorted(FINDING_CLASSES)}"
+            )
+        if not isinstance(text, str) or not text.strip():
+            return _unreadable(f"finding {n} has no text")
+        ac, steps = item.get("ac"), item.get("steps")
+        ac = ac.strip() or None if isinstance(ac, str) else None
+        steps = steps.strip() or None if isinstance(steps, str) else None
+        why = None
+        if cls == "criterion" and ac not in ids:
+            why = "its ac is not an ID in criteria.json"
+        elif cls in {"regression", "security"} and not steps:
+            why = "it has no steps to reproduce"
+        finding = {
+            "class": "note" if why else cls,
+            "ac": ac,
+            "steps": steps,
+            "text": text,
+        }
+        if why:
+            finding.update(downgraded_from=cls, downgrade_reason=why)
+        findings.append(finding)
+    blocking = sum(f["class"] != "note" for f in findings)
+    return {
+        "status": "done",
+        "blocking": blocking,
+        "notes": len(findings) - blocking,
+        "findings": findings,
+    }
+
+
+def criteria_ids(job_dir: Path) -> set[str] | None:
+    """The IDs in criteria.json, or None if it is missing or malformed."""
+    try:
+        rows = json.loads((job_dir / "criteria.json").read_text())
+        ids = [c["id"] for c in rows] if isinstance(rows, list) else [None]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return set(ids) if all(isinstance(i, str) for i in ids) else None
+
+
+def review_summary(rec: Any) -> str:
+    """Counts only, never finding text: the status line for one reviewer's record."""
+    if not isinstance(rec, dict):
+        return "-"  # a record from before #30 holds a bare string
+    if rec.get("status") == "done":
+        b, n = rec.get("blocking"), rec.get("notes")
+        return f"{b} blocking, {n} notes" if type(b) is int and type(n) is int else "-"
+    return rec["status"] if rec.get("status") in {"pending", "unreadable"} else "-"
+
+
 def _review_status(
     job_dir: Path, job: dict[str, Any], reviewers: Any
 ) -> dict[str, str]:
-    status: dict[str, str] = {}
-    for reviewer in reviewers if isinstance(reviewers, dict) else {}:
-        head = (
-            first_line(job_dir / f"round-{job['round']}" / f"review-{reviewer}.md")
-            or ""
-        )
-        verdict = head.partition("VERDICT:")[2].strip()
-        status[reviewer] = verdict if verdict in {"PASS", "CHANGES"} else "pending"
-    return status
+    ids = criteria_ids(job_dir)
+    rd = job_dir / f"round-{job.get('round')}"
+    return {
+        r: review_summary(parse_review(rd / f"review-{r}.md", ids))
+        for r in (reviewers if isinstance(reviewers, dict) else {})
+    }
 
 
 def _last_account(job: dict[str, Any]) -> str | None:
@@ -268,7 +385,8 @@ def job_view(
         engine = None
 
     return {
-        **job,
+        # Not `reviews`: it holds the findings' text; the board shows counts only.
+        **{k: v for k, v in job.items() if k != "reviews"},
         "running": running,
         "stage_started": started,
         "current_engine": engine,
