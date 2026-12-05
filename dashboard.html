@@ -88,13 +88,14 @@
       { name: 'Plan',           stages: ['plan'],                     color: '#a371f7' },
       { name: 'Build',          stages: ['build'],                    color: '#f0883e' },
       { name: 'Gate',           stages: ['gate'],                     color: '#d29922' },
+      { name: 'Verify',         stages: ['verify'],                   color: '#58a6ff' },
       { name: 'Review',         stages: ['review'],                   color: '#39c5cf' },
       { name: 'Merging',        stages: ['merging'],                  color: '#db61a2' },
       { name: 'Needs you',      stages: ['needs-info', 'needs-human', 'paused'], color: '#f85149' },
       { name: 'Ready to merge', stages: ['ready'],                    color: '#3fb950' },
       { name: 'Done',           stages: ['merged', 'rejected'],       color: '#8b949e' },
     ];
-    const WORKING = ['plan', 'build', 'gate', 'review', 'merging'];
+    const WORKING = ['plan', 'build', 'gate', 'verify', 'review', 'merging'];
     const WAITING = ['needs-info', 'needs-human', 'paused'];
     const WAITING_COLOR = '#f85149';
     const VERDICT = { PASS: '✓', CHANGES: '✗' };

@@ -442,7 +442,7 @@ class TestDoctorEffort(DoctorHubCase):
     def test_typo_in_a_fallback_and_reviewer_entry_fails(self) -> None:  # AC-5
         def typos(p) -> None:
             p["roles"]["verifier"]["fallback"] = [
-                {"profile": "builder", "effort": "hgih"}
+                {"profile": "reviewer-security", "effort": "hgih"}
             ]
             # A claude profile: a codex reviewer would not load next to the codex build (#31).
             p["reviewers"] = {"code": {"profile": "reviewer-cross", "effort": 3}}

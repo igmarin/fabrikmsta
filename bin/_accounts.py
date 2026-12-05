@@ -412,6 +412,32 @@ def reviewer_warnings(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> list[str]:
     ]
 
 
+def _verifier_build_clash(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> list[str]:
+    """Return a problem per provider that `roles.verifier` shares with `roles.build`.
+
+    The design (G5) needs proof from a provider that did not build the change.
+    Fallbacks count on both sides: a fallback runs the role on its provider.
+    """
+    entries, _ = _account_entries(pcfg)
+
+    def providers(role: str) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for path, entry in entries:
+            provider = _provider(gcfg, entry)
+            if provider and (path == role or path.startswith(f"{role}.fallback[")):
+                found.setdefault(provider, entry["account"])
+        return found
+
+    build, verifier = providers("roles.build"), providers("roles.verifier")
+    return [
+        f"roles.verifier: account '{verifier[p]}' and roles.build account "
+        f"'{build[p]}' are both on provider {p}; the verifier must run on a "
+        "provider other than the builder's (fallbacks included), so move one of "
+        "the two roles to another provider"
+        for p in sorted(build.keys() & verifier.keys())
+    ]
+
+
 def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
     """Check the accounts and variables project `pcfg` asks for.
 
@@ -421,8 +447,9 @@ def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
     run on a default; so is an entry of the wrong JSON type, and an account
     `env` value that is not a string. Also refuses an `env_allow` name that is
     listed under `secrets` of any account the project may not use, and any
-    `env_allow` name starting with one of PROVIDER_PREFIXES, and a reviewer (or
-    reviewer fallback) on the provider of `roles.build` or of a build fallback.
+    `env_allow` name starting with one of PROVIDER_PREFIXES, a reviewer (or
+    reviewer fallback) on the provider of `roles.build` or of a build fallback,
+    and a `verifier` role that shares a provider with `build` (fallbacks included).
 
     Returns None if all is well; otherwise raises one FabrikmstaError listing
     every problem as `- <path>: <reason>`, e.g. `roles.build.fallback[0]: ...`.
@@ -438,6 +465,7 @@ def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
         except FabrikmstaError as exc:
             problems.append(f"{path}: {exc}")
     problems += _same_provider_problems(gcfg, pcfg)
+    problems += _verifier_build_clash(gcfg, pcfg)
     problems += _foreign_secrets(gcfg, pcfg)
     env_allow = pcfg.get("env_allow", [])
     for var in env_allow if isinstance(env_allow, list) else []:

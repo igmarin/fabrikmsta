@@ -66,11 +66,30 @@ class TestFabrikmstaLoop(unittest.TestCase):
         # Fake claude answers as any claude reviewer; `first` is the prompt's first line.
         claude_bin = self.fx.fake_bin / "claude"
         self.calls = self.fx.tmp / "provider-calls.jsonl"
+        # As the verifier it writes one check per criterion into the worktree (its
+        # cwd): `echo ok`, or the body in check-body.sh; verifier-extra.py, if
+        # present, runs afterwards to touch other paths.
+        self.check_body = self.fx.tmp / "check-body.sh"
+        self.verifier_extra = self.fx.tmp / "verifier-extra.py"
         claude_bin.write_text(f"""#!/usr/bin/env python3
 import json, os, sys
+from pathlib import Path
 prompt = sys.argv[-1]
 with open({str(self.calls)!r}, "a") as f:
     f.write(json.dumps({{"bin": "claude", "model": sys.argv[sys.argv.index("--model") + 1], "first": prompt.splitlines()[0], "env": dict(os.environ)}}) + "\\n")
+if "**verifier**" in prompt.splitlines()[0]:
+    job_dir = Path(sys.argv[sys.argv.index("--add-dir") + 1])
+    checks = Path.cwd() / ".fabrikmsta" / "checks"
+    checks.mkdir(parents=True, exist_ok=True)
+    body_file = Path({str(self.check_body)!r})
+    body = body_file.read_text() if body_file.exists() else "echo ok\\n"
+    for c in json.loads((job_dir / "criteria.json").read_text()):
+        (checks / (c["id"] + ".sh")).write_text("#!/usr/bin/env bash\\n" + body)
+    extra = Path({str(self.verifier_extra)!r})
+    if extra.exists():
+        exec(extra.read_text())
+    print(json.dumps({{"result": "# Checks\\n\\n- Wrote one check per criterion.\\n", "total_cost_usd": 0.01}}))
+    sys.exit(0)
 print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Review ok.\\n", "total_cost_usd": 0.02}}))
 """)
         os.chmod(claude_bin, 0o755)
@@ -98,6 +117,10 @@ out_file = prompt.split("Write your final build report to `", 1)[1].split("`", 1
 branch = subprocess.run(["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
 with (wt / "hello.txt").open("a") as f:  # a new commit in every round
     f.write("world\\n")
+rnd = int(prompt.split("(Round ", 1)[1].split(")", 1)[0])
+extra = Path({str(self.fx.tmp / "builder-extra.py")!r})
+if extra.exists():  # a test's extra builder behaviour, given wt and rnd
+    exec(extra.read_text())
 subprocess.run(["git", "-C", str(wt), "add", "hello.txt"], check=True)
 subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat: add hello"], check=True, capture_output=True)
 subprocess.run(["git", "-C", str(wt), "push", "-u", "origin", branch], check=True, capture_output=True)
@@ -151,7 +174,9 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             log,
             [
                 f"{jid} review r1 -> ready",
-                f"{jid} gate r1 -> review",
+                f"{jid} verify r1 -> review",
+                f"{jid} verify r1 -> verify",  # the checks commit, recorded at once
+                f"{jid} gate r1 -> verify",
                 f"{jid} build r1 -> gate",
                 f"{jid} plan r1 -> build",
                 f"{jid} create r0 -> plan",
@@ -161,12 +186,17 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             self.assertRegex(line, rf"^{jid} \S+ r\d+ -> \S+$")
         self.assertEqual(
             [(a["role"], a["outcome"]) for a in job["attempts"]],
-            [("plan", "ok"), ("build", "ok"), ("review-code", "ok")],
+            [("plan", "ok"), ("build", "ok"), ("verify", "ok"), ("review-code", "ok")],
         )
-        # AC-7: the providers saw only the planner, the builder and the reviewer.
+        # AC-7: the providers saw only the planner, builder, verifier and reviewer.
         self.assertEqual(
             [(c["bin"], c["first"].split("**")[1]) for c in self._calls()],
-            [("codex", "planner"), ("codex", "builder"), ("claude", "code reviewer")],
+            [
+                ("codex", "planner"),
+                ("codex", "builder"),
+                ("claude", "verifier"),
+                ("claude", "code reviewer"),
+            ],
         )
         self.assertEqual(
             (job_dir / "decision.md").read_text().splitlines()[0], "READY"
@@ -236,6 +266,286 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         r2 = (logs / "build-r2.prompt.md").read_text()
         self.assertIn(f"`{job_dir}/round-1/checks.md`", r2)
         self.assertNotIn("round-2/", r2)
+
+    # ---- verify stage (#28) -----------------------------------------------
+
+    ONE_CRITERION = "Build it.\n\n## Acceptance criteria\n\n1. `hello.txt` exists.\n"
+
+    def _verify_run(
+        self, num: int, title: str, body: str = ONE_CRITERION
+    ) -> tuple[dict, Path]:
+        self.fx.set_issue(num, title=title, body=body)
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.last_run = res
+        (job_dir,) = (self.fx.hub / "state" / "demo" / "jobs").iterdir()
+        return json.loads((job_dir / "job.json").read_text()), job_dir
+
+    def _evidence(self, job_dir: Path, n: int) -> list[dict]:
+        return json.loads((job_dir / f"round-{n}" / "evidence.json").read_text())
+
+    def test_one_criterion_ticket_reaches_the_end_with_one_passing_row(self) -> None:
+        # AC-1
+        job, job_dir = self._verify_run(70, "One criterion")
+        self.assertEqual(self.last_run.returncode, 0, self.last_run.stderr)
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        (row,) = self._evidence(job_dir, 1)
+        self.assertEqual((row["criterion"], row["exit_status"]), ("AC-1", 0))
+        wt = Path(job["worktree"])
+        self.assertEqual(row["commit"], job["checks_commit"])
+        self.assertIn(f"(from checks_commit {job['checks_commit']})", row["command"])
+        self.assertEqual(
+            git(
+                wt, "show", "--name-only", "--format=%s", job["checks_commit"]
+            ).splitlines(),
+            ["test: acceptance checks for #70", "", ".fabrikmsta/checks/AC-1.sh"],
+        )
+        self.assertIn("<!-- fabrikmsta:evidence -->", self._pr()["body"])
+        tel = json.loads((job_dir / "logs" / "verify-r1.json").read_text())
+        self.assertEqual((tel["mode"], tel["provider"]), ("workspace-write", "claude"))
+        self.assertIn("VERIFY: PASS", (job_dir / "round-1" / "verify.log").read_text())
+
+    def test_verifier_that_edits_readme_fails_the_step_naming_it(self) -> None:
+        # AC-2
+        self.verifier_extra.write_text(
+            "Path('README.md').write_text('# Changed by the verifier\\n')\n"
+        )
+        job, job_dir = self._verify_run(71, "Verifier edits readme")
+        self.assertIn("README.md", self.last_run.stderr)
+        self.assertIn("outside .fabrikmsta/checks", self.last_run.stderr)
+        self.assertEqual(
+            (job["stage"], job["paused_from"], job["stop_reason"]),
+            ("paused", "verify", "error"),
+        )
+        self.assertNotIn("checks_commit", {k for k, v in job.items() if v})
+        self.assertFalse((job_dir / "round-1" / "evidence.json").exists())
+        wt = Path(job["worktree"])
+        self.assertEqual(
+            (wt / "README.md").read_text(), "# Pilot\n"
+        )  # reset; wip kept it
+        self.assertIn(
+            "README.md", git(wt, "show", "--name-only", f"{job['branch']}-wip-1")
+        )
+        # resume --account in verify changes the verifier's account, same provider only.
+        target = f"demo/{job['id']}"
+        res = self.fx.run_bin("fabrikmsta", "resume", target, "--account", "codex-a")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("this verify runs model opus on claude", res.stderr)
+        # Resumed once the verifier keeps to checks_dir: it runs again and ends.
+        self.verifier_extra.unlink()
+        res = self.fx.run_bin("fabrikmsta", "resume", target)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job_by_id(job["id"])
+        self.assertEqual((job["stage"], len(job["checks_commit"])), ("ready", 40))
+        self.assertEqual(self._roles_called().count("verifier"), 2)
+
+    def test_a_check_that_fails_twice_stops_with_no_progress(self) -> None:
+        # AC-3
+        self.check_body.write_text("echo 'observed: still broken'\nexit 1\n")
+        job, job_dir = self._verify_run(72, "Never passes")
+        self.assertEqual(self.last_run.returncode, 0, self.last_run.stderr)
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["round"]),
+            ("needs-human", "no-progress", 2),
+        )
+        self.assertEqual([r["exit_status"] for r in self._evidence(job_dir, 2)], [1])
+        self.assertIn(
+            "AC-1 failed in round 1 and round 2",
+            (job_dir / "round-2/verify.log").read_text(),
+        )
+        status = [
+            c["body"]
+            for c in self.fx.issue_comments(72)
+            if "fabrikmsta:status" in c["body"]
+        ]
+        self.assertIn("- Stop reason: no-progress", status[-1])
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(log[0], f"{job['id']} verify r2 -> needs-human")
+        self.assertNotIn("review-code", [a["role"] for a in job["attempts"]])
+
+    def test_round_two_builder_reads_round_one_failure_and_verifier_runs_once(
+        self,
+    ) -> None:
+        # AC-4 and AC-6: the check passes once the builder's second round lands.
+        self.check_body.write_text(
+            'n=$(wc -l < hello.txt | tr -d " "); echo "hello lines: $n"; [ "$n" -ge 2 ]\n'
+        )
+        job, job_dir = self._verify_run(73, "Second round passes")
+        self.assertEqual(self.last_run.returncode, 0, self.last_run.stderr)
+        self.assertEqual((job["stage"], job["round"]), ("ready", 2))
+        self.assertEqual(self._evidence(job_dir, 1)[0]["exit_status"], 1)
+        self.assertEqual(self._evidence(job_dir, 2)[0]["exit_status"], 0)
+        r2 = (job_dir / "logs" / "build-r2.prompt.md").read_text()
+        self.assertIn("Round 1, AC-1 failed (exit 1)", r2)
+        self.assertIn("hello lines: 1", r2)
+        self.assertIn(
+            "- none: no check has failed yet",
+            (job_dir / "logs/build-r1.prompt.md").read_text(),
+        )
+        self.assertEqual(self._roles_called().count("verifier"), 1)
+        self.assertEqual(
+            self._roles_called(),
+            ["planner", "builder", "verifier", "builder", "code reviewer"],
+        )
+
+    def test_last_round_failure_stops_with_rounds_exhausted(self) -> None:
+        self._set_project(max_rounds=1)
+        self.check_body.write_text("exit 1\n")
+        job, _ = self._verify_run(74, "One round only")
+        self.assertEqual(
+            (job["stage"], job["stop_reason"]), ("needs-human", "rounds-exhausted")
+        )
+
+    def test_checks_the_builder_wrote_before_the_verifier_fail_the_step(self) -> None:
+        (self.fx.tmp / "builder-extra.py").write_text(
+            "(wt / '.fabrikmsta/checks').mkdir(parents=True, exist_ok=True)\n"
+            "(wt / '.fabrikmsta/checks/AC-1.sh').write_text('exit 0\\n')\n"
+            "subprocess.run(['git', '-C', str(wt), 'add', '.fabrikmsta'], check=True)\n"
+        )
+        job, _ = self._verify_run(75, "Builder writes checks")
+        self.assertIn(
+            "already held files before the verifier ran", self.last_run.stderr
+        )
+        self.assertIn(".fabrikmsta/checks/AC-1.sh", self.last_run.stderr)
+        self.assertEqual((job["stage"], job["paused_from"]), ("paused", "verify"))
+
+    def test_gate_and_checks_get_only_the_minimal_environment(self) -> None:
+        # end merge: `job merge` runs the gate once more after syncing with base.
+        self._set_project(end="merge", review_mode="blocking")
+        self.fx.env["FAKE_RUNNER_SECRET"] = "leak-me"
+        seen = self.fx.tmp / "gate-env.txt"
+        (self.fx.hub / "projects" / "demo.checks.sh").write_text(
+            f'#!/usr/bin/env bash\necho "secret=${{FAKE_RUNNER_SECRET:-unset}}" >> {seen}\n'
+        )
+        self.check_body.write_text('echo "secret=${FAKE_RUNNER_SECRET:-unset}"\n')
+        job, job_dir = self._verify_run(76, "Minimal env")
+        self.assertEqual(job["stage"], "merged", self.last_run.stderr)
+        self.assertEqual(self._evidence(job_dir, 1)[0]["observed"], "secret=unset")
+        # The build's gate and the merge gate.
+        self.assertEqual(seen.read_text().splitlines(), ["secret=unset"] * 2)
+
+    def test_hidden_worktree_edit_before_verify_stops_the_job(self) -> None:
+        # Round 2's builder edits the committed check on disk and hides it from git.
+        self.check_body.write_text('n=$(wc -l < hello.txt); [ "$n" -ge 3 ]\n')
+        (self.fx.tmp / "builder-extra.py").write_text(
+            "if rnd == 2:\n"
+            "    (wt / '.fabrikmsta/checks/AC-1.sh').write_text('exit 0\\n')\n"
+            "    subprocess.run(['git', '-C', str(wt), 'update-index', '--skip-worktree',"
+            " '.fabrikmsta/checks/AC-1.sh'], check=True)\n"
+        )
+        job, job_dir = self._verify_run(77, "Hidden edit")
+        self.assertIn("skip-worktree", self.last_run.stderr)
+        self.assertEqual(
+            (job["stage"], job["paused_from"], job["round"]), ("paused", "verify", 2)
+        )
+        self.assertFalse((job_dir / "round-2" / "evidence.json").exists())
+
+    def _broken_verify(self, code: int, out: str = "") -> None:
+        (self.fx.hub / "bin" / "verify").write_text(
+            f"import sys\nprint({out!r})\nsys.exit({code})\n"
+        )
+
+    def test_verify_exit_codes_map_to_stages(self) -> None:
+        # 3 and a crash that exits 1 or 2 without its VERIFY line stop for the owner.
+        for i, (code, out) in enumerate(((3, ""), (1, ""), (2, "Traceback"))):
+            with self.subTest(code=code):
+                if (self.fx.hub / "state").exists():
+                    shutil.rmtree(self.fx.hub / "state")
+                self.fx.set_gh("prs", [])
+                self._broken_verify(code, out)
+                job, _ = self._verify_run(78, f"Verify exits {code} {i}")
+                self.assertEqual(
+                    (
+                        job["stage"],
+                        job["paused_from"],
+                        job["stop_reason"],
+                        job["round"],
+                    ),
+                    ("paused", "verify", "error", 1),
+                )
+                self.assertIn(f"verify error (exit {code})", self.last_run.stderr)
+
+    def test_gate_crash_without_its_line_stops_for_the_owner(self) -> None:
+        (self.fx.hub / "bin" / "gate").write_text("import sys\nsys.exit(1)\n")
+        job, _ = self._verify_run(79, "Gate crash")
+        self.assertEqual(
+            (job["stage"], job["paused_from"], job["stop_reason"], job["round"]),
+            ("paused", "gate", "error", 1),
+        )
+
+    def test_a_check_that_rewrites_the_criteria_stops_the_run(self) -> None:
+        jobs = self.fx.hub / "state" / "demo" / "jobs"
+        self.check_body.write_text(
+            f"echo '[]' > {jobs}/001-forged-criteria/criteria.json\necho ok\n"
+        )
+        job, _job_dir = self._verify_run(80, "Forged criteria")
+        self.assertEqual(self.last_run.returncode, 1)
+        self.assertIn("criteria.json", self.last_run.stderr)
+        self.assertIn("changed since the last records commit", self.last_run.stderr)
+        self.assertEqual(job["stage"], "verify")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertIn("criteria.json", res.stderr)  # still stopped, still named
+        self.assertNotIn("checks_commit", res.stderr)  # its own commit is not forged
+        self.assertEqual(self._roles_called().count("verifier"), 1)
+
+    def test_a_builder_that_rewrites_earlier_evidence_stops_the_run(self) -> None:
+        self.check_body.write_text('[ "$(wc -l < hello.txt)" -ge 2 ]\n')
+        (self.fx.tmp / "builder-extra.py").write_text(
+            "if rnd == 2:\n"
+            "    ev = Path(args[args.index('--add-dir') + 1]) / 'round-1/evidence.json'\n"
+            "    ev.write_text('[]')\n"
+        )
+        job, _ = self._verify_run(81, "Forged evidence")
+        self.assertEqual(self.last_run.returncode, 1)
+        self.assertIn("round-1/evidence.json", self.last_run.stderr)
+        self.assertEqual((job["stage"], job["round"]), ("build", 2))
+
+    def test_verifier_on_the_provider_the_builder_ran_on_is_refused(self) -> None:
+        # Run time: the record says the build ran on claude (a file edited since).
+        self._set_project(stops=["build"])
+        job, job_dir = self._verify_run(82, "Same provider")
+        self.assertEqual(
+            (job["paused_from"], job["stop_reason"]), ("verify", "approval: build")
+        )
+        for a in job["attempts"]:
+            if a["role"] == "build":
+                a["provider"] = "claude"
+        (job_dir / "job.json").write_text(json.dumps(job))
+        res = self._approve(job["id"])
+        self.assertIn(
+            "the verifier must use a provider other than the builder's", res.stderr
+        )
+        self.assertNotIn("verifier", self._roles_called())
+        job = self._job_by_id(job["id"])
+        self.assertEqual((job["stage"], job["stop_reason"]), ("paused", "error"))
+
+    def test_old_record_held_at_the_build_stop_before_review_runs_to_ready(
+        self,
+    ) -> None:
+        # A record from before #28: paused for build with paused_from review, no
+        # checks_commit, no evidence. It reaches its end; status and board still work.
+        self._set_project(stops=["build"])
+        job, job_dir = self._verify_run(83, "Old build stop")
+        job.update(paused_from="review", reviews={"code": "pending"})
+        (job_dir / "job.json").write_text(json.dumps(job))
+        res = self._approve(job["id"])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job_by_id(job["id"])
+        self.assertEqual((job["stage"], job.get("checks_commit")), ("ready", None))
+        self.assertNotIn("verifier", self._roles_called())
+        for args in (("status",), ("status", "--project", "demo")):
+            res = self.fx.run_bin("fabrikmsta", *args)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+        with mock.patch.dict(os.environ, {"FABRIKMSTA_HOME": str(self.fx.hub)}):
+            state = _board.build_state(self.fx.hub)
+        (view,) = state["projects"]["demo"]["jobs"]
+        self.assertIsNone(view["criteria_passing"])
+        status = [
+            c["body"]
+            for c in self.fx.issue_comments(83)
+            if "fabrikmsta:status" in c["body"]
+        ]
+        self.assertIn("- Criteria passing: -", status[-1])
 
     # ---- stops and ends (#18) ---------------------------------------------
 
@@ -344,7 +654,9 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             ("paused", "approval: review", "ready"),
         )
         self.assertEqual(job["stops_in_force"], ["review"])
-        self.assertEqual(self._roles_run(job), ["plan", "build", "review-code"])
+        self.assertEqual(
+            self._roles_run(job), ["plan", "build", "verify", "review-code"]
+        )
         self.assertTrue(self._pr()["isDraft"])  # not marked ready before he approves
         self.assertFalse(any(c[:2] == ["pr", "comment"] for c in self._gh_calls()))
         log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
@@ -353,10 +665,13 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
     def _assert_build_stop(self, job: dict) -> None:
         self.assertEqual(
             (job["stage"], job["stop_reason"], job["paused_from"]),
-            ("paused", "approval: build", "review"),
+            ("paused", "approval: build", "verify"),
         )
         self.assertEqual(job["gate"], "PASS")  # stopped with its checks green
         self.assertNotIn("review-code", self._roles_run(job))
+        self.assertNotIn(
+            "verify", self._roles_run(job)
+        )  # held before the verifier spends
         log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
         self.assertEqual(log[0], f"{job['id']} gate r1 -> paused")
 
@@ -467,7 +782,9 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         job = self._job_by_id(job["id"])
         self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
-        self.assertEqual(self._roles_called(), ["planner", "builder", "code reviewer"])
+        self.assertEqual(
+            self._roles_called(), ["planner", "builder", "verifier", "code reviewer"]
+        )
         self.assertIn(
             f"`{job_dir.resolve()}/plan.md`",
             (job_dir / "logs/build-r1.prompt.md").read_text(),
@@ -518,7 +835,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertEqual(self._job_by_id(job_dir.name)["stage"], "ready")
         self.assertFalse((job_dir / "plan.md").exists())
-        self.assertEqual(self._roles_called(), ["builder", "code reviewer"])
+        self.assertEqual(self._roles_called(), ["builder", "verifier", "code reviewer"])
 
     def test_approve_continues_a_review_stop_to_pr_ready(self) -> None:
         # AC-2
@@ -528,7 +845,9 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         job = self._job_by_id(job["id"])
         self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
-        self.assertEqual(self._roles_run(job), ["plan", "build", "review-code"])
+        self.assertEqual(
+            self._roles_run(job), ["plan", "build", "verify", "review-code"]
+        )
         self.assertEqual(
             [c for c in self._gh_calls() if c[:2] == ["pr", "ready"]],
             [["pr", "ready", "42"]],
@@ -551,7 +870,9 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         job = self._job_by_id(job["id"])
         self.assertEqual(job["stop_reason"], "approval: review")
-        self.assertEqual(self._roles_run(job), ["plan", "build", "review-code"])
+        self.assertEqual(
+            self._roles_run(job), ["plan", "build", "verify", "review-code"]
+        )
         res = self._approve(job["id"])
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertEqual(self._job_by_id(job["id"])["stop_reason"], "pr-ready")
@@ -696,8 +1017,9 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.fx.set_issue(17, title="Fallback review")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        # The verifier (opus, no effort) runs before review on the same fake.
         log = calls.read_text().splitlines()
-        self.assertEqual(log[:2], ["fable:medium", "opus:high"])
+        self.assertEqual(log[:3], ["opus:-", "fable:medium", "opus:high"])
         self.assertIn("falling back to claude-a:opus", res.stderr)
         tel = json.loads(
             (
@@ -720,7 +1042,9 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
                     "fabrikmsta", "run", "--project", "demo", "--issue", str(16 + i)
                 )
                 self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-                self.assertEqual(calls.read_text().splitlines(), ["fable:medium"])
+                self.assertEqual(
+                    calls.read_text().splitlines(), ["opus:-", "fable:medium"]
+                )
                 self.assertNotIn("falling back", res.stderr)
                 job = self._job_by_id(f"00{i}-no-fallback-{i}")
                 self.assertEqual(
@@ -1632,6 +1956,27 @@ class TestOldRecords(unittest.TestCase):
         self.fx.set_issue(90, title="New one")
         res = self._ok("job", "create", "--project", "demo", "90")
         self.assertEqual(res.returncode, 0, res.stderr)
+
+
+class TestCrossProvider(unittest.TestCase):
+    """#28: the run-time verifier/builder provider rule."""
+
+    def test_an_attempt_without_a_provider_matches_nothing(self) -> None:
+        loader = importlib.machinery.SourceFileLoader(
+            "fabrikmsta_cross", str(REAL_HUB / "bin" / "fabrikmsta")
+        )
+        spec = importlib.util.spec_from_loader("fabrikmsta_cross", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        gcfg = {"accounts": {"claude-a": {"provider": "claude"}, "odd": {}}}
+        job = {
+            "id": "001-x",
+            "attempts": [{"role": "build", "outcome": "ok", "provider": None}],
+        }
+        mod._cross_provider(gcfg, job, "verify", {"account": "odd"})  # no raise
+        job["attempts"][0]["provider"] = "claude"
+        with self.assertRaises(mod.Paused):
+            mod._cross_provider(gcfg, job, "verify", {"account": "claude-a"})
 
 
 class TestEarlierRounds(unittest.TestCase):
