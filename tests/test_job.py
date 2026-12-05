@@ -981,6 +981,7 @@ class TestPlanStageAndDraftPr(unittest.TestCase):
             b'[{"id": 3}]',
             b"[]",
             b"null",
+            b"[" * 100000,  # json.loads raises RecursionError, not ValueError
             b"\xff\xfe",
         ):
             (job_dir / "criteria.json").write_bytes(bad)
