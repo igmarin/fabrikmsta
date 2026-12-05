@@ -173,6 +173,7 @@ class TestWaitingStatus(unittest.TestCase):
             with self.subTest(issue=n):
                 row = self._row(rows, n)
                 self.assertEqual(row[8], command)
+                self.assertEqual(row[2], fields.get("stage", "paused"))
                 # needs-human and needs-info have no stop_reason: the stage stands in.
                 self.assertEqual(row[3], fields["stop_reason"] or fields["stage"])
 
