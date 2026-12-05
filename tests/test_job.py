@@ -2,17 +2,40 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import shutil
 import subprocess
 import sys
 import unittest
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 from tests.helpers import REAL_HUB, HubFixture
 
 sys.path.insert(0, str(REAL_HUB / "bin"))
 from _common import load_project_config
+
+STATUS = "<!-- fabrikmsta:status -->"
+QUESTION = "<!-- fabrikmsta -->\nWhich one?"
+
+
+def _load_job_module():
+    # bin/job has no .py suffix, so import it through an explicit loader.
+    loader = SourceFileLoader("job_under_test", str(REAL_HUB / "bin" / "job"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def _comment(login: str, body: str, cid: int) -> dict:
+    return {
+        "id": cid,
+        "author": {"login": login},
+        "body": body,
+        "createdAt": f"2026-12-01T00:{cid // 60:02d}:{cid % 60:02d}Z",
+    }
 
 
 class TestJobSpine(unittest.TestCase):
@@ -452,6 +475,179 @@ class TestJobSpine(unittest.TestCase):
         self.assertIn("job: attempt entry is not valid JSON", broken.stderr)
         self.assertNotIn("Traceback", broken.stderr)
         self.assertEqual(len(self._job(job_id)["attempts"]), 1)
+
+
+class TestStatusComment(unittest.TestCase):
+    """One status comment per issue, edited in place (#21)."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.fx.register_project("demo", concurrency=1)
+        self.run_bin = self.fx.run_bin
+
+    def tearDown(self) -> None:
+        self.fx.cleanup()
+
+    def _status(self, num: int) -> list[dict]:
+        return [c for c in self.fx.issue_comments(num) if c["body"].startswith(STATUS)]
+
+    def _api(self, method: str) -> list[list[str]]:
+        calls = [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
+        return [c for c in calls if c[:3] == ["api", "-X", method]]
+
+    def _new_job(self, num: int, decision: str, comments: list[dict]) -> Path:
+        self.fx.set_issue(num, comments=comments)
+        job_id = self.run_bin("job", "create", "--project", "demo", str(num))
+        job_dir = self.fx.hub / "state" / "demo" / "jobs" / job_id.stdout.strip()
+        (job_dir / "intake.md").write_text(
+            f"DECISION: {decision}\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n"
+            "## Summary\n- Ok.\n"
+        )
+        return job_dir
+
+    def _advance(self, job_dir: Path, stage: str) -> None:
+        res = self.run_bin("job", "advance", "--project", "demo", job_dir.name, stage)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def _job_in_build(self, comments: list[dict] | None = None) -> Path:
+        job_dir = self._new_job(8, "ACCEPT", comments or [])
+        self.run_bin("route", "--project", "demo", job_dir.name)
+        self._advance(job_dir, "spec")
+        (job_dir / "spec.md").write_text("# Spec\n")
+        self._advance(job_dir, "build")
+        return job_dir
+
+    def _edit_job(self, job_dir: Path, **changes) -> None:
+        job = json.loads((job_dir / "job.json").read_text())
+        job.update(changes)
+        (job_dir / "job.json").write_text(json.dumps(job))
+
+    def _pause(self, job_dir: Path, reason: str) -> subprocess.CompletedProcess:
+        res = self.run_bin("job", "pause", "--project", "demo", job_dir.name, reason)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res
+
+    def test_three_transitions_leave_one_comment_showing_the_last_stage(
+        self,
+    ) -> None:
+        # AC-1: intake -> spec -> build -> paused.
+        self._pause(self._job_in_build(), "interrupted")
+        status = self._status(8)
+        self.assertEqual(len(status), 1)
+        self.assertIn("- Stage: paused", status[0]["body"])
+        self.assertIn("- Stop reason: interrupted", status[0]["body"])
+        self.assertEqual((len(self._api("POST")), len(self._api("PATCH"))), (1, 2))
+        self.assertNotIn("edit-last", self.fx.gh_log.read_text())
+
+    def test_body_takes_round_account_and_criteria_from_the_job(self) -> None:
+        job_dir = self._job_in_build()
+        self._edit_job(
+            job_dir, attempts=[{"account": "claude-a"}, {"account": "claude-b"}]
+        )
+        rows = [{"exit_status": 0}, {"exit_status": 1}, {"exit_status": 0}]
+        (job_dir / "round-1" / "evidence.json").write_text(json.dumps(rows))
+        self._pause(job_dir, "quota-paused")
+        body = self._status(8)[0]["body"]
+        for line in (
+            "- Stage: paused",
+            "- Stop reason: quota-paused",
+            "- Criteria passing: 2 of 3",
+            "- Round: 1",
+            "- Account: claude-b",
+        ):
+            self.assertIn(line, body)
+
+    def test_no_secret_path_url_or_cost_reaches_github(self) -> None:
+        # AC-2: the issue is public to clients; only short names go out.
+        secret = "sk-test-SECRET-4242"
+        self.fx.env["ANTHROPIC_API_KEY"] = secret
+        job_dir = self._job_in_build()
+        self._edit_job(
+            job_dir,
+            attempts=[
+                {"account": f"a {secret}", "error_class": secret, "model": secret}
+            ],
+        )
+        (job_dir / "logs").mkdir(exist_ok=True)
+        (job_dir / "logs" / "build.json").write_text(
+            json.dumps({"cost_usd": 9.99, "error": secret})
+        )
+        self._pause(job_dir, "error")
+        self.assertNotIn(secret, self.fx.gh_log.read_text())
+        body = self._status(8)[0]["body"]
+        self.assertIn("- Account: -", body)
+        for leak in (str(self.fx.tmp), "http", "9.99", "$"):
+            self.assertNotIn(leak, body)
+
+    def test_existing_comment_is_found_past_the_first_page(self) -> None:
+        # Not the newest comment, on page 2, with a look-alike from someone else.
+        spoof = _comment("stranger", f"{STATUS}\nspoof", 2)
+        notes = [_comment("igmarin", f"note {i}", i) for i in range(3, 33)]
+        mine = _comment("igmarin", f"{STATUS}\nold status", 33)
+        newest = _comment("igmarin", "newest", 34)
+        job_dir = self._new_job(8, "ACCEPT", [spoof, *notes, mine, newest])
+        self.run_bin("route", "--project", "demo", job_dir.name)
+        self._advance(job_dir, "spec")
+        self.assertEqual(self._api("POST"), [])
+        patched = self._api("PATCH")
+        self.assertEqual(len(patched), 1)
+        self.assertTrue(patched[0][3].endswith("/issues/comments/33"), patched)
+        by_id = {c["id"]: c["body"] for c in self.fx.issue_comments(8)}
+        self.assertIn("- Stage: spec", by_id[33])
+        self.assertEqual(by_id[2], f"{STATUS}\nspoof")
+        # The status comment is not quoted to agents as the owner's words.
+        self.assertNotIn("old status", (job_dir / "issue.md").read_text())
+
+    def test_a_failed_comment_warns_and_the_transition_still_counts(self) -> None:
+        job_dir = self._job_in_build()
+        self.fx.set_gh("fail_api", True)
+        res = self._pause(job_dir, "interrupted")
+        self.assertIn("warning: status comment", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        job = json.loads((job_dir / "job.json").read_text())
+        self.assertEqual(job["stage"], "paused")
+
+    def test_malformed_job_data_shows_a_dash_and_never_blocks(self) -> None:
+        job_dir = self._job_in_build()
+        self._edit_job(job_dir, attempts=["not a dict"])
+        (job_dir / "round-1" / "evidence.json").write_text("{not json")
+        self._pause(job_dir, "interrupted")
+        body = self._status(8)[0]["body"]
+        self.assertIn("- Account: -", body)
+        self.assertIn("- Criteria passing: -", body)
+
+        weird = {"stage": 5, "stop_reason": ["x"], "round": "1", "attempts": [3]}
+        body = _load_job_module().status_body(weird, job_dir, {"claude-a": {}})
+        for field in ("Stage", "Stop reason", "Round", "Account"):
+            self.assertIn(f"- {field}: -", body)
+        # Strings outside the known stages and stop reasons are not shown either.
+        odd = {"stage": "/Users/x", "stop_reason": "see https://x", "attempts": []}
+        body = _load_job_module().status_body(odd, job_dir, {})
+        self.assertNotIn("/Users/x", body)
+        self.assertNotIn("https", body)
+
+    def _waiting_row(self, comments: list[dict]) -> str:
+        job_dir = self._new_job(4, "NEEDS-INFO", comments)
+        self._advance(job_dir, "needs-info")
+        q = self.run_bin("job", "queue", "--project", "demo")
+        self.assertEqual(q.returncode, 0, q.stderr)
+        return q.stdout
+
+    def test_status_comment_after_the_question_is_not_a_reply(self) -> None:
+        out = self._waiting_row([_comment("igmarin", QUESTION, 1)])
+        self.assertEqual(len(self._api("POST")), 1)  # created after the question
+        self.assertIn("needs-info\twaiting for author", out)
+
+    def test_editing_an_older_status_comment_is_not_a_reply(self) -> None:
+        old = _comment("igmarin", f"{STATUS}\nold", 1)
+        out = self._waiting_row([old, _comment("igmarin", QUESTION, 2)])
+        self.assertEqual(len(self._api("PATCH")), 1)
+        self.assertIn("needs-info\twaiting for author", out)
+
+    def test_status_comment_is_not_taken_for_the_last_bot_comment(self) -> None:
+        reply = _comment("igmarin", "The blue one.", 2)
+        out = self._waiting_row([_comment("igmarin", QUESTION, 1), reply])
+        self.assertIn("needs-info\tauthor replied", out)
 
 
 class TestProjectStops(unittest.TestCase):

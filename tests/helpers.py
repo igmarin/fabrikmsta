@@ -97,7 +97,7 @@ class HubFixture:
             )
         )
         script = f"""#!/usr/bin/env python3
-import json, sys
+import json, re, sys
 from pathlib import Path
 
 STATE_PATH = Path({str(self.gh_state)!r})
@@ -109,6 +109,36 @@ with LOG_PATH.open("a") as f:
 
 if args[:3] == ["api", "user", "--jq"]:
     print(state["user"])
+elif args[:1] == ["api"] and state.get("fail_api"):
+    print("HTTP 502: fake outage", file=sys.stderr)
+    sys.exit(1)
+elif args[:1] == ["api"] and "-X" not in args:
+    # Like GitHub: 30 per page, and without --paginate only the first page.
+    path = next(a for a in args[1:] if a.startswith("repos/"))
+    num = re.fullmatch(r"repos/\\{{owner\\}}/\\{{repo\\}}/issues/(\\d+)/comments", path).group(1)
+    comments = state["issues"][num]["comments"]
+    if "--paginate" not in args:
+        comments = comments[:30]
+    for c in comments:
+        print(json.dumps({{"id": c.get("id"), "user": c["author"]["login"], "body": c["body"]}}))
+elif args[:3] == ["api", "-X", "POST"]:
+    num = re.fullmatch(r"repos/\\{{owner\\}}/\\{{repo\\}}/issues/(\\d+)/comments", args[3]).group(1)
+    state["next_comment_id"] = state.get("next_comment_id", 1000) + 1
+    state["issues"][num]["comments"].append(
+        {{
+            "id": state["next_comment_id"],
+            "author": {{"login": state["user"]}},
+            "body": args[args.index("-f") + 1].removeprefix("body="),
+            "createdAt": "2026-12-31T00:00:00Z",
+        }}
+    )
+    STATE_PATH.write_text(json.dumps(state))
+elif args[:3] == ["api", "-X", "PATCH"]:
+    cid = int(re.fullmatch(r"repos/\\{{owner\\}}/\\{{repo\\}}/issues/comments/(\\d+)", args[3]).group(1))
+    # Editing keeps the comment's place and createdAt, as on GitHub.
+    c = next(c for i in state["issues"].values() for c in i["comments"] if c.get("id") == cid)
+    c["body"] = args[args.index("-f") + 1].removeprefix("body=")
+    STATE_PATH.write_text(json.dumps(state))
 elif args[:2] == ["issue", "view"]:
     num = args[2]
     print(json.dumps(state["issues"][num]))
@@ -192,6 +222,14 @@ else:
             "url": f"https://github.com/igmarin/demo/issues/{num}",
             "comments": comments or [],
         }
+        self.gh_state.write_text(json.dumps(state))
+
+    def issue_comments(self, num: int) -> list[dict]:
+        return json.loads(self.gh_state.read_text())["issues"][str(num)]["comments"]
+
+    def set_gh(self, key: str, value: object) -> None:
+        state = json.loads(self.gh_state.read_text())
+        state[key] = value
         self.gh_state.write_text(json.dumps(state))
 
     def add_pr(
