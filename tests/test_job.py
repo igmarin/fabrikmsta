@@ -5,16 +5,20 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
-from tests.helpers import HubFixture
+from tests.helpers import REAL_HUB, HubFixture
+
+sys.path.insert(0, str(REAL_HUB / "bin"))
+from _common import load_project_config
 
 
 class TestJobSpine(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
-        self.fx.register_project("demo", auto_merge=False, concurrency=1)
+        self.fx.register_project("demo", concurrency=1)
 
     def tearDown(self) -> None:
         self.fx.cleanup()
@@ -69,7 +73,7 @@ class TestJobSpine(unittest.TestCase):
         self.assertEqual(q.returncode, 0, q.stderr)
         self.assertIn("hold\t3\t-\t-\tconcurrency 1 reached", q.stdout)
 
-    def test_full_happy_path_stops_at_ready_when_auto_merge_false(self) -> None:
+    def test_full_happy_path_stops_at_ready_when_end_is_ready_pr(self) -> None:
         self.fx.set_issue(7, title="Add health check")
         job_id = self.fx.run_bin(
             "job", "create", "--project", "demo", "7"
@@ -149,17 +153,19 @@ class TestJobSpine(unittest.TestCase):
         (job_dir / "decision.md").write_text(
             "APPROVE\n\n## Summary\n- Ready for merge.\n"
         )
-        # auto_merge=false -> merging is refused, ready succeeds
+        # end: ready-pr -> merging is refused, ready succeeds
         refused = self.fx.run_bin(
             "job", "advance", "--project", "demo", job_id, "merging"
         )
         self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("ends at ready-pr, not merge", refused.stderr)
         ready = self.fx.run_bin("job", "advance", "--project", "demo", job_id, "ready")
         self.assertEqual(ready.returncode, 0, ready.stderr)
 
         job_after = json.loads((job_dir / "job.json").read_text())
         self.assertEqual(job_after["stage"], "ready")
         self.assertEqual(job_after["pr"], 99)
+        self.assertEqual(job_after["stop_reason"], "pr-ready")
 
     def _head(self, wt: Path) -> str:
         return subprocess.run(
@@ -279,6 +285,145 @@ class TestJobSpine(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))
 
+    def test_create_copies_project_stops_labels_and_end_into_the_job(self) -> None:
+        # AC-3 and AC-4 at creation: labels add stops; later file edits change nothing.
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["stops"] = ["review"]
+        cfg_path.write_text(json.dumps(cfg))
+        self.fx.set_issue(5, labels=["a-chambear", "a-chambear:stop-build", "bug"])
+        job_id = self.fx.run_bin(
+            "job", "create", "--project", "demo", "5"
+        ).stdout.strip()
+        job = self._job(job_id)
+        self.assertEqual(
+            (job["stops_in_force"], job["end"]), (["build", "review"], "ready-pr")
+        )
+        cfg.update(stops=[], end="draft-pr")
+        cfg_path.write_text(json.dumps(cfg))
+        self.fx.set_issue(5, labels=["a-chambear"])  # the label is taken off too
+        self.assertEqual(
+            self.fx.run_bin("job", "sync", "--project", "demo", job_id).returncode, 0
+        )
+        job = self._job(job_id)
+        self.assertEqual(
+            (job["stops_in_force"], job["end"]), (["build", "review"], "ready-pr")
+        )
+
+    def test_review_stop_also_holds_a_round_that_asks_for_changes(self) -> None:
+        # A review round that sends the job back to build stops for approval too.
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["stops"] = ["review"]
+        cfg_path.write_text(json.dumps(cfg))
+        job_id, job_dir, wt = self._job_in_build()
+        self._commit(wt, "a.txt", push=True)
+        self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        run = self.fx.run_bin
+        for step in ("gate", "review"):
+            if step == "review":
+                self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
+            res = run("job", "advance", "--project", "demo", job_id, step)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        (job_dir / "round-1" / "review-code.md").write_text("VERDICT: CHANGES\n")
+        res = run("job", "advance", "--project", "demo", job_id, "build")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job = self._job(job_id)
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"], job["round"]),
+            ("paused", "approval: review", "build", 2),
+        )
+        # `job advance` cannot leave an approval stop; only `job approve` does.
+        res = run("job", "advance", "--project", "demo", job_id, "build")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(f"`fabrikmsta approve demo/{job_id}`", res.stderr)
+        self.assertEqual(self._job(job_id)["stage"], "paused")
+
+    def test_job_made_before_stops_uses_project_stops_and_never_merges(self) -> None:
+        # A job.json without stops_in_force or end (the real rs-nightshift job 001).
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg.update(stops=["build"], end="merge", review_mode="blocking")
+        cfg_path.write_text(json.dumps(cfg))
+        job_id, job_dir, wt = self._job_in_build()
+        job = self._job(job_id)
+        del job["stops_in_force"], job["end"]
+        (job_dir / "job.json").write_text(json.dumps(job))
+        self._commit(wt, "a.txt", push=True)
+        self.fx.add_pr(99, job["branch"], draft=True)
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        run = self.fx.run_bin
+        self.assertEqual(
+            run("job", "advance", "--project", "demo", job_id, "gate").returncode, 0
+        )
+        self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
+        res = run("job", "advance", "--project", "demo", job_id, "review")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["stop_reason"], "approval: build")
+        res = run("job", "approve", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        (job_dir / "round-1" / "review-code.md").write_text("VERDICT: PASS\n")
+        res = run("job", "advance", "--project", "demo", job_id, "approve")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        (job_dir / "decision.md").write_text("APPROVE\n\n## Summary\n- Ok.\n")
+        res = run("job", "advance", "--project", "demo", job_id, "merging")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("ends at ready-pr, not merge", res.stderr)
+
+    def _job_at_ready(self) -> str:
+        job_id, job_dir, wt = self._job_in_build()
+        self._commit(wt, "a.txt", push=True)
+        self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        run = self.fx.run_bin
+        for step in ("gate", "review", "approve", "ready"):
+            if step == "review":
+                self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
+            if step == "approve":
+                (job_dir / "round-1" / "review-code.md").write_text("VERDICT: PASS\n")
+            if step == "ready":
+                (job_dir / "decision.md").write_text("APPROVE\n\n## Summary\n- Ok.\n")
+            res = run("job", "advance", "--project", "demo", job_id, step)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["stop_reason"], "pr-ready")
+        return job_id
+
+    def _gh_merge_calls(self) -> list[list[str]]:
+        calls = [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
+        return [c for c in calls if c[:2] == ["pr", "merge"]]
+
+    def test_merge_refuses_a_ready_job_whose_end_is_not_merge(self) -> None:
+        job_id = self._job_at_ready()
+        res = self.fx.run_bin("job", "merge", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(
+            f"{job_id} ends at ready-pr: the owner merges the PR on GitHub", res.stderr
+        )
+        self.assertEqual(self._gh_merge_calls(), [])
+        self.assertEqual(self._job(job_id)["stage"], "ready")
+
+    def test_merge_records_a_pr_the_owner_merged(self) -> None:
+        job_id = self._job_at_ready()
+        state = json.loads(self.fx.gh_state.read_text())
+        state["prs"][0]["state"] = "MERGED"
+        self.fx.gh_state.write_text(json.dumps(state))
+        res = self.fx.run_bin("job", "merge", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["stage"], "merged")
+        self.assertEqual(self._gh_merge_calls(), [])
+
+    def test_create_refuses_when_config_has_no_stop_labels(self) -> None:
+        cfg_path = self.fx.hub / "config.json"
+        gcfg = json.loads(cfg_path.read_text())
+        del gcfg["labels"]["stop_review"]
+        cfg_path.write_text(json.dumps(gcfg))
+        self.fx.set_issue(6)
+        res = self.fx.run_bin("job", "create", "--project", "demo", "6")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("config.json labels has no stop_review", res.stderr)
+        self.assertFalse((self.fx.hub / "state" / "demo" / "jobs").exists())
+
     def test_attempt_appends_one_entry_and_refuses_other_shapes(self) -> None:
         job_id, _, _ = self._job_in_build()
         entry = {
@@ -307,6 +452,93 @@ class TestJobSpine(unittest.TestCase):
         self.assertIn("job: attempt entry is not valid JSON", broken.stderr)
         self.assertNotIn("Traceback", broken.stderr)
         self.assertEqual(len(self._job(job_id)["attempts"]), 1)
+
+
+class TestProjectStops(unittest.TestCase):
+    """AC-1: a project file without a stop list, or one that may merge unsafely, does not load."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo")
+        self.path = self.fx.hub / "projects" / "demo.json"
+
+    def _refused(self, **changes) -> str:
+        cfg = json.loads(self.path.read_text())
+        for key, value in changes.items():
+            if value is None:
+                cfg.pop(key, None)
+            else:
+                cfg[key] = value
+        self.path.write_text(json.dumps(cfg))
+        res = self.fx.run_bin("job", "queue", "--project", "demo")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertNotIn("Traceback", res.stderr)
+        return res.stderr
+
+    def test_missing_stops_and_end_are_named(self) -> None:
+        err = self._refused(stops=None, end=None)
+        self.assertIn("projects/demo.json is missing stops, end", err)
+
+    def test_missing_end_alone_is_refused(self) -> None:
+        self.assertIn("is missing end;", self._refused(end=None))
+
+    def test_missing_stops_alone_is_refused(self) -> None:
+        self.assertIn("is missing stops;", self._refused(stops=None))
+
+    def test_merge_with_advice_review_is_refused(self) -> None:
+        err = self._refused(end="merge", review_mode="advice")
+        self.assertIn('"end": "merge" with review_mode \'advice\'', err)
+
+    def test_merge_with_default_review_mode_is_refused(self) -> None:
+        # review_mode defaults to advice, so leaving it out cannot allow a merge.
+        err = self._refused(end="merge", review_mode=None)
+        self.assertIn("review_mode 'advice'", err)
+
+    def test_client_merge_without_client_allows_merge_is_refused(self) -> None:
+        for allows in (None, False, "true"):
+            with self.subTest(client_allows_merge=allows):
+                err = self._refused(
+                    end="merge",
+                    review_mode="blocking",
+                    client=True,
+                    client_allows_merge=allows,
+                )
+                self.assertIn("is a client project", err)
+
+    def test_unknown_values_are_refused(self) -> None:
+        cases = [
+            ({"stops": ["deploy"]}, "has stops ['deploy']"),
+            ({"stops": "build"}, "has stops 'build'"),
+            ({"end": "auto"}, "has end 'auto'"),
+            ({"review_mode": "strict"}, "has review_mode 'strict'"),
+            ({"client": "yes"}, "has client 'yes'"),
+        ]
+        for changes, text in cases:
+            with self.subTest(changes=changes):
+                self.fx.register_project("demo")
+                self.assertIn(text, self._refused(**changes))
+
+    def test_client_merge_with_client_allows_merge_loads(self) -> None:
+        cfg = json.loads(self.path.read_text())
+        cfg.update(
+            end="merge",
+            review_mode="blocking",
+            client=True,
+            client_allows_merge=True,
+            stops=["plan", "build", "review"],
+        )
+        self.path.write_text(json.dumps(cfg))
+        res = self.fx.run_bin("job", "queue", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_defaults_are_advice_and_not_a_client(self) -> None:
+        cfg = json.loads(self.path.read_text())
+        for key in ("review_mode", "client"):
+            cfg.pop(key)
+        self.path.write_text(json.dumps(cfg))
+        loaded = load_project_config(self.fx.hub, "demo")
+        self.assertEqual((loaded["review_mode"], loaded["client"]), ("advice", False))
 
 
 if __name__ == "__main__":

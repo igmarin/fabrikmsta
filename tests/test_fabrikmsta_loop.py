@@ -37,7 +37,7 @@ def git(cwd: Path, *args: str, check: bool = True) -> str:
 class TestFabrikmstaLoop(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
-        self.fx.register_project("demo", auto_merge=False, concurrency=2)
+        self.fx.register_project("demo", concurrency=2)
         self.fx.env.update(GIT_ID)
         for name in ("run-agent", "fabrikmsta", "doctor", "_skills.py"):
             shutil.copy(REAL_HUB / "bin" / name, self.fx.hub / "bin" / name)
@@ -164,6 +164,266 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
                 ("approve", "ok"),
             ],
         )
+
+    # ---- stops and ends (#18) ---------------------------------------------
+
+    def _set_project(self, **changes) -> None:
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg.update(changes)
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+
+    def _gh_calls(self) -> list[list[str]]:
+        return [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
+
+    def _pr(self, num: int = 42) -> dict:
+        state = json.loads(self.fx.gh_state.read_text())
+        return next(p for p in state["prs"] if p["number"] == num)
+
+    def _run_one(self, num: int, title: str) -> dict:
+        self.fx.set_issue(num, title=title)
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        (job_dir,) = (self.fx.hub / "state" / "demo" / "jobs").iterdir()
+        return json.loads((job_dir / "job.json").read_text())
+
+    def test_end_ready_pr_marks_the_pr_ready_and_waits(self) -> None:
+        # AC-5
+        job = self._run_one(40, "Ready end")
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        self.assertIn(["pr", "ready", "42"], self._gh_calls())
+        self.assertFalse(self._pr()["isDraft"])
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
+
+    def test_end_draft_pr_leaves_the_pr_draft_and_waits(self) -> None:
+        # AC-5
+        self._set_project(end="draft-pr")
+        job = self._run_one(41, "Draft end")
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-draft"))
+        self.assertTrue(self._pr()["isDraft"])
+        self.assertFalse(any(c[:2] == ["pr", "ready"] for c in self._gh_calls()))
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
+
+    def test_end_merge_merges_the_pr(self) -> None:
+        self._set_project(end="merge", review_mode="blocking")
+        job = self._run_one(43, "Merge end")
+        self.assertEqual((job["stage"], job["stop_reason"]), ("merged", None))
+        self.assertIn(["pr", "merge", "42", "--squash"], self._gh_calls())
+
+    def test_project_edited_away_from_merge_stops_a_running_job_at_ready(self) -> None:
+        # The job was created with end: merge; the file now says ready-pr. It must not merge.
+        self._set_project(end="merge", review_mode="blocking")
+        self.fx.set_issue(44, title="No merge after edit")
+        res = self.fx.run_bin("job", "create", "--project", "demo", "44")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._set_project(end="ready-pr")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = json.loads(
+            (
+                self.fx.hub / "state/demo/jobs/001-no-merge-after-edit/job.json"
+            ).read_text()
+        )
+        self.assertEqual(job["end"], "merge")  # the record is not rewritten
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
+
+    def test_project_edited_to_merge_does_not_merge_an_earlier_job(self) -> None:
+        self.fx.set_issue(45, title="Created before merge")
+        res = self.fx.run_bin("job", "create", "--project", "demo", "45")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._set_project(end="merge", review_mode="blocking")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = json.loads(
+            (
+                self.fx.hub / "state/demo/jobs/001-created-before-merge/job.json"
+            ).read_text()
+        )
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self._gh_calls()))
+
+    def _roles_run(self, job: dict) -> list[str]:
+        return [a["role"] for a in job["attempts"]]
+
+    def test_project_review_stop_waits_for_approval(self) -> None:
+        # AC-2, first half: the job stops after review, before the approver runs.
+        self._set_project(stops=["review"])
+        job = self._run_one(46, "Review stop")
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"]),
+            ("paused", "approval: review", "approve"),
+        )
+        self.assertEqual(job["stops_in_force"], ["review"])
+        self.assertNotIn("approve", self._roles_run(job))
+        self.assertTrue(self._pr()["isDraft"])
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(log[0], f"{job['id']} review r1 -> paused")
+
+    def _assert_build_stop(self, job: dict) -> None:
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"]),
+            ("paused", "approval: build", "review"),
+        )
+        self.assertEqual(job["gate"], "PASS")  # stopped with its checks green
+        self.assertNotIn("review-code", self._roles_run(job))
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(log[0], f"{job['id']} gate r1 -> paused")
+
+    def test_issue_label_adds_a_build_stop(self) -> None:
+        # AC-3: project stops [], the label adds build.
+        self.fx.set_issue(
+            47, title="Label stop", labels=["a-chambear", "a-chambear:stop-build"]
+        )
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("fabrikmsta approve demo/001-label-stop", res.stdout)
+        job = json.loads(
+            (self.fx.hub / "state/demo/jobs/001-label-stop/job.json").read_text()
+        )
+        self.assertEqual(job["stops_in_force"], ["build"])
+        self._assert_build_stop(job)
+
+    def test_project_build_stop_without_label_also_stops(self) -> None:
+        # AC-3: the project's stop holds with no label (labels add, never remove).
+        self._set_project(stops=["build"])
+        self._assert_build_stop(self._run_one(48, "File stop"))
+
+    def test_editing_project_stops_after_create_does_not_move_the_stop(self) -> None:
+        # AC-4, both directions.
+        for before, after, title in (
+            (["build"], [], "Keeps its stop"),
+            ([], ["build"], "Gains no stop"),
+        ):
+            with self.subTest(before=before, after=after):
+                if (self.fx.hub / "state").exists():
+                    shutil.rmtree(self.fx.hub / "state")
+                state = json.loads(self.fx.gh_state.read_text())
+                state["prs"] = []
+                self.fx.gh_state.write_text(json.dumps(state))
+                self._set_project(stops=before)
+                self.fx.set_issue(49, title=title)
+                res = self.fx.run_bin("job", "create", "--project", "demo", "49")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self._set_project(stops=after)
+                res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                (job_dir,) = (self.fx.hub / "state" / "demo" / "jobs").iterdir()
+                job = json.loads((job_dir / "job.json").read_text())
+                self.assertEqual(job["stops_in_force"], before)
+                if before:
+                    self._assert_build_stop(job)
+                else:
+                    self.assertEqual(job["stage"], "ready")
+                    self.assertIn("review-code", self._roles_run(job))
+
+    def test_run_does_not_pick_up_a_job_waiting_for_approval(self) -> None:
+        # Comment of 2026-12-04: run leaves an approval stop alone, in both modes.
+        self._set_project(stops=["build"])
+        job = self._run_one(50, "Wait for me")
+        before = len(self._calls())
+        for args in ([], ["--issue", "50"]):
+            res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", *args)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(len(self._calls()), before)
+        again = json.loads(
+            (self.fx.hub / "state/demo/jobs" / job["id"] / "job.json").read_text()
+        )
+        self.assertEqual(
+            (again["stage"], again["stop_reason"]), ("paused", "approval: build")
+        )
+        q = self.fx.run_bin("job", "queue", "--project", "demo").stdout
+        self.assertIn(
+            f"wait\t50\t{job['id']}\tpaused\tapproval: build: "
+            f"fabrikmsta approve demo/{job['id']}",
+            q,
+        )
+
+    def _approve(self, job_id: str) -> subprocess.CompletedProcess[str]:
+        return self.fx.run_bin("fabrikmsta", "approve", f"demo/{job_id}")
+
+    def _job_by_id(self, job_id: str) -> dict:
+        return json.loads(
+            (self.fx.hub / "state/demo/jobs" / job_id / "job.json").read_text()
+        )
+
+    def test_approve_continues_a_review_stop_to_pr_ready(self) -> None:
+        # AC-2
+        self._set_project(stops=["review"])
+        job = self._run_one(51, "Approve review")
+        res = self._approve(job["id"])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job_by_id(job["id"])
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        self.assertEqual(self._roles_run(job)[-1], "approve")
+        self.assertIn(["pr", "ready", "42"], self._gh_calls())
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(
+            log[:3],
+            [
+                f"{job['id']} approve r1 -> ready",
+                f"{job['id']} paused r1 -> approve",
+                f"{job['id']} review r1 -> paused",
+            ],
+        )
+        again = self._approve(job["id"])  # AC-7: nothing left to approve
+        self.assertEqual(again.returncode, 1)
+        self.assertIn(f"demo/{job['id']} is in ready (pr-ready)", again.stderr)
+        self.assertIn("not waiting for approval", again.stderr)
+
+    def test_approve_each_stop_in_turn(self) -> None:
+        self._set_project(stops=["build", "review"])
+        job = self._run_one(52, "Two stops")
+        self.assertEqual(job["stop_reason"], "approval: build")
+        res = self._approve(job["id"])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job_by_id(job["id"])
+        self.assertEqual(job["stop_reason"], "approval: review")
+        self.assertIn("review-code", self._roles_run(job))
+        self.assertNotIn("approve", self._roles_run(job))
+        res = self._approve(job["id"])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job_by_id(job["id"])["stop_reason"], "pr-ready")
+
+    def test_approve_refuses_a_job_paused_for_another_reason(self) -> None:
+        # AC-7 and the comment of 2026-12-04: approve does not resume.
+        self._run_until_paused()
+        before = (len(self._calls()), self._job())
+        res = self._approve(self.JOB)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(f"demo/{self.JOB} is in paused (quota-paused)", res.stderr)
+        self.assertIn(f"`fabrikmsta resume demo/{self.JOB}`", res.stderr)
+        self.assertEqual((len(self._calls()), self._job()), before)
+        res = self.fx.run_bin("job", "approve", "--project", "demo", self.JOB)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(self._job(), before[1])
+
+    def test_approve_refuses_a_running_or_unknown_job(self) -> None:
+        # AC-7 for a job that is not waiting at all.
+        self.fx.set_issue(53, title="Not waiting")
+        job_id = self.fx.run_bin(
+            "job", "create", "--project", "demo", "53"
+        ).stdout.strip()
+        res = self._approve(job_id)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(
+            f"demo/{job_id} is in intake, not waiting for approval", res.stderr
+        )
+        self.assertEqual(self._calls(), [])
+        res = self._approve("no-such-job")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("no job 'no-such-job'", res.stderr)
+
+    def test_resume_refuses_an_approval_stop(self) -> None:
+        self._set_project(stops=["build"])
+        job = self._run_one(54, "Resume no")
+        before = (len(self._calls()), job)
+        res = self.fx.run_bin("fabrikmsta", "resume", f"demo/{job['id']}")
+        self.assertEqual(res.returncode, 1)
+        # Refused by the driver before it touches the worktree, not only by bin/job.
+        self.assertIn("waits for approval: build, not a resume", res.stderr)
+        self.assertIn(f"`fabrikmsta approve demo/{job['id']}`", res.stderr)
+        self.assertEqual((len(self._calls()), self._job_by_id(job["id"])), before)
 
     def _start_fake_rapid_mlx(self) -> list[str]:
         """Serve /v1/models on a free port and make it the only candidate port.
@@ -555,7 +815,7 @@ sys.exit(1)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         job = self._job()
         self.assertEqual(job["stage"], "ready")
-        self.assertIsNone(job["stop_reason"])
+        self.assertEqual(job["stop_reason"], "pr-ready")  # quota-paused is gone
         build = [a for a in job["attempts"] if a["role"] == "build"]
         self.assertEqual(
             [(a["account"], a["outcome"]) for a in build],

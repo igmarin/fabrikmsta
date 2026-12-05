@@ -3,7 +3,10 @@
     "queue": "a-chambear",
     "needs_info": "a-chambear:needs-info",
     "needs_human": "a-chambear:needs-human",
-    "ready": "a-chambear:ready"
+    "ready": "a-chambear:ready",
+    "stop_plan": "a-chambear:stop-plan",
+    "stop_build": "a-chambear:stop-build",
+    "stop_review": "a-chambear:stop-review"
   },
   "accounts": {
     "claude-a": {

@@ -19,7 +19,9 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
+    STOP_STAGES,
     FabrikmstaError,
+    end_in_force,
     first_line,
     hub_root,
     jobs_dir,
@@ -46,7 +48,14 @@ TRANSITIONS: dict[str, set[str]] = {
     "merging": {"merged", "needs-human"},
     "needs-human": {"build", "rejected"},
     # Only back to the stage it left (`paused_from`); `advance` enforces that.
-    "paused": {"build", "gate", "review"},
+    "paused": {"build", "gate", "review", "approve"},
+}
+# (from, to) -> the stop it passes. The job waits paused at the start of `to`
+# until `job approve`: after a gate PASS for build, after every review round for review.
+APPROVAL_STOPS = {
+    ("gate", "review"): "build",
+    ("review", "approve"): "review",
+    ("review", "build"): "review",
 }
 
 TERMINAL = {"merged", "rejected"}
@@ -327,6 +336,7 @@ class JobContext:
         stage: str,
         reason: str | None = None,
         handoff: str | None = None,
+        approved: bool = False,
     ) -> dict[str, Any]:
         old = job["stage"]
         require(
@@ -384,8 +394,17 @@ class JobContext:
                 stage == left,
                 f"{job['id']} paused while in {left}; it can only return to {left}",
             )
+            waits = (job.get("stop_reason") or "").startswith("approval: ")
+            target = f"{self.project}/{job['id']}"
+            require(
+                waits == approved,
+                f"{target} waits for {job['stop_reason']}; continue it with "
+                f"`fabrikmsta approve {target}`"
+                if waits
+                else f"{target} is paused ({job['stop_reason']}), not waiting for "
+                f"approval; continue it with `fabrikmsta resume {target}`",
+            )
             self.require_slot(job["id"])
-            job["paused_from"], job["stop_reason"] = None, None
 
         elif old == "intake":
             decision = parse_header(d / "intake.md").get("DECISION")
@@ -549,9 +568,10 @@ class JobContext:
             line = first_line(d / "decision.md")
             require(line == want, f"decision.md starts with {line!r}, not {want}")
             if stage == "merging":
+                end = end_in_force(job, self.pcfg)
                 require(
-                    self.pcfg["auto_merge"],
-                    "auto_merge is false; advance to `ready` instead",
+                    end == "merge",
+                    f"{job['id']} ends at {end}, not merge; advance to `ready` instead",
                 )
 
         elif old in {"needs-human", "ready"} and stage == "build":
@@ -581,9 +601,12 @@ class JobContext:
             )
             body = f"{heading}\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
             if job["pr"]:
-                if self.gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")[
-                    "isDraft"
-                ]:
+                if (
+                    end_in_force(job, self.pcfg) != "draft-pr"
+                    and self.gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")[
+                        "isDraft"
+                    ]
+                ):
                     self.gh("pr", "ready", str(job["pr"]))
                 self.comment("pr", job["pr"], body)
             else:
@@ -592,7 +615,16 @@ class JobContext:
 
         if old in {"build", "gate"} and Path(job["worktree"]).exists():
             job["stage_commit"] = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
-        if stage in TERMINAL:
+        stop = APPROVAL_STOPS.get((old, stage))
+        # A job made before stops existed has no list: the project's current one is used.
+        if stop and stop in job.get("stops_in_force", self.pcfg["stops"]):
+            job["paused_from"], job["stop_reason"] = stage, f"approval: {stop}"
+            job["handoff"] = None
+            stage = "paused"
+        if stage == "ready":
+            end = end_in_force(job, self.pcfg)
+            job["stop_reason"] = "pr-draft" if end == "draft-pr" else "pr-ready"
+        elif stage != "paused":
             job["paused_from"], job["stop_reason"] = None, None
         if stage in TERMINAL and Path(job["worktree"]).exists():
             run_cmd(
@@ -618,10 +650,25 @@ class JobContext:
         issue = self.fetch_issue(number)
         if issue["state"] != "OPEN":
             raise FabrikmstaError(f"issue #{number} is {issue['state'].lower()}")
-        if self.labels["queue"] not in {lab["name"] for lab in issue["labels"]}:
+        labels = {lab["name"] for lab in issue["labels"]}
+        if self.labels["queue"] not in labels:
             raise FabrikmstaError(
                 f"issue #{number} is not labeled {self.labels['queue']}"
             )
+        no_label = [s for s in STOP_STAGES if f"stop_{s}" not in self.labels]
+        if no_label:
+            raise FabrikmstaError(
+                "config.json labels has no "
+                + ", ".join(f"stop_{s}" for s in no_label)
+                + '; add them (e.g. "stop_build": "a-chambear:stop-build") so an '
+                "issue label can add a stop"
+            )
+        # Copied once: a later edit to the project file or the labels changes nothing here.
+        stops_in_force = [
+            s
+            for s in STOP_STAGES
+            if s in self.pcfg["stops"] or self.labels[f"stop_{s}"] in labels
+        ]
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         nums = [
             int(p.name.split("-")[0])
@@ -650,6 +697,8 @@ class JobContext:
             "gate": None,
             "reviews": {},
             "cost_usd": 0.0,
+            "stops_in_force": stops_in_force,
+            "end": self.pcfg["end"],
             "stop_reason": None,
             "paused_from": None,
             "handoff": None,
@@ -696,7 +745,12 @@ class JobContext:
                         ("wait", n, j["id"], j["stage"], "waiting for author")
                     )
             elif j["stage"] == "paused":
-                note = f"{j.get('stop_reason')}: fabrikmsta resume {self.project}/{j['id']}"
+                verb = (
+                    "approve"
+                    if (j.get("stop_reason") or "").startswith("approval: ")
+                    else "resume"
+                )
+                note = f"{j.get('stop_reason')}: fabrikmsta {verb} {self.project}/{j['id']}"
                 other_rows.append(("wait", n, j["id"], j["stage"], note))
             elif j["stage"] in {"needs-human", "ready"}:
                 note = (
@@ -747,6 +801,13 @@ class JobContext:
             self.save(self.advance(self.sync(job), "merged"))
             print(f"{job['id']}: merged PR #{job['pr']}")
             return
+        end = end_in_force(job, self.pcfg)
+        # Any process with the hub can run this; only a merge end lets it merge.
+        require(
+            job["stage"] != "ready" or end == "merge",
+            f"{job['id']} ends at {end}: the owner merges the PR on GitHub; "
+            "run this again afterwards to record it",
+        )
 
         def fail(why: str) -> None:
             self._escalate_doc(job, why)
@@ -828,6 +889,23 @@ class JobContext:
     def cmd_pause(self, job: dict[str, Any], reason: str, handoff: str | None) -> None:
         self.save(self.advance(self.sync(job), "paused", reason, handoff))
         print(f"{job['id']}: paused ({reason}) from {job['paused_from']}")
+
+    def cmd_approve(self, job: dict[str, Any]) -> None:
+        reason = job.get("stop_reason") or ""
+        target = f"{self.project}/{job['id']}"
+        require(
+            job["stage"] == "paused" and reason.startswith("approval: "),
+            f"{target} is in {job['stage']}"
+            + (f" ({reason})" if reason else "")
+            + ", not waiting for approval"
+            + (
+                f"; continue it with `fabrikmsta resume {target}`"
+                if job["stage"] == "paused"
+                else ""
+            ),
+        )
+        self.save(self.advance(self.sync(job), job["paused_from"], approved=True))
+        print(f"{job['id']}: {reason} given, on to {job['stage']}")
 
     def cmd_attempt(self, job: dict[str, Any], entry_json: str) -> None:
         try:
@@ -914,6 +992,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("job")
     sp.add_argument("reason", choices=sorted(STOP_REASONS))
     sp.add_argument("--handoff", help="the handoff file name in the job folder")
+    sp = sub.add_parser("approve", help="continue a job stopped for approval")
+    add_proj(sp)
+    sp.add_argument("job")
     sp = sub.add_parser("attempt")
     add_proj(sp)
     sp.add_argument("job")
@@ -948,6 +1029,8 @@ def main(argv: list[str] | None = None) -> None:
             ctx.cmd_reject(ctx.resolve(args.job), sys.stdin.read())
         elif args.cmd == "pause":
             ctx.cmd_pause(ctx.resolve(args.job), args.reason, args.handoff)
+        elif args.cmd == "approve":
+            ctx.cmd_approve(ctx.resolve(args.job))
         elif args.cmd == "attempt":
             ctx.cmd_attempt(ctx.resolve(args.job), args.entry)
         elif args.cmd == "agents":
