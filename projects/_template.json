@@ -67,37 +67,5 @@
       "profile": "reviewer-cross"
     },
     "security": "reviewer-security"
-  },
-  "routing": {
-    "low": {
-      "code": {
-        "profile": "local-small"
-      }
-    },
-    "medium": {
-      "code": {
-        "profile": "builder"
-      }
-    },
-    "high": {
-      "code": {
-        "profile": "reviewer-cross"
-      }
-    }
-  },
-  "surface_reviewers": {
-    "ui": {
-      "ux": {
-        "account": "claude-a",
-        "model": "sonnet"
-      },
-      "ui": {
-        "account": "mlx-local",
-        "model": "gemma-4-31b-4bit"
-      }
-    },
-    "security": {
-      "security": "reviewer-security"
-    }
   }
 }

@@ -101,7 +101,7 @@ def _effort_problem(effort: Any) -> str:
 
 
 def effort_rows(project: str, pcfg: dict[str, Any]) -> list[Row]:
-    """A fail row per role, reviewer, routing entry or fallback (profiles already
+    """A fail row per role, reviewer or fallback (profiles already
     expanded) whose `effort` is not one run-agent accepts."""
     entries, _ = _account_entries(pcfg)  # shape problems are validate_project's
     return [
@@ -326,12 +326,7 @@ def used_providers(pcfgs: list[dict[str, Any]], accounts: dict[str, Any]) -> set
                 walk(v)
 
     for cfg in pcfgs:
-        walk(
-            {
-                k: cfg.get(k)
-                for k in ("roles", "reviewers", "routing", "surface_reviewers")
-            }
-        )
+        walk({k: cfg.get(k) for k in ("roles", "reviewers")})
     return found
 
 

@@ -498,8 +498,8 @@ def _run_role(
     for spec in attempts:  # fail on a missing skill or account before any model call
         if not isinstance(spec.get("account"), str):
             raise FabrikmstaError(
-                f"{job['id']} {stage}: an entry has no account ({spec!r}); a job "
-                f"routed before accounts existed needs `bin/route` run again"
+                f"{job['id']} {stage}: an entry has no account ({spec!r}); name "
+                f"one from allowed_accounts in projects/{project}.json"
             )
         for entry in attempt_skills(spec, role_spec):
             load_skill(entry, hub)
@@ -643,7 +643,6 @@ def drive_job(
                 )
                 decision = parse_header(out).get("DECISION")
                 if decision == "ACCEPT":
-                    _py_bin(hub, "route", "--project", project, job_id)
                     _py_bin(hub, "job", "advance", "--project", project, job_id, "spec")
                 elif decision == "NEEDS-INFO":
                     _py_bin(
@@ -1140,7 +1139,7 @@ def cmd_resume(
         if not isinstance(base.get("account"), str):
             raise FabrikmstaError(
                 f"{project}/{job_id} {stage}: the role has no account ({base!r}); "
-                "a job routed before accounts existed needs `bin/route` run again"
+                f"name one from allowed_accounts in projects/{project}.json"
             )
         was = gcfg["accounts"].get(base["account"], {}).get("provider")
         now = gcfg["accounts"][account].get("provider")

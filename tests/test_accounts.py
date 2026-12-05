@@ -388,13 +388,15 @@ class TestExpandProfiles(unittest.TestCase):
         self.assertEqual((first["account"], first["model"]), ("tokengate", "m1"))
         self.assertEqual((second["account"], second["effort"]), ("codex-a", "low"))
 
-    def test_routing_and_surface_reviewers_accept_profile_names(self) -> None:
+    def test_reviewers_accept_profile_names(self) -> None:
         pcfg = _pcfg()
-        pcfg["routing"] = {"low": {"code": "codex"}}
-        pcfg["surface_reviewers"] = {"ui": {"ux": {"profile": "builder"}}}
+        pcfg["reviewers"] = {"code": "codex", "ux": {"profile": "builder"}}
         out = _accounts.expand_profiles(_gcfg(), pcfg)
-        self.assertEqual(out["routing"]["low"]["code"]["account"], "codex-a")
-        self.assertEqual(out["surface_reviewers"]["ui"]["ux"]["account"], "claude-a")
+        self.assertEqual(out["reviewers"]["code"]["account"], "codex-a")
+        self.assertEqual(out["reviewers"]["ux"]["account"], "claude-a")
+        self.assertEqual(
+            out["profiles_used"], {"reviewers.code": "codex", "reviewers.ux": "builder"}
+        )
 
     def test_input_is_not_changed_and_entries_are_independent_copies(self) -> None:
         gcfg = _gcfg()
@@ -414,15 +416,13 @@ class TestExpandProfiles(unittest.TestCase):
     def test_a_group_or_malformed_value_is_left_for_validate_project(self) -> None:
         pcfg = _pcfg()
         pcfg["roles"]["plan"] = ["builder"]
-        pcfg["surface_reviewers"] = {"security": "builder"}  # a group, not an entry
+        pcfg["reviewers"] = ["builder"]  # a list, not a map
         out = _accounts.expand_profiles(_gcfg(), pcfg)
         self.assertEqual(out["roles"]["plan"], ["builder"])
-        self.assertEqual(out["surface_reviewers"]["security"], "builder")
+        self.assertEqual(out["reviewers"], ["builder"])
         with self.assertRaises(FabrikmstaError) as cm:
             _accounts.validate_project(_gcfg(), out)
-        self.assertIn(
-            "surface_reviewers.security: must be a JSON object", str(cm.exception)
-        )
+        self.assertIn("reviewers: must be a JSON object", str(cm.exception))
 
     def test_names_that_are_not_non_empty_strings_are_refused(self) -> None:
         for bad in ("", None, 5, ["builder"], {"x": 1}, True):
@@ -553,7 +553,7 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
             self._load()
         self.assertIn("roles.build: account 'claude-b'", str(cm.exception))
 
-    def test_forbidden_account_in_fallback_routing_and_reviewers_is_refused(
+    def test_forbidden_account_in_fallback_and_reviewers_is_refused(
         self,
     ) -> None:
         def setup(c):
@@ -564,14 +564,20 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
 
         def use(p):
             p["roles"]["intake"]["fallback"] = ["b"]
-            p["routing"]["low"]["code"] = "b"
-            p["reviewers"] = {"x": {"profile": "b"}}
+            p["reviewers"] = {
+                "x": {"profile": "b"},
+                "y": {"account": "claude-a", "model": "m", "fallback": ["b"]},
+            }
 
         self._edit(self.path, use)
         with self.assertRaises(FabrikmstaError) as cm:
             self._load()
         msg = str(cm.exception)
-        for path in ("roles.intake.fallback[0]", "routing.low.code", "reviewers.x"):
+        for path in (
+            "roles.intake.fallback[0]",
+            "reviewers.x",
+            "reviewers.y.fallback[0]",
+        ):
             self.assertIn(f"- {path}: account 'claude-b'", msg)
 
     def test_checks_run_on_every_load_not_only_the_first(self) -> None:

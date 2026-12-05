@@ -312,7 +312,7 @@ def _role_row(
 def roles_summary(
     pcfg: dict[str, Any], accounts: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """One row per role, per routing risk, and per surface reviewer, for the roles panel.
+    """One row per role and per reviewer, for the roles panel.
 
     `accounts` is config.json "accounts", used to show each account's provider.
     Entries are already expanded by the loader; `pcfg["profiles_used"]` says
@@ -329,26 +329,6 @@ def roles_summary(
         for name, spec in (pcfg.get("reviewers") or {}).items()
         if isinstance(spec, dict)
     ]
-    for risk, reviewers in (pcfg.get("routing") or {}).items():
-        for name, spec in (reviewers or {}).items():
-            rows.append(
-                _role_row(
-                    f"review:{risk}" if name == "code" else f"review:{risk}:{name}",
-                    spec,
-                    accounts,
-                    used.get(f"routing.{risk}.{name}"),
-                )
-            )
-    for surface, reviewers in (pcfg.get("surface_reviewers") or {}).items():
-        for name, spec in (reviewers or {}).items():
-            rows.append(
-                _role_row(
-                    f"{surface}→{name}",
-                    spec,
-                    accounts,
-                    used.get(f"surface_reviewers.{surface}.{name}"),
-                )
-            )
     return rows
 
 

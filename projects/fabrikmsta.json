@@ -72,37 +72,5 @@
     },
     "security": "reviewer-security"
   },
-  "routing": {
-    "low": {
-      "code": {
-        "profile": "local-small"
-      }
-    },
-    "medium": {
-      "code": {
-        "profile": "builder"
-      }
-    },
-    "high": {
-      "code": {
-        "profile": "reviewer-cross"
-      }
-    }
-  },
-  "surface_reviewers": {
-    "ui": {
-      "ux": {
-        "account": "claude-a",
-        "model": "sonnet"
-      },
-      "ui": {
-        "account": "mlx-local",
-        "model": "gemma-4-31b-4bit"
-      }
-    },
-    "security": {
-      "security": "reviewer-security"
-    }
-  },
   "_phase3_note": "Phase 3 test (#22). stops is [\"build\"] because the plan stage arrives with #26; after #26 change it to [\"plan\"] (or [\"plan\", \"build\"]). Use a small separate test ticket, not a ticket that changes the runner itself."
 }

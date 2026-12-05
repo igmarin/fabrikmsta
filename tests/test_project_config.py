@@ -71,8 +71,6 @@ class TestLoadProjectConfig(unittest.TestCase):
         cfg["allowed_accounts"] = ["client-gw"]
         cfg["roles"] = {"build": {"account": "client-gw", "model": "m"}}
         cfg["reviewers"] = {"code": {"account": "client-gw", "model": "m"}}
-        cfg.pop("routing")
-        cfg.pop("surface_reviewers")
         (self.fx.hub / "projects" / "personal.json").write_text(json.dumps(cfg))
         with self.assertRaises(FabrikmstaError) as cm:
             self._load("personal")
@@ -97,22 +95,6 @@ class TestLoadProjectConfig(unittest.TestCase):
             )
         )
         self.assertIn("roles.build: account 'claude-b'", str(cm.exception))
-
-    def test_routing_and_surface_reviewers_are_validated(self) -> None:
-        # Note from the review of #12: these old maps must not name unchecked accounts.
-        cfg = json.loads(self.path.read_text())
-        cfg["routing"]["low"]["code"]["account"] = "claude-b"
-        cfg["routing"]["high"]["code"]["fallback"] = [{"account": "claude-b"}]
-        cfg["surface_reviewers"]["ui"]["ux"] = {"provider": "claude", "model": "x"}
-        cfg["surface_reviewers"]["security"] = "claude-a"
-        self.path.write_text(json.dumps(cfg))
-        with self.assertRaises(FabrikmstaError) as cm:
-            self._load()
-        msg = str(cm.exception)
-        self.assertIn("routing.low.code: account 'claude-b'", msg)
-        self.assertIn("routing.high.code.fallback[0]: account 'claude-b'", msg)
-        self.assertIn('surface_reviewers.ui.ux: no "account" set', msg)
-        self.assertIn("surface_reviewers.security: must be a JSON object", msg)
 
     def test_reviewers_are_checked_like_roles(self) -> None:
         # Owner decision O1 on #25: reviewer entries name accounts, profiles allowed.

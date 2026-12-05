@@ -273,10 +273,12 @@ class TestBoard(unittest.TestCase):
         )
         build = next(r for r in rows if r["role"] == "build")
         self.assertEqual(build["skills"], ["rust-best-practices"])
-        roles = [r["role"] for r in rows]
-        self.assertIn("review:low", roles)
-        self.assertIn("ui→ux", roles)
-        self.assertIn("security→security", roles)
+        reviewers = {r["role"]: r for r in rows if r["role"].startswith("review:")}
+        self.assertEqual(list(reviewers), ["review:code", "review:security"])
+        self.assertEqual(
+            (reviewers["review:code"]["model"], reviewers["review:code"]["profile"]),
+            ("opus", "reviewer-cross"),
+        )
 
     def test_state_roles_carry_resolved_values_and_profile_name(self) -> None:
         # AC-8: through the loader, as /api/state does.

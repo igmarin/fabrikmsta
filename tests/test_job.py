@@ -112,9 +112,6 @@ class TestJobSpine(unittest.TestCase):
         (job_dir / "intake.md").write_text(
             "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Accepted.\n"
         )
-        self.assertEqual(
-            self.fx.run_bin("route", "--project", "demo", job_id).returncode, 0
-        )
         adv = self.fx.run_bin("job", "advance", "--project", "demo", job_id, "spec")
         self.assertEqual(adv.returncode, 0, adv.stderr)
 
@@ -215,7 +212,6 @@ class TestJobSpine(unittest.TestCase):
         (job_dir / "intake.md").write_text(
             "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n"
         )
-        self.fx.run_bin("route", "--project", "demo", job_id)
         self.fx.run_bin("job", "advance", "--project", "demo", job_id, "spec")
         (job_dir / "spec.md").write_text("# Spec\n")
         adv = self.fx.run_bin("job", "advance", "--project", "demo", job_id, "build")
@@ -515,7 +511,6 @@ class TestStatusComment(unittest.TestCase):
 
     def _job_in_build(self, comments: list[dict] | None = None) -> Path:
         job_dir = self._new_job(8, "ACCEPT", comments or [])
-        self.run_bin("route", "--project", "demo", job_dir.name)
         self._advance(job_dir, "spec")
         (job_dir / "spec.md").write_text("# Spec\n")
         self._advance(job_dir, "build")
@@ -590,7 +585,6 @@ class TestStatusComment(unittest.TestCase):
         mine = _comment("igmarin", f"{STATUS}\nold status", 33)
         newest = _comment("igmarin", "newest", 34)
         job_dir = self._new_job(8, "ACCEPT", [spoof, *notes, mine, newest])
-        self.run_bin("route", "--project", "demo", job_dir.name)
         self._advance(job_dir, "spec")
         self.assertEqual(self._api("POST"), [])
         patched = self._api("PATCH")

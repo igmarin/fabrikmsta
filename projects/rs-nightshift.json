@@ -78,45 +78,5 @@
         "~/.agents/skills/rust-review"
       ]
     }
-  },
-  "routing": {
-    "low": {
-      "code": {
-        "profile": "local-small"
-      }
-    },
-    "medium": {
-      "code": {
-        "profile": "builder"
-      }
-    },
-    "high": {
-      "code": {
-        "profile": "reviewer-cross",
-        "skills": [
-          "~/.agents/skills/rust-review"
-        ]
-      }
-    }
-  },
-  "surface_reviewers": {
-    "ui": {
-      "ux": {
-        "account": "claude-a",
-        "model": "sonnet"
-      },
-      "ui": {
-        "account": "mlx-local",
-        "model": "gemma-4-31b-4bit"
-      }
-    },
-    "security": {
-      "security": {
-        "profile": "reviewer-security",
-        "skills": [
-          "~/.agents/skills/rust-review"
-        ]
-      }
-    }
   }
 }

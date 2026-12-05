@@ -492,10 +492,6 @@ class JobContext:
             body = "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
             title = f"### fabrikmsta intake: {decision}"
             if stage == "spec":
-                require(
-                    job["agents"],
-                    f"route job first: bin/route --project {self.project} {job['id']}",
-                )
                 i = job["intake"]
                 title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
             self.comment("issue", job["issue"], f"{title}\n\n{body}")
@@ -769,7 +765,6 @@ class JobContext:
             "round": 0,
             "round_limit": int(self.pcfg["max_rounds"]),
             "intake": None,
-            "agents": None,
             "gate": None,
             "reviews": {},
             "cost_usd": 0.0,
@@ -995,15 +990,6 @@ class JobContext:
         job.setdefault("attempts", []).append(entry)
         self.save(job)
 
-    def cmd_agents(self, job: dict[str, Any], spec_json: str) -> None:
-        require(
-            job["stage"] == "intake"
-            and (job["intake"] or {}).get("decision") == "ACCEPT",
-            f"{job['id']}: route only an ACCEPTed intake job",
-        )
-        job["agents"] = json.loads(spec_json)
-        self.save(job)
-
     def cmd_summary(self, job_args: list[str]) -> None:
         jobs = [self.resolve(a) for a in job_args] if job_args else self.all_jobs()
         rows = [("job", "issue", "stage", "round", "pr", "cost", "time")]
@@ -1059,10 +1045,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("reject")
     add_proj(sp)
     sp.add_argument("job")
-    sp = sub.add_parser("agents")
-    add_proj(sp)
-    sp.add_argument("job")
-    sp.add_argument("spec")
     sp = sub.add_parser("pause")
     add_proj(sp)
     sp.add_argument("job")
@@ -1109,8 +1091,6 @@ def main(argv: list[str] | None = None) -> None:
             ctx.cmd_approve(ctx.resolve(args.job))
         elif args.cmd == "attempt":
             ctx.cmd_attempt(ctx.resolve(args.job), args.entry)
-        elif args.cmd == "agents":
-            ctx.cmd_agents(ctx.sync(ctx.resolve(args.job)), args.spec)
         elif args.cmd == "sync":
             job = ctx.sync(ctx.resolve(args.job))
             ctx.save(job)

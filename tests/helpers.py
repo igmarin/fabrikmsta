@@ -30,7 +30,6 @@ class HubFixture:
             "_record.py",
             "job",
             "gate",
-            "route",
         ):
             shutil.copy(REAL_HUB / "bin" / name, self.hub / "bin" / name)
             os.chmod(self.hub / "bin" / name, 0o755)

@@ -24,7 +24,6 @@ class TestGate(unittest.TestCase):
         (self.job_dir / "intake.md").write_text(
             "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n"
         )
-        self.fx.run_bin("route", "--project", "demo", self.job_id)
         self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "spec")
         (self.job_dir / "spec.md").write_text("# Spec\n")
         self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "build")
@@ -94,7 +93,6 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         (self.job_dir / "intake.md").write_text(
             "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n"
         )
-        self.fx.run_bin("route", "--project", "demo", self.job_id)
         self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "spec")
         (self.job_dir / "spec.md").write_text("# Spec\n")
         self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "build")
