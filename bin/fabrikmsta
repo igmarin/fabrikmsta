@@ -36,7 +36,6 @@ from _common import (
     load_global_config,
     load_json,
     load_project_config,
-    parse_header,
     project_state_dir,
     run_cmd,
     utc_now,
@@ -585,7 +584,6 @@ def drive_job(
     """
     pcfg = load_project_config(hub, project)
     roles = pcfg["roles"]
-    repo = Path(pcfg["repo_path"])
 
     while True:
         job_dir = jobs_dir(hub, project) / job_id
@@ -637,59 +635,7 @@ def drive_job(
         )
         keep_running = False
         try:
-            if stage == "intake":
-                out = job_dir / "intake.md"
-                _run_role(
-                    hub,
-                    project,
-                    pcfg,
-                    job,
-                    "intake",
-                    "intake.md",
-                    roles["intake"],
-                    "read-only",
-                    out,
-                    repo,
-                )
-                decision = parse_header(out).get("DECISION")
-                if decision == "ACCEPT":
-                    _py_bin(hub, "job", "advance", "--project", project, job_id, "spec")
-                elif decision == "NEEDS-INFO":
-                    _py_bin(
-                        hub,
-                        "job",
-                        "advance",
-                        "--project",
-                        project,
-                        job_id,
-                        "needs-info",
-                    )
-                elif decision == "REJECT":
-                    _py_bin(
-                        hub, "job", "advance", "--project", project, job_id, "rejected"
-                    )
-                else:
-                    raise FabrikmstaError(
-                        f"{job_id}: invalid intake DECISION {decision!r}"
-                    )
-
-            elif stage == "spec":
-                out = job_dir / "spec.md"
-                _run_role(
-                    hub,
-                    project,
-                    pcfg,
-                    job,
-                    "spec",
-                    "spec-writer.md",
-                    roles["spec"],
-                    "read-only",
-                    out,
-                    Path(job["worktree"]),
-                )
-                _py_bin(hub, "job", "advance", "--project", project, job_id, "build")
-
-            elif stage == "build":
+            if stage == "build":
                 out = job_dir / "build.md"
                 _run_role(
                     hub,

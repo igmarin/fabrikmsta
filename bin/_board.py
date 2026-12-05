@@ -24,8 +24,6 @@ from _common import (
 )
 
 STAGE_ROLE = {
-    "intake": "intake",
-    "spec": "spec",
     "build": "build",
     "approve": "approver",
 }
@@ -149,8 +147,8 @@ def _last_error(
 
 
 def _waiting_reason(job_dir: Path, stage: str) -> str | None:
-    if stage == "needs-info":
-        return _first_line_of_section(job_dir / "intake.md", "Questions")
+    if stage == "needs-info":  # bin/job writes the parse error there
+        return _first_line_of_section(job_dir / "needs-info.md", "Why")
     if stage == "needs-human":
         decision = job_dir / "decision.md"
         reason = _first_line_of_section(
@@ -321,7 +319,7 @@ def roles_summary(
     used = pcfg.get("profiles_used") or {}
     rows = [
         _role_row(r, spec, accounts, used.get(f"roles.{r}"))
-        for r in ("intake", "spec", "build", "approver")
+        for r in ("plan", "build", "verifier", "approver")
         if isinstance(spec := (pcfg.get("roles") or {}).get(r), dict)
     ]
     rows += [

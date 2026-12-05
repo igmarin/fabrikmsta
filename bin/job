@@ -41,9 +41,7 @@ MARKER = "<!-- fabrikmsta -->"
 STATUS_MARKER = "<!-- fabrikmsta:status -->"
 
 TRANSITIONS: dict[str, set[str]] = {
-    "intake": {"needs-info", "rejected", "spec"},
     "needs-info": {"build", "rejected"},
-    "spec": {"build"},
     "build": {"gate", "needs-human", "paused"},
     "gate": {"review", "build", "needs-human", "paused"},
     "review": {"approve", "build", "needs-human", "paused"},
@@ -341,20 +339,6 @@ class JobContext:
         return round(total, 4)
 
     def sync(self, job: dict[str, Any]) -> dict[str, Any]:
-        d = self.job_dir(job["id"])
-        intake_path = d / "intake.md"
-        if intake_path.exists():
-            h = parse_header(intake_path)
-            job["intake"] = {
-                "decision": h.get("DECISION"),
-                "rescoped": h.get("RESCOPED", "").lower() == "yes",
-                "risk": h.get("RISK"),
-                "surfaces": [
-                    s.strip()
-                    for s in h.get("SURFACES", "").split(",")
-                    if s.strip() and s.strip() != "none"
-                ],
-            }
         if job["round"]:
             rd = self.round_dir(job)
             checks = rd / "checks.md"
@@ -405,7 +389,7 @@ class JobContext:
     def _needs_info(self, job: dict[str, Any], why: str) -> None:
         """Wait for the owner to edit the ticket; the next run parses it again."""
         (self.job_dir(job["id"]) / "needs-info.md").write_text(
-            f"# Needs info\n\n{why}\n"
+            f"# Needs info\n\n## Why\n{why}\n"
         )
         self.comment(
             "issue",
@@ -531,45 +515,6 @@ class JobContext:
             )
             self.require_slot(job["id"])
 
-        elif old == "intake":
-            decision = parse_header(d / "intake.md").get("DECISION")
-            want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[
-                stage
-            ]
-            require(
-                decision == want, f"intake.md says DECISION: {decision}, not {want}"
-            )
-            body = "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
-            title = f"### fabrikmsta intake: {decision}"
-            if stage == "spec":
-                i = job["intake"]
-                title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
-            self.comment("issue", job["issue"], f"{title}\n\n{body}")
-            if stage == "needs-info":
-                self.label("issue", job["issue"], add=self.labels["needs_info"])
-            elif stage == "rejected":
-                self.label("issue", job["issue"], remove=self.labels["queue"])
-            else:
-                run_cmd(["git", "fetch", "origin", self.base], cwd=self.repo)
-                wt = Path(job["worktree"])
-                wt.parent.mkdir(parents=True, exist_ok=True)
-                run_cmd(
-                    [
-                        "git",
-                        "worktree",
-                        "add",
-                        "-b",
-                        job["branch"],
-                        str(wt),
-                        f"origin/{self.base}",
-                    ],
-                    cwd=self.repo,
-                )
-                # save_wip needs a commit to reset to even in round 1's build.
-                job["stage_commit"] = self._git_wt(
-                    job, "rev-parse", "HEAD"
-                ).stdout.strip()
-
         elif old == "needs-info":  # -> build: the owner edited the ticket
             self.require_slot(job["id"])
             try:
@@ -580,10 +525,6 @@ class JobContext:
                 ) from exc
             self._start(job)
             self.label("issue", job["issue"], remove=self.labels["needs_info"])
-
-        elif old == "spec":
-            require((d / "spec.md").exists(), "spec.md missing")
-            self._next_round(job)
 
         elif old == "build" and stage == "gate":
             status = first_line(d / "build.md")
@@ -814,10 +755,9 @@ class JobContext:
             "pr_url": None,
             "branch": f"fabrikmsta/{job_id}",
             "worktree": str(wt),
-            "stage": "intake",
+            "stage": "create",  # set by _start or _needs_info below
             "round": 0,
             "round_limit": int(self.pcfg["max_rounds"]),
-            "intake": None,
             "gate": None,
             "reviews": {},
             "cost_usd": 0.0,

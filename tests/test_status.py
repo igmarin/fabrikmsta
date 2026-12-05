@@ -51,8 +51,6 @@ class TestWaitingStatus(unittest.TestCase):
             "paused_from": "review",
             "round": 1,
             "attempts": [],
-            "agents": None,
-            "intake": None,
             "gate": None,
             "reviews": {},
             "cost_usd": 0.0,

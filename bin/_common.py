@@ -150,8 +150,8 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
         # Owner decision O1 on #25: an empty review stage would pass every PR unreviewed.
         raise FabrikmstaError(
             f'{where} has no reviewers; add a "reviewers" map with at least one '
-            'entry, e.g. "reviewers": {"code": "reviewer-cross"} (it replaces '
-            "routing and surface_reviewers)"
+            'entry, e.g. "reviewers": {"code": "reviewer-cross"}; see '
+            "projects/_template.json"
         )
     cfg.setdefault("env_allow", [])
     repo = cfg.get("repo_path")

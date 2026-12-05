@@ -506,7 +506,7 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
             (build["account"], build["model"], build["effort"]),
             ("codex-a", "gpt-6.1-terra", "medium"),
         )
-        self.assertEqual(cfg["roles"]["intake"]["fallback"][0]["effort"], "high")
+        self.assertEqual(cfg["roles"]["verifier"]["model"], "opus")  # reviewer-cross
 
     def test_two_projects_follow_one_profile_edit(self) -> None:
         # AC-2 through the loader, neither project file edited.
@@ -563,7 +563,7 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
         self._edit(self.cfg_path, setup)
 
         def use(p):
-            p["roles"]["intake"]["fallback"] = ["b"]
+            p["roles"]["verifier"]["fallback"] = ["b"]
             p["reviewers"] = {
                 "x": {"profile": "b"},
                 "y": {"account": "claude-a", "model": "m", "fallback": ["b"]},
@@ -574,7 +574,7 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
             self._load()
         msg = str(cm.exception)
         for path in (
-            "roles.intake.fallback[0]",
+            "roles.verifier.fallback[0]",
             "reviewers.x",
             "reviewers.y.fallback[0]",
         ):

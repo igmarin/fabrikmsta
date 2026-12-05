@@ -50,7 +50,7 @@ class TestFabrikmstaLoop(unittest.TestCase):
         self.fx.cleanup()
 
     def _install_fake_providers(self) -> None:
-        # Fake claude handles intake + approver (fable), spec-writer, and any claude reviewer
+        # Fake claude handles the approver (fable) and any claude reviewer
         claude_bin = self.fx.fake_bin / "claude"
         self.calls = self.fx.tmp / "provider-calls.jsonl"
         claude_bin.write_text(f"""#!/usr/bin/env python3
@@ -59,16 +59,10 @@ from pathlib import Path
 with open({str(self.calls)!r}, "a") as f:
     f.write(json.dumps({{"bin": "claude", "model": sys.argv[sys.argv.index("--model") + 1], "env": dict(os.environ)}}) + "\\n")
 prompt = sys.argv[-1]
-if "**intake** gatekeeper" in prompt:
-    out = prompt.split("Write exactly one file: `", 1)[1].split("`", 1)[0]
-    Path(out).write_text("DECISION: ACCEPT\\nRISK: low\\nSURFACES: none\\nRESCOPED: no\\n\\n## Summary\\n- Small valid ask.\\n")
-    print(json.dumps({{"result": "ACCEPT", "total_cost_usd": 0.02}}))
-elif "final **approver**" in prompt:
+if "final **approver**" in prompt:
     out = prompt.split("Write exactly one file: `", 1)[1].split("`", 1)[0]
     Path(out).write_text("APPROVE\\n\\n## Summary\\n- All checks and reviews passed.\\n")
     print(json.dumps({{"result": "APPROVE", "total_cost_usd": 0.03}}))
-elif "**spec-writer**" in prompt:
-    print(json.dumps({{"result": "# Spec\\n\\n## Summary\\n- Add hello.txt\\n\\n## Acceptance Criteria\\n1. hello.txt exists.\\n"}}))
 else:
     print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Local MLX review ok.\\n"}}))
 """)
@@ -149,8 +143,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
                 f"{jid} review r1 -> approve",
                 f"{jid} gate r1 -> review",
                 f"{jid} build r1 -> gate",
-                f"{jid} spec r0 -> build",
-                f"{jid} intake r0 -> spec",
+                f"{jid} create r0 -> build",
             ],
         )
         for line in log:
@@ -158,8 +151,6 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(
             [(a["role"], a["outcome"]) for a in job["attempts"]],
             [
-                ("intake", "ok"),
-                ("spec", "ok"),
                 ("build", "ok"),
                 ("review-code", "ok"),
                 ("approve", "ok"),
@@ -434,7 +425,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         res = self._approve(job_id)
         self.assertEqual(res.returncode, 1)
         self.assertIn(
-            f"demo/{job_id} is in intake, not waiting for approval", res.stderr
+            f"demo/{job_id} is in build, not waiting for approval", res.stderr
         )
         self.assertEqual(self._calls(), [])
         res = self._approve("no-such-job")
@@ -519,7 +510,18 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertIn("/v1/models", hits)  # the fake port, not a real server
 
     def _fail_fable_with(self, text: str) -> Path:
-        """Wrap fake claude: calls on model fable fail with `text` as the error."""
+        """Wrap fake claude: calls on model fable fail with `text` as the error.
+
+        The code reviewer runs on fable with an opus fallback, like the removed first stage.
+        """
+        self._set_project(
+            reviewers={
+                "code": {
+                    "profile": "orchestrator",
+                    "fallback": [{"profile": "reviewer-cross", "effort": "high"}],
+                }
+            }
+        )
         real = self.fx.fake_bin / "claude-real"
         (self.fx.fake_bin / "claude").rename(real)
         calls = self.fx.hub / "claude-calls.log"
@@ -540,7 +542,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
     def test_orchestrator_falls_back_to_opus_high_when_fable_fails(self) -> None:
         # AC-6: model unavailable (run-agent exit 4) is the only failure that falls back.
         calls = self._fail_fable_with("FAKE-NO-MODEL: fable is not available")
-        self.fx.set_issue(17, title="Fallback intake")
+        self.fx.set_issue(17, title="Fallback review")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         log = calls.read_text().splitlines()
@@ -548,7 +550,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.assertIn("falling back to claude-a:opus", res.stderr)
         tel = json.loads(
             (
-                self.fx.hub / "state/demo/jobs/001-fallback-intake/logs/intake-r0.json"
+                self.fx.hub
+                / "state/demo/jobs/001-fallback-review/logs/review-code-r1.json"
             ).read_text()
         )
         self.assertEqual(tel["account"], "claude-a")
@@ -557,21 +560,26 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
 
     def test_quota_or_other_error_does_not_fall_back(self) -> None:
         # AC-6: quota (exit 3) and any other error (exit 1) stop the stage.
-        for text in ("FAKE-QUOTA: out of credit", "something else broke"):
+        cases = (("FAKE-QUOTA: out of credit", "quota-paused"), ("broke", "error"))
+        for i, (text, reason) in enumerate(cases, 1):
             with self.subTest(text=text):
                 calls = self._fail_fable_with(text)
-                self.fx.set_issue(17, title="No fallback")
+                self.fx.set_issue(16 + i, title=f"No fallback {i}")
                 res = self.fx.run_bin(
-                    "fabrikmsta", "run", "--project", "demo", "--issue", "17"
+                    "fabrikmsta", "run", "--project", "demo", "--issue", str(16 + i)
                 )
-                self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
                 self.assertEqual(calls.read_text().splitlines(), ["fable:medium"])
                 self.assertNotIn("falling back", res.stderr)
+                job = self._job_by_id(f"00{i}-no-fallback-{i}")
+                self.assertEqual(
+                    (job["stage"], job["paused_from"], job["stop_reason"]),
+                    ("paused", "review", reason),
+                )
                 # reset for the next subtest
                 (self.fx.fake_bin / "claude").unlink()
                 (self.fx.fake_bin / "claude-real").rename(self.fx.fake_bin / "claude")
                 calls.unlink()
-                shutil.rmtree(self.fx.hub / "state")
 
     def test_account_not_allowed_fails_before_any_model_call(self) -> None:
         # AC-2 / CUJ 4: claude-b is defined in config.json but not allowed here.
@@ -605,56 +613,72 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
                 call["env"]["CLAUDE_CONFIG_DIR"], str(self.fx.home / ".claude-personal")
             )
 
-    def _wrap_claude_recording_running(self, fail_fable: bool = False) -> Path:
-        """Wrap fake claude: on each call, append every running.json it sees to a log."""
-        real = self.fx.fake_bin / "claude-real"
-        (self.fx.fake_bin / "claude").rename(real)
+    def _wrap_codex_recording_running(self, fail_model: str | None = None) -> Path:
+        """Wrap fake codex: on each call, append every running.json it sees to a log."""
+        real = self.fx.fake_bin / "codex-real"
+        (self.fx.fake_bin / "codex").rename(real)
         seen = self.fx.tmp / "seen-running.jsonl"
         jobs = self.fx.hub / "state" / "demo" / "jobs"
-        (self.fx.fake_bin / "claude").write_text(f"""#!/usr/bin/env python3
+        (self.fx.fake_bin / "codex").write_text(f"""#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
 args = sys.argv[1:]
 with open({str(seen)!r}, "a") as f:
     for rf in Path({str(jobs)!r}).glob("*/running.json"):
         f.write(rf.read_text().strip() + "\\n")
-if {fail_fable!r} and args[args.index("--model") + 1] == "fable":
-    print('{{"is_error": true, "result": "FAKE-NO-MODEL"}}')
+if args[args.index("-m") + 1] == {fail_model!r}:
+    print('{{"type": "error", "message": "FAKE-NO-MODEL"}}')
     sys.exit(1)
 os.execv({str(real)!r}, [{str(real)!r}, *args])
 """)
-        os.chmod(self.fx.fake_bin / "claude", 0o755)
+        os.chmod(self.fx.fake_bin / "codex", 0o755)
         return seen
 
     def test_running_file_present_during_stage_and_removed_after(self) -> None:
-        seen = self._wrap_claude_recording_running()
+        seen = self._wrap_codex_recording_running()
         self.fx.set_issue(21, title="Liveness")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         records = [json.loads(ln) for ln in seen.read_text().splitlines()]
-        intake = next(r for r in records if r["stage"] == "intake")
-        self.assertEqual(intake["engine"]["model"], "fable")
-        self.assertEqual(intake["round"], 0)
-        self.assertIsInstance(intake["pid"], int)
-        self.assertTrue(intake["started"].endswith("Z"))
+        build = next(r for r in records if r["stage"] == "build")
+        self.assertEqual(build["engine"]["model"], "gpt-6.1-terra")
+        self.assertEqual(build["round"], 1)
+        self.assertIsInstance(build["pid"], int)
+        self.assertTrue(build["started"].endswith("Z"))
         self.assertFalse(
             list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json"))
         )
 
     def test_fallback_updates_running_engine(self) -> None:
-        seen = self._wrap_claude_recording_running(fail_fable=True)
+        cfg = json.loads((self.fx.hub / "projects" / "demo.json").read_text())
+        cfg["roles"]["build"]["fallback"] = [
+            {"account": "codex-a", "model": "gpt-fallback", "effort": "high"}
+        ]
+        self._set_project(roles=cfg["roles"])
+        seen = self._wrap_codex_recording_running(fail_model="gpt-6.1-terra")
         self.fx.set_issue(22, title="Fallback liveness")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         records = [json.loads(ln) for ln in seen.read_text().splitlines()]
-        self.assertEqual([r["engine"]["model"] for r in records[:2]], ["fable", "opus"])
+        self.assertEqual(
+            [r["engine"]["model"] for r in records[:2]],
+            ["gpt-6.1-terra", "gpt-fallback"],
+        )
         self.assertEqual(records[1]["engine"]["effort"], "high")
 
-    def test_issue_mode_logs_error_event_and_clears_running_file(self) -> None:
-        (self.fx.fake_bin / "claude").write_text(
-            "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n"
+    def _builder_writes_a_bad_status(self) -> None:
+        """Fake codex writes build.md with no valid STATUS line: a stage error, not a pause."""
+        (self.fx.fake_bin / "codex").write_text(
+            "#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path\n"
+            "prompt = sys.argv[-1]\n"
+            "out = prompt.split('Write your final build report to `', 1)[1].split('`', 1)[0]\n"
+            "Path(out).write_text('STATUS: MAYBE\\n')\n"
+            "print(json.dumps({'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n"
         )
-        os.chmod(self.fx.fake_bin / "claude", 0o755)
+        os.chmod(self.fx.fake_bin / "codex", 0o755)
+
+    def test_issue_mode_logs_error_event_and_clears_running_file(self) -> None:
+        self._builder_writes_a_bad_status()
         self.fx.set_issue(18, title="Issue mode error")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", "--issue", "18")
         self.assertEqual(res.returncode, 1)
@@ -664,7 +688,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
             for ln in (self.fx.hub / "state/demo/events.jsonl").read_text().splitlines()
         ]
         self.assertEqual(
-            [e["stage"] for e in events if e["event"] == "error"], ["intake"]
+            [e["stage"] for e in events if e["event"] == "error"], ["build"]
         )
         self.assertFalse(
             list((self.fx.hub / "state" / "demo" / "jobs").glob("*/running.json"))
@@ -708,11 +732,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         )
 
     def test_fabrikmsta_run_exits_nonzero_without_looping_on_stage_error(self) -> None:
-        (self.fx.fake_bin / "claude").write_text(
-            "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n"
-        )
-        os.chmod(self.fx.fake_bin / "claude", 0o755)
-        self.fx.set_issue(16, title="Failing intake")
+        self._builder_writes_a_bad_status()
+        self.fx.set_issue(16, title="Failing build")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertEqual(res.returncode, 1)
         self.assertIn("ERROR:", res.stderr)

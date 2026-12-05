@@ -33,7 +33,8 @@ class TestRunAgent(unittest.TestCase):
         self.fx.register_project("demo")
         shutil.copy(REAL_HUB / "bin" / "run-agent", self.fx.hub / "bin" / "run-agent")
         os.chmod(self.fx.hub / "bin" / "run-agent", 0o755)
-        self.fx.set_issue(10, title="Runner test")
+        # No criteria: the job waits at needs-info, so it has no worktree yet.
+        self.fx.set_issue(10, title="Runner test", body="No criteria yet.\n")
         self.job_id = self.fx.run_bin(
             "job", "create", "--project", "demo", "10"
         ).stdout.strip()
@@ -59,7 +60,7 @@ class TestRunAgent(unittest.TestCase):
             "hi",
             self.fx.repo,
             self.job_dir,
-            self.job_dir / "intake.md",
+            self.job_dir / "out.md",
             gcfg if gcfg is not None else {},
             self.job_dir / "last.txt",
             env if env is not None else {},
@@ -287,7 +288,7 @@ class TestRunAgent(unittest.TestCase):
     def _run(
         self,
         account: str,
-        stage: str = "spec",
+        stage: str = "plan",
         model: str = "opus",
         job: str | None = None,
         worktree: Path | None = None,
@@ -364,7 +365,7 @@ class TestRunAgent(unittest.TestCase):
                 )
                 res = self._run("claude-a")
                 self.assertEqual(res.returncode, code, res.stderr)
-                tel = json.loads((self.job_dir / "logs" / "spec-r0.json").read_text())
+                tel = json.loads((self.job_dir / "logs" / "plan-r0.json").read_text())
                 self.assertEqual(tel["error_class"], cls)
                 self.assertEqual(tel["account"], "claude-a")
                 self.assertEqual(tel["provider"], "claude")
@@ -446,7 +447,7 @@ class TestRunAgent(unittest.TestCase):
 
         prompt_file = self.job_dir / "prompt.md"
         prompt_file.write_text("Test prompt")
-        spec_out = self.job_dir / "spec.md"
+        plan_out = self.job_dir / "plan.md"
         res1 = self.fx.run_bin(
             "run-agent",
             "--project",
@@ -454,7 +455,7 @@ class TestRunAgent(unittest.TestCase):
             "--job",
             self.job_id,
             "--stage",
-            "spec",
+            "plan",
             "--account",
             "claude-a",
             "--model",
@@ -466,13 +467,13 @@ class TestRunAgent(unittest.TestCase):
             "--prompt-file",
             str(prompt_file),
             "--output-file",
-            str(spec_out),
+            str(plan_out),
             "--worktree",
             str(self.fx.repo),
         )
         self.assertEqual(res1.returncode, 0, res1.stderr)
-        self.assertIn("Built by claude", spec_out.read_text())
-        tel1 = json.loads((self.job_dir / "logs" / "spec-r0.json").read_text())
+        self.assertIn("Built by claude", plan_out.read_text())
+        tel1 = json.loads((self.job_dir / "logs" / "plan-r0.json").read_text())
         self.assertEqual(tel1["tokens"]["input"], 100)
         self.assertEqual(tel1["effort"], "high")
         self.assertIsNone(tel1["error"])

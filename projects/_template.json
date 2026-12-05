@@ -29,19 +29,6 @@
     "steps": "Steps to verify"
   },
   "roles": {
-    "intake": {
-      "profile": "orchestrator",
-      "fallback": [
-        {
-          "profile": "reviewer-cross",
-          "effort": "high"
-        }
-      ]
-    },
-    "spec": {
-      "account": "claude-a",
-      "model": "sonnet"
-    },
     "build": {
       "profile": "builder"
     },

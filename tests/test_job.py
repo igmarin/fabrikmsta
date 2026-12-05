@@ -11,7 +11,7 @@ import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
-from tests.helpers import REAL_HUB, HubFixture
+from tests.helpers import ISSUE_BODY, REAL_HUB, HubFixture
 
 sys.path.insert(0, str(REAL_HUB / "bin"))
 from _common import load_project_config
@@ -109,20 +109,6 @@ class TestJobSpine(unittest.TestCase):
         ).stdout.strip()
         job_dir = self.fx.hub / "state" / "demo" / "jobs" / job_id
 
-        (job_dir / "intake.md").write_text(
-            "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Accepted.\n"
-        )
-        adv = self.fx.run_bin("job", "advance", "--project", "demo", job_id, "spec")
-        self.assertEqual(adv.returncode, 0, adv.stderr)
-
-        (job_dir / "spec.md").write_text("# Spec\n\n## Acceptance\n1. Returns 200.\n")
-        self.assertEqual(
-            self.fx.run_bin(
-                "job", "advance", "--project", "demo", job_id, "build"
-            ).returncode,
-            0,
-        )
-
         job = json.loads((job_dir / "job.json").read_text())
         wt = Path(job["worktree"])
         self.assertTrue(wt.exists())
@@ -209,13 +195,7 @@ class TestJobSpine(unittest.TestCase):
             "job", "create", "--project", "demo", "8"
         ).stdout.strip()
         job_dir = self.fx.hub / "state" / "demo" / "jobs" / job_id
-        (job_dir / "intake.md").write_text(
-            "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n"
-        )
-        self.fx.run_bin("job", "advance", "--project", "demo", job_id, "spec")
-        (job_dir / "spec.md").write_text("# Spec\n")
-        adv = self.fx.run_bin("job", "advance", "--project", "demo", job_id, "build")
-        self.assertEqual(adv.returncode, 0, adv.stderr)
+        self.assertEqual(self._job(job_id)["stage"], "build")  # create starts it
         return job_id, job_dir, Path(self._job(job_id)["worktree"])
 
     def _commit(self, wt: Path, name: str, push: bool = False) -> None:
@@ -522,6 +502,8 @@ class TestCriteriaAtCreate(unittest.TestCase):
         job = self._job(job_dir)
         self.assertEqual((job["stage"], job["round"]), ("build", 1))
         self.assertTrue(Path(job["worktree"]).is_dir())  # made when create has criteria
+        for gone in ("intake", "agents"):  # removed with their stages (#25)
+            self.assertNotIn(gone, job)
         head = subprocess.run(
             ["git", "-C", job["worktree"], "rev-parse", "HEAD"],
             capture_output=True,
@@ -603,26 +585,17 @@ class TestStatusComment(unittest.TestCase):
         calls = [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
         return [c for c in calls if c[:3] == ["api", "-X", method]]
 
-    def _new_job(self, num: int, decision: str, comments: list[dict]) -> Path:
-        self.fx.set_issue(num, comments=comments)
+    def _new_job(self, num: int, comments: list[dict], body: str = ISSUE_BODY) -> Path:
+        self.fx.set_issue(num, comments=comments, body=body)
         job_id = self.run_bin("job", "create", "--project", "demo", str(num))
-        job_dir = self.fx.hub / "state" / "demo" / "jobs" / job_id.stdout.strip()
-        (job_dir / "intake.md").write_text(
-            f"DECISION: {decision}\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n"
-            "## Summary\n- Ok.\n"
-        )
-        return job_dir
+        return self.fx.hub / "state" / "demo" / "jobs" / job_id.stdout.strip()
 
     def _advance(self, job_dir: Path, stage: str) -> None:
         res = self.run_bin("job", "advance", "--project", "demo", job_dir.name, stage)
         self.assertEqual(res.returncode, 0, res.stderr)
 
     def _job_in_build(self, comments: list[dict] | None = None) -> Path:
-        job_dir = self._new_job(8, "ACCEPT", comments or [])
-        self._advance(job_dir, "spec")
-        (job_dir / "spec.md").write_text("# Spec\n")
-        self._advance(job_dir, "build")
-        return job_dir
+        return self._new_job(8, comments or [])
 
     def _edit_job(self, job_dir: Path, **changes) -> None:
         job = json.loads((job_dir / "job.json").read_text())
@@ -637,13 +610,16 @@ class TestStatusComment(unittest.TestCase):
     def test_three_transitions_leave_one_comment_showing_the_last_stage(
         self,
     ) -> None:
-        # AC-1: intake -> spec -> build -> paused.
-        self._pause(self._job_in_build(), "interrupted")
+        # AC-1: create (build) -> paused -> build -> paused.
+        job_dir = self._job_in_build()
+        self._pause(job_dir, "interrupted")
+        self._advance(job_dir, "build")
+        self._pause(job_dir, "interrupted")
         status = self._status(8)
         self.assertEqual(len(status), 1)
         self.assertIn("- Stage: paused", status[0]["body"])
         self.assertIn("- Stop reason: interrupted", status[0]["body"])
-        self.assertEqual((len(self._api("POST")), len(self._api("PATCH"))), (1, 2))
+        self.assertEqual((len(self._api("POST")), len(self._api("PATCH"))), (1, 3))
         self.assertNotIn("edit-last", self.fx.gh_log.read_text())
 
     def test_body_takes_round_account_and_criteria_from_the_job(self) -> None:
@@ -692,14 +668,13 @@ class TestStatusComment(unittest.TestCase):
         notes = [_comment("igmarin", f"note {i}", i) for i in range(3, 33)]
         mine = _comment("igmarin", f"{STATUS}\nold status", 33)
         newest = _comment("igmarin", "newest", 34)
-        job_dir = self._new_job(8, "ACCEPT", [spoof, *notes, mine, newest])
-        self._advance(job_dir, "spec")
+        job_dir = self._new_job(8, [spoof, *notes, mine, newest])
         self.assertEqual(self._api("POST"), [])
         patched = self._api("PATCH")
         self.assertEqual(len(patched), 1)
         self.assertTrue(patched[0][3].endswith("/issues/comments/33"), patched)
         by_id = {c["id"]: c["body"] for c in self.fx.issue_comments(8)}
-        self.assertIn("- Stage: spec", by_id[33])
+        self.assertIn("- Stage: build", by_id[33])
         self.assertEqual(by_id[2], f"{STATUS}\nspoof")
         # The status comment is not quoted to agents as the owner's words.
         self.assertNotIn("old status", (job_dir / "issue.md").read_text())
@@ -733,8 +708,7 @@ class TestStatusComment(unittest.TestCase):
         self.assertNotIn("https", body)
 
     def _waiting_row(self, comments: list[dict]) -> str:
-        job_dir = self._new_job(4, "NEEDS-INFO", comments)
-        self._advance(job_dir, "needs-info")
+        self._new_job(4, comments, body=NO_CRITERIA)  # waits at needs-info
         q = self.run_bin("job", "queue", "--project", "demo")
         self.assertEqual(q.returncode, 0, q.stderr)
         return q.stdout

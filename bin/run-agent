@@ -335,7 +335,7 @@ def check_job_worktree(
 ) -> None:
     """Refuse a job that does not exist in `project`, or a worktree that is not its own.
 
-    Before its worktree exists (intake) a job runs read-only in the project's
+    Before its worktree exists a job runs read-only in the project's
     repository, so that path is accepted until then, for read-only runs only.
     """
     path = job_dir / "job.json"
