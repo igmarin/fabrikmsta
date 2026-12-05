@@ -101,6 +101,33 @@ class TestSkills(unittest.TestCase):
             [str(self.tmp / "gone" / "SKILL.md")],
         )
 
+    def test_missing_skills_reports_a_reviewers_skill(self) -> None:  # AC-3
+        pcfg = {
+            "roles": {"build": {"account": "a"}},
+            "reviewers": {
+                "code": {
+                    "account": "b",
+                    "skills": [str(self.tmp / "gone-reviewer")],
+                    "fallback": [{"skills": [str(self.tmp / "gone-fallback")]}],
+                }
+            },
+        }
+        self.assertEqual(
+            _skills.missing_skills(pcfg, self.hub),
+            [
+                str(self.tmp / "gone-reviewer" / "SKILL.md"),
+                str(self.tmp / "gone-fallback" / "SKILL.md"),
+            ],
+        )
+
+    def test_missing_skills_ignores_the_removed_routing_sections(self) -> None:
+        gone = [str(self.tmp / "gone")]
+        pcfg = {
+            "routing": {"x": {"skills": gone}},
+            "surface_reviewers": {"y": {"skills": gone}},
+        }
+        self.assertEqual(_skills.missing_skills(pcfg, self.hub), [])
+
 
 if __name__ == "__main__":
     unittest.main()

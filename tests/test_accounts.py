@@ -640,5 +640,118 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
         self.assertIn("'nope'", str(cm.exception))
 
 
+class TestReviewerProvider(unittest.TestCase):
+    """G6 (#31): a reviewer runs on another provider than the build role."""
+
+    def _gcfg(self) -> dict:
+        gcfg = _gcfg()
+        gcfg["accounts"]["codex-b"] = {"provider": "codex"}
+        return gcfg
+
+    def _pcfg(self, build: dict, reviewers: dict) -> dict:
+        return {
+            "name": "client-x",
+            "allowed_accounts": ["claude-a", "codex-a", "codex-b", "tokengate"],
+            "roles": {"build": build},
+            "reviewers": reviewers,
+        }
+
+    def test_same_provider_reviewer_is_refused_naming_reviewer_and_provider(
+        self,
+    ) -> None:  # AC-1
+        pcfg = self._pcfg({"account": "codex-a"}, {"code": {"account": "codex-b"}})
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(self._gcfg(), pcfg)
+        msg = str(cm.exception)
+        self.assertIn("reviewers.code", msg)
+        self.assertIn("'codex'", msg)
+        self.assertIn("roles.build", msg)
+
+    def test_other_provider_reviewer_passes(self) -> None:
+        pcfg = self._pcfg({"account": "codex-a"}, {"code": {"account": "claude-a"}})
+        self.assertIsNone(_accounts.validate_project(self._gcfg(), pcfg))
+
+    def test_a_reviewer_fallback_on_the_build_provider_is_refused(self) -> None:
+        reviewer = {"account": "claude-a", "fallback": [{"account": "codex-b"}]}
+        pcfg = self._pcfg({"account": "codex-a"}, {"code": reviewer})
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(self._gcfg(), pcfg)
+        self.assertIn("reviewers.code.fallback[0]", str(cm.exception))
+
+    def test_a_build_fallback_on_a_reviewer_provider_is_refused_naming_both(
+        self,
+    ) -> None:
+        build = {"account": "codex-a", "fallback": [{"account": "claude-a"}]}
+        pcfg = self._pcfg(build, {"code": {"account": "claude-a"}})
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(self._gcfg(), pcfg)
+        msg = str(cm.exception)
+        self.assertIn("reviewers.code", msg)
+        self.assertIn("roles.build.fallback[0]", msg)
+        self.assertIn("'claude'", msg)
+
+    def test_a_gateway_reviewer_loads_with_a_warning_not_an_error(self) -> None:
+        pcfg = self._pcfg({"account": "codex-a"}, {"sec": {"account": "tokengate"}})
+        self.assertIsNone(_accounts.validate_project(self._gcfg(), pcfg))
+        warnings = _accounts.reviewer_warnings(self._gcfg(), pcfg)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("reviewers.sec", warnings[0])
+        self.assertIn("tokengate", warnings[0])
+
+    def test_a_gateway_reviewer_on_a_gateway_build_is_only_warned_about(self) -> None:
+        pcfg = self._pcfg({"account": "tokengate"}, {"sec": {"account": "tokengate"}})
+        self.assertIsNone(_accounts.validate_project(self._gcfg(), pcfg))
+        self.assertEqual(len(_accounts.reviewer_warnings(self._gcfg(), pcfg)), 1)
+
+    def test_no_warning_for_a_real_provider_reviewer(self) -> None:
+        pcfg = self._pcfg({"account": "codex-a"}, {"code": {"account": "claude-a"}})
+        self.assertEqual(_accounts.reviewer_warnings(self._gcfg(), pcfg), [])
+
+    def test_unknown_or_malformed_accounts_give_clear_errors_not_a_traceback(
+        self,
+    ) -> None:
+        for reviewer in ({"account": "ghost"}, {"account": ["x"]}, {"model": "m"}):
+            pcfg = self._pcfg({"account": "codex-a"}, {"code": reviewer})
+            with self.assertRaises(FabrikmstaError) as cm:
+                _accounts.validate_project(self._gcfg(), pcfg)
+            self.assertIn("reviewers.code", str(cm.exception))
+            self.assertEqual(_accounts.reviewer_warnings(self._gcfg(), pcfg), [])
+
+    def test_a_malformed_build_role_does_not_crash_the_rule(self) -> None:
+        pcfg = self._pcfg("codex-a", {"code": {"account": "claude-a"}})
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(self._gcfg(), pcfg)
+        self.assertIn("roles.build: must be a JSON object", str(cm.exception))
+
+
+class TestReviewerProviderThroughTheLoader(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+
+    def test_both_real_projects_still_load_and_warn_about_nothing(self) -> None:
+        for name in ("fabrikmsta", "rs-nightshift"):
+            shutil.copy(
+                REAL_HUB / "projects" / f"{name}.json",
+                self.fx.hub / "projects" / f"{name}.json",
+            )
+            cfg = load_project_config(self.fx.hub, name)
+            gcfg = json.loads((self.fx.hub / "config.json").read_text())
+            self.assertEqual(cfg["roles"]["build"]["account"], "codex-a", name)
+            self.assertEqual(_accounts.reviewer_warnings(gcfg, cfg), [], name)
+
+    def test_a_reviewer_named_by_a_codex_profile_is_refused(self) -> None:
+        self.fx.register_project("demo")
+        path = self.fx.hub / "projects" / "demo.json"
+        data = json.loads(path.read_text())
+        data["reviewers"] = {"code": "builder"}  # profile `builder` is a codex account
+        path.write_text(json.dumps(data))
+        with self.assertRaises(FabrikmstaError) as cm:
+            load_project_config(self.fx.hub, "demo")
+        msg = str(cm.exception)
+        self.assertIn("reviewers.code", msg)
+        self.assertIn("'codex'", msg)
+
+
 if __name__ == "__main__":
     unittest.main()
