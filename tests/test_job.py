@@ -657,6 +657,28 @@ class TestReviewFindings(unittest.TestCase):
             self.assertIn("review-code.md did not run", res.stderr)
         self.assertEqual(self._job(job_id)["stage"], "review")
 
+    def test_reviews_done_names_why_each_record_is_not_done(self) -> None:
+        job_id, job_dir = self._job_in_review()
+        _reviews(job_dir, [])
+        mod = _load_job_module()
+        ctx = mod.JobContext(self.fx.hub, "demo")
+        self.addCleanup(ctx.close_locks)
+        job = self._job(job_id)
+        unreadable = {"status": "unreadable", "reason": "2 blocks, not exactly one"}
+        cases = [
+            ({"status": "pending"}, "it has not run yet"),
+            ("PASS", "it has not run yet"),  # a record from before #30
+            (unreadable, "block (2 blocks, not exactly one)"),
+        ]
+        for rec, expected in cases:
+            with self.subTest(rec=rec):
+                job["reviews"] = {"code": rec, "security": {"status": "pending"}}
+                with self.assertRaises(mod.FabrikmstaError) as err:
+                    ctx._check_reviews_done(job)
+                self.assertIn("review-code.md did not run: ", str(err.exception))
+                self.assertIn(expected, str(err.exception))
+                self.assertNotIn("None", str(err.exception))
+
     def test_finding_text_never_reaches_github(self) -> None:
         hostile = (
             "<script>alert(1)</script> [click](https://evil.example/x) "

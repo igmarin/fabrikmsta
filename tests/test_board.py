@@ -806,6 +806,9 @@ class TestParseReview(unittest.TestCase):
         self.assertEqual(
             _board.review_summary({"status": "done", "blocking": "x"}), "-"
         )
+        # A hand-edited job.json: an unhashable status must not crash the board.
+        for status in (["x"], {"a": 1}, 3, None):
+            self.assertEqual(_board.review_summary({"status": status}), "-", status)
 
     def test_criteria_ids_tolerates_a_missing_or_bad_file(self) -> None:
         d = Path(self._td.name)

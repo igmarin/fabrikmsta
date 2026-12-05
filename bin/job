@@ -526,11 +526,16 @@ class JobContext:
         for r in revs:
             rec = reviews.get(r)
             done = isinstance(rec, dict) and rec.get("status") == "done"
+            why = rec.get("reason") if isinstance(rec, dict) else None
             require(
                 done and type(rec.get("blocking")) is int,
-                f"review-{r}.md did not run: it has no readable ```json findings "
-                f"block ({rec.get('reason') if isinstance(rec, dict) else 'old format'}); "
-                f"`fabrikmsta run --project {self.project}` runs that reviewer again",
+                f"review-{r}.md did not run: "
+                + (
+                    f"it has no readable ```json findings block ({why})"
+                    if isinstance(why, str)
+                    else "it has not run yet"
+                )
+                + f"; `fabrikmsta run --project {self.project}` runs that reviewer",
             )
         return {r: reviews[r]["blocking"] for r in revs}
 

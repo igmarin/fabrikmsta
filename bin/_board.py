@@ -282,7 +282,8 @@ def review_summary(rec: Any) -> str:
     if rec.get("status") == "done":
         b, n = rec.get("blocking"), rec.get("notes")
         return f"{b} blocking, {n} notes" if type(b) is int and type(n) is int else "-"
-    return rec["status"] if rec.get("status") in {"pending", "unreadable"} else "-"
+    status = rec.get("status")
+    return status if status in ("pending", "unreadable") else "-"  # a tuple: no hashing
 
 
 def _review_status(
