@@ -454,6 +454,33 @@ def _render_prompt(
     return dest
 
 
+def _earlier_rounds(job_dir: Path, rnd: int) -> str:
+    """A list of every earlier round's result files, not only the last round's."""
+    keep = ("checks.md", "checks.log", "evidence.json")
+    lines = [
+        f"- `{p}`"
+        for n in range(1, rnd)
+        if (job_dir / f"round-{n}").is_dir()
+        for p in sorted((job_dir / f"round-{n}").iterdir())
+        if p.name in keep or (p.name.startswith("review-") and p.suffix == ".md")
+    ]
+    return "\n".join(lines) or "- none: no earlier round left results"
+
+
+def _criteria_text(job_dir: Path) -> str:
+    """The ticket's criteria from criteria.json, each text exactly as the ticket has it."""
+    try:
+        criteria = load_json(job_dir / "criteria.json")
+        blocks = [
+            f"### {c['id']}\n\n{c['text']}"
+            + "".join(f"\n- Step to verify: {s}" for s in c.get("steps") or [])
+            for c in criteria
+        ]
+    except (FabrikmstaError, TypeError, KeyError, AttributeError):
+        return "(criteria.json is missing or unreadable: report STATUS: BLOCKED)"
+    return "\n\n".join(blocks)
+
+
 def _stage_vars(
     job: dict[str, Any], pcfg: dict[str, Any], job_dir: Path, output_file: Path
 ) -> dict[str, Any]:
@@ -468,6 +495,11 @@ def _stage_vars(
         "PREV_ROUND": max(job["round"] - 1, 0),
         "PR": job.get("pr") or "-",
         "OUTPUT_FILE": str(output_file),
+        "CHECKS_DIR": (pcfg.get("checks_dir") or ".fabrikmsta/checks").strip("/"),
+        "EARLIER_ROUNDS": _earlier_rounds(job_dir, job["round"]),
+        # Last: the ticket's text is put in after every other variable, so a
+        # `{{...}}` inside a criterion stays as the ticket wrote it.
+        "CRITERIA": _criteria_text(job_dir),
     }
 
 

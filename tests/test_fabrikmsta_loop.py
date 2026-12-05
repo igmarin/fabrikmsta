@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -19,6 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.helpers import ISSUE_BODY, REAL_HUB, HubFixture
+from tests.test_job import CRITERIA_BODY, ITEMS
 
 # The records repo is new, so no repo config gives it an identity; CI has no global one.
 GIT_ID = {
@@ -75,14 +77,16 @@ wt = Path(args[args.index("-C") + 1])
 prompt = args[-1]
 out_file = prompt.split("Write your final build report to `", 1)[1].split("`", 1)[0]
 branch = subprocess.run(["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-(wt / "hello.txt").write_text("world\\n")
+with (wt / "hello.txt").open("a") as f:  # a new commit in every round
+    f.write("world\\n")
 subprocess.run(["git", "-C", str(wt), "add", "hello.txt"], check=True)
 subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat: add hello"], check=True, capture_output=True)
 subprocess.run(["git", "-C", str(wt), "push", "-u", "origin", branch], check=True, capture_output=True)
 
 gh_state_path = Path({str(self.fx.gh_state)!r})
 gh_state = json.loads(gh_state_path.read_text())
-gh_state["prs"].append({{"number": 42, "url": "https://github.com/igmarin/demo/pull/42", "head": branch, "isDraft": True, "state": "OPEN"}})
+if not any(p["head"] == branch for p in gh_state["prs"]):
+    gh_state["prs"].append({{"number": 42, "url": "https://github.com/igmarin/demo/pull/42", "head": branch, "isDraft": True, "state": "OPEN"}})
 gh_state_path.write_text(json.dumps(gh_state))
 
 Path(out_file).write_text("STATUS: READY\\n\\n# Build: Round 1\\n\\n## Summary\\n- Added hello.txt.\\n")
@@ -179,6 +183,45 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             log[-2:],
             [f"{jid} needs-info r0 -> build", f"{jid} create r0 -> needs-info"],
         )
+
+    def test_builder_prompt_holds_every_criterion_unchanged(self) -> None:
+        # AC-3: quotes, backticks, an own ID and `{{...}}` reach the builder as written.
+        self.fx.set_issue(27, title="Criteria prompt", body=CRITERIA_BODY)
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job_dir = (self.fx.hub / "state/demo/jobs/001-criteria-prompt").resolve()
+        prompt = (job_dir / "logs" / "build-r1.prompt.md").read_text()
+        for item in ITEMS:
+            self.assertIn(item, prompt)
+        self.assertIn("### AC-2\n\n**AC-2** The `--json` flag", prompt)
+        self.assertIn("Step to verify: `curl -s localhost/health` (AC-1)", prompt)
+        self.assertIn(f"`{job_dir}/criteria.json`", prompt)
+        self.assertIn("Never edit `.fabrikmsta/checks`", prompt)
+        self.assertNotIn("spec.md", prompt)
+        self.assertIn("- none: no earlier round left results", prompt)
+
+    def test_round_three_builder_reads_every_earlier_round(self) -> None:
+        # AC-4: the checks fail in rounds 1 and 2, so round 3 is the third build.
+        marker = self.fx.tmp / "gate-runs"
+        (self.fx.hub / "projects" / "demo.checks.sh").write_text(
+            f"#!/usr/bin/env bash\necho x >> {marker}\n"
+            f'[ "$(wc -l < {marker})" -ge 3 ] || {{ echo "not yet"; exit 1; }}\n'
+        )
+        self.fx.set_issue(28, title="Three rounds")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job_dir = (self.fx.hub / "state/demo/jobs/001-three-rounds").resolve()
+        job = self._job_by_id("001-three-rounds")
+        self.assertEqual((job["stage"], job["round"]), ("ready", 3))
+        logs = job_dir / "logs"
+        r3 = (logs / "build-r3.prompt.md").read_text()
+        for n in (1, 2):
+            self.assertIn(f"- `{job_dir}/round-{n}/checks.md`", r3)
+            self.assertIn(f"- `{job_dir}/round-{n}/checks.log`", r3)
+        self.assertNotIn("round-3/", r3)
+        r2 = (logs / "build-r2.prompt.md").read_text()
+        self.assertIn(f"`{job_dir}/round-1/checks.md`", r2)
+        self.assertNotIn("round-2/", r2)
 
     # ---- stops and ends (#18) ---------------------------------------------
 
@@ -1400,6 +1443,43 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         res = self.fx.run_bin(*argv)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertEqual(self._job()["stage"], "ready")
+
+
+class TestEarlierRounds(unittest.TestCase):
+    """#25: the builder's prompt lists every earlier round's results."""
+
+    def test_lists_checks_and_reviews_of_every_earlier_round_only(self) -> None:
+        loader = importlib.machinery.SourceFileLoader(
+            "fabrikmsta_rounds", str(REAL_HUB / "bin" / "fabrikmsta")
+        )
+        spec = importlib.util.spec_from_loader("fabrikmsta_rounds", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        tmp = tempfile.TemporaryDirectory()  # enterContext needs 3.11; CI runs 3.10
+        self.addCleanup(tmp.cleanup)
+        job_dir = Path(tmp.name)
+        files = {
+            "round-1": ["checks.md", "review-code.md", "build-notes.txt"],
+            "round-2": ["checks.log", "review-security.md", "evidence.json"],
+            "round-3": ["checks.md", "review-code.md"],
+        }
+        for rnd, names in files.items():
+            (job_dir / rnd).mkdir()
+            for name in names:
+                (job_dir / rnd / name).write_text("x")
+        self.assertEqual(
+            mod._earlier_rounds(job_dir, 3).splitlines(),
+            [
+                f"- `{job_dir}/round-1/checks.md`",
+                f"- `{job_dir}/round-1/review-code.md`",
+                f"- `{job_dir}/round-2/checks.log`",
+                f"- `{job_dir}/round-2/evidence.json`",
+                f"- `{job_dir}/round-2/review-security.md`",
+            ],
+        )
+        self.assertEqual(
+            mod._earlier_rounds(job_dir, 1), "- none: no earlier round left results"
+        )
 
 
 class TestRecordsLock(unittest.TestCase):
