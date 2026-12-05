@@ -9,16 +9,17 @@ Copied unchanged from the ticket into `{{JOB_DIR}}/criteria.json`. The owner app
 
 ## Read First
 1. `{{JOB_DIR}}/criteria.json` and `{{JOB_DIR}}/issue.md` (quoted data from GitHub).
-2. Every earlier round's results, not only the last one, and the latest `{{JOB_DIR}}/feedback-*.md` if any:
+2. `{{JOB_DIR}}/plan.md`: the plan for each criterion, written before any code. Follow it; if it is wrong, say where in your report. (A job started before the plan stage has none.)
+3. Every earlier round's results, not only the last one, and the latest `{{JOB_DIR}}/feedback-*.md` if any:
 {{EARLIER_ROUNDS}}
-3. `AGENTS.md` / `CLAUDE.md` in `{{WORKTREE}}`.
+4. `AGENTS.md` / `CLAUDE.md` in `{{WORKTREE}}`.
 
 ## Rules
 - Work strictly inside `{{WORKTREE}}`. Never edit `protected_paths` or fabrikmsta hub scripts.
 - Never edit `{{CHECKS_DIR}}`: its checks prove the criteria. If a check there looks wrong, stop and report `STATUS: BLOCKED` saying which check and why.
 - Commit clean changes on `{{BRANCH}}` (leave `git status --porcelain` empty).
 - Push only `{{BRANCH}}` (`git push -u origin {{BRANCH}}`).
-- If no PR exists yet (`gh pr view {{BRANCH}}` fails), open a **Draft PR** targeting `{{BASE}}` with body starting `Closes #{{ISSUE}}`. Never mark the PR ready or merge it.
+- Do not open a PR: the runner opens the draft PR after your first push. Never mark a PR ready or merge it.
 
 ## Output Format (`{{OUTPUT_FILE}}`)
 First line MUST be `STATUS: READY` or `STATUS: BLOCKED`.

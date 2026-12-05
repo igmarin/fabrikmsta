@@ -163,6 +163,25 @@ elif args[:2] == ["pr", "list"]:
     head = args[args.index("--head") + 1] if "--head" in args else None
     out = [p for p in state["prs"] if not head or p["head"] == head]
     print(json.dumps(out))
+elif args[:2] == ["pr", "create"]:
+    if state.get("fail_pr_create"):
+        print("pull request create failed: HTTP 502 fake outage", file=sys.stderr)
+        sys.exit(1)
+    # Numbered from 42 up, the number tests expect for a job's first PR.
+    num = max([41] + [p["number"] for p in state["prs"]]) + 1
+    url = f"https://github.com/igmarin/demo/pull/{{num}}"
+    state["prs"].append(
+        {{
+            "number": num,
+            "url": url,
+            "head": args[args.index("--head") + 1],
+            "isDraft": "--draft" in args,
+            "state": "OPEN",
+            "body": args[args.index("--body") + 1],
+        }}
+    )
+    STATE_PATH.write_text(json.dumps(state))
+    print(url)
 elif args[:2] == ["pr", "view"]:
     num = int(args[2])
     pr = next(p for p in state["prs"] if p["number"] == num)

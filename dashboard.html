@@ -85,6 +85,7 @@
 
   <script>
     const COLUMNS = [
+      { name: 'Plan',           stages: ['plan'],                     color: '#a371f7' },
       { name: 'Build',          stages: ['build'],                    color: '#f0883e' },
       { name: 'Gate',           stages: ['gate'],                     color: '#d29922' },
       { name: 'Review',         stages: ['review'],                   color: '#39c5cf' },
@@ -93,7 +94,7 @@
       { name: 'Ready to merge', stages: ['ready'],                    color: '#3fb950' },
       { name: 'Done',           stages: ['merged', 'rejected'],       color: '#8b949e' },
     ];
-    const WORKING = ['build', 'gate', 'review', 'merging'];
+    const WORKING = ['plan', 'build', 'gate', 'review', 'merging'];
     const WAITING = ['needs-info', 'needs-human', 'paused'];
     const WAITING_COLOR = '#f85149';
     const VERDICT = { PASS: '✓', CHANGES: '✗' };
@@ -237,7 +238,7 @@
       const j = (STATE.projects[proj]?.jobs || []).find(x => x.id === id);
       if (!j) return;
       document.getElementById('modalTitle').textContent = `${proj} / ${j.id} (#${j.issue})`;
-      const files = ['criteria.json', 'needs-info.md', 'build.md', 'decision.md'];
+      const files = ['criteria.json', 'needs-info.md', 'plan.md', 'build.md', 'decision.md'];
       if (j.round > 0) {
         files.push(`round-${j.round}/checks.md`);
         for (const r of Object.keys(j.review_status || {})) files.push(`round-${j.round}/review-${r}.md`);

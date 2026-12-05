@@ -51,7 +51,7 @@ TERMINAL_OR_WAIT = {
     "paused",
 }
 # Stages `bin/job` lets pause; elsewhere quota or a kill fails the stage as before.
-PAUSABLE = {"build", "gate", "review"}
+PAUSABLE = {"plan", "build", "gate", "review"}
 EXIT_OUTCOMES = {0: "ok", 3: "quota", 4: "model-unavailable"}
 # Attempt outcome -> stop reason; anything else (model-unavailable last, other) is "error".
 STOP_REASON = {"quota": "quota-paused", "interrupted": "interrupted", "auth": "auth"}
@@ -624,11 +624,11 @@ def drive_job(
         if stage == "needs-info":
             # The owner answers by editing the ticket; bin/job parses it again.
             res = _py_bin(
-                hub, "job", "advance", "--project", project, job_id, "build",
+                hub, "job", "advance", "--project", project, job_id, "plan",
                 check=False,
             )  # fmt: skip
             if res.returncode == 0:
-                _commit_stage(hub, project, job_id, f"{job_id} needs-info r0 -> build")
+                _commit_stage(hub, project, job_id, f"{job_id} needs-info r0 -> plan")
                 continue
             print(
                 f"[{project}/{job_id}] still waits for info: "
@@ -667,7 +667,26 @@ def drive_job(
         )
         keep_running = False
         try:
-            if stage == "build":
+            if stage == "plan":
+                _run_role(
+                    hub,
+                    project,
+                    pcfg,
+                    job,
+                    "plan",
+                    "planner.md",
+                    # The design lets plan reuse the builder's role and account.
+                    _role_spec(
+                        roles.get("plan") or roles["build"], override, "plan", job
+                    ),
+                    "read-only",
+                    job_dir / "plan.md",
+                    Path(job["worktree"]),
+                )
+                # Stops here, paused for approval, when the job's stops include plan.
+                _py_bin(hub, "job", "advance", "--project", project, job_id, "build")
+
+            elif stage == "build":
                 out = job_dir / "build.md"
                 _run_role(
                     hub,
@@ -683,7 +702,17 @@ def drive_job(
                 )
                 status = first_line(out)
                 if status == "STATUS: READY":
-                    _py_bin(hub, "job", "advance", "--project", project, job_id, "gate")
+                    res = _py_bin(
+                        hub, "job", "advance", "--project", project, job_id, "gate",
+                        check=False,
+                    )  # fmt: skip
+                    detail = res.stderr.strip().removeprefix("job: ")
+                    if res.returncode == 2:  # gh pr create failed: wait for the owner
+                        raise Paused("error", detail)
+                    if res.returncode:
+                        raise FabrikmstaError(
+                            f"job advance {job_id} gate failed: {detail}"
+                        )
                 elif status == "STATUS: BLOCKED":
                     _py_bin(
                         hub,
@@ -1082,12 +1111,12 @@ def cmd_resume(
                     f"changes with --reviewer ({', '.join(reviewers) or 'none'})"
                 )
             base = reviewers[reviewer]
-        elif stage == "build":
+        elif stage in {"plan", "build"}:
             if reviewer:
                 raise FabrikmstaError(
-                    f"{project}/{job_id} paused in build; --reviewer is for review"
+                    f"{project}/{job_id} paused in {stage}; --reviewer is for review"
                 )
-            base = pcfg["roles"]["build"]
+            base = pcfg["roles"].get(stage) or pcfg["roles"]["build"]
         else:
             raise FabrikmstaError(
                 f"{project}/{job_id} paused in {stage}, which runs no model; resume without --account"
