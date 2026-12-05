@@ -34,6 +34,18 @@ else:
     os.execv({base!r}, [{base!r}, *args])
 """
 
+# The same fake with explicit UTF-8, for the test that runs verify under the C
+# locale: the fake itself must not be what fails on a non-ASCII body.
+FAKE_GH_UTF8 = FAKE_GH.replace(
+    "BODY.read_text() if BODY.exists()",
+    'BODY.read_text(encoding="utf-8") if BODY.exists()',
+).replace(
+    'BODY.write_text(Path(args[args.index("--body-file") + 1]).read_text())',
+    'src = Path(args[args.index("--body-file") + 1])\n'
+    '    BODY.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")',
+)
+assert FAKE_GH_UTF8.count("utf-8") == 3
+
 
 class TestVerify(unittest.TestCase):
     def setUp(self) -> None:
@@ -420,6 +432,96 @@ class TestVerify(unittest.TestCase):
         code, rows = self._verify()
         self.assertEqual(code, 0, self.last.stderr)
         self.assertEqual(rows[0]["command"], "bash qa/checks/AC-1.sh")
+
+    # #47: an error that is not a failed check must not exit 1 or leave a trace of one.
+    def _evidence_files(self) -> list[Path]:
+        return list(self.job_dir.glob("round-*/evidence.json"))
+
+    def _assert_environment_error(self, *needles: str) -> None:
+        res = self.fx.run_bin("verify", "--project", "demo", self.job_id)
+        self.last_stderr = res.stderr
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        for needle in needles:
+            self.assertIn(needle, res.stderr)
+        self.assertEqual(self._evidence_files(), [])
+
+    # AC-1
+    def test_job_without_worktree_is_an_error(self) -> None:
+        job = self._job()
+        del job["worktree"]
+        (self.job_dir / "job.json").write_text(json.dumps(job))
+        self._assert_environment_error("worktree")
+        self.assertNotIn("internal error", self.last_stderr)
+
+    def test_job_with_non_string_worktree_is_an_error(self) -> None:
+        for value in (None, 5, ["x"]):
+            self._set_job(worktree=value)
+            self._assert_environment_error("worktree")
+            self.assertNotIn("internal error", self.last_stderr)
+
+    # AC-2
+    def test_bad_checks_timeout_is_an_error_naming_the_field(self) -> None:
+        self._check("AC-1", "true")
+        self._check("AC-2", "true")
+        self._commit("checks")
+        for value in ("1800s", None, 0, -5, True, 1.5):
+            with self.subTest(value=value):
+                self._set_cfg(checks_timeout=value)
+                self._assert_environment_error("checks_timeout", "demo.json")
+
+    # AC-3
+    def test_unexpected_exception_exits_3_with_internal_error(self) -> None:
+        (self.job_dir / "criteria.json").unlink()
+        (self.job_dir / "criteria.json").mkdir()
+        self._assert_environment_error("internal error")
+
+    def test_unexpected_exception_prints_type_message_and_traceback(self) -> None:
+        (self.job_dir / "criteria.json").unlink()
+        (self.job_dir / "criteria.json").mkdir()
+        res = self.fx.run_bin("verify", "--project", "demo", self.job_id)
+        self.assertIn("verify: internal error: ", res.stderr)
+        self.assertIn("Traceback", res.stderr)
+
+    # AC-4
+    def test_non_ascii_survives_the_c_locale(self) -> None:
+        self._set_job(pr=7)
+        gh = self.fx.fake_bin / "gh"
+        gh.write_text(
+            FAKE_GH_UTF8.format(
+                body=str(self.pr_body),
+                log=str(self.fx.gh_log),
+                base=str(self.fx.fake_bin / "gh-base"),
+            )
+        )
+        self._criteria("AC-1")
+        (self.job_dir / "criteria.json").write_text(
+            json.dumps([{"id": "AC-1", "text": "caf\u00e9 holds", "steps": []}])
+        )
+        (self.checks / "AC-1.sh").write_bytes(
+            "#!/usr/bin/env bash\necho '\u2192 done'\n".encode()
+        )
+        self._commit("checks")
+        env = dict(self.fx.env, LC_ALL="C", PYTHONUTF8="0")
+        env.pop("LANG", None)
+        res = subprocess.run(
+            [
+                "python3",
+                str(self.fx.hub / "bin" / "verify"),
+                "--project",
+                "demo",
+                self.job_id,
+            ],
+            env=env,
+            capture_output=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr.decode(errors="replace"))
+        raw = (self.job_dir / "round-1" / "evidence.json").read_bytes()
+        row = json.loads(raw.decode("utf-8"))[0]
+        self.assertIn("caf\u00e9", row["expected"])
+        self.assertIn("\u2192", row["observed"])
+        body = self.pr_body.read_bytes().decode("utf-8")
+        self.assertIn("caf\u00e9", body)
+        self.assertIn("\u2192", body)
 
 
 if __name__ == "__main__":
