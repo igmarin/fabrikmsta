@@ -547,29 +547,30 @@ def _worktree_problems(wt: Path) -> list[str]:
     return problems
 
 
-def _records_tampered(
-    hub: Path, project: str, job_id: str, rnd: int, recorded: str | None = None
-) -> list[str]:
+def _records_tampered(hub: Path, project: str, job_id: str, rnd: int) -> list[str]:
     """Files the runner trusts that differ from the last records commit.
 
     criteria.json and earlier rounds' evidence.json drive the verifier, the
     builder and the no-progress rule; checks_commit tells gate and verify which
     checks to trust. The builder and every check can write in the job folder,
-    so each is compared with what the last stage end committed. `recorded` is a
-    checks_commit `job record-checks` set in this stage, not yet committed.
+    so each is compared with the last records commit (every stage end, and
+    right after `job record-checks`).
     """
     sdir = project_state_dir(hub, project)
     rel = f"jobs/{job_id}"
     if not (sdir / ".git").exists():  # else git would read the hub's own repository
         return []
-    shown = run_cmd(["git", "show", f"HEAD:{rel}/job.json"], cwd=sdir, check=False)
+    # Locked: `git status` may take index.lock while another job commits its stage.
+    with _records_lock(hub, project):
+        shown = run_cmd(["git", "show", f"HEAD:{rel}/job.json"], cwd=sdir, check=False)
+        status = _git_paths(
+            sdir, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+            "--no-renames", "--", rel,
+        )  # fmt: skip
     if shown.returncode != 0:
         return []  # never committed: nothing to compare with
     found = []
-    for e in _git_paths(
-        sdir, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-        "--no-renames", "--", rel,
-    ):  # fmt: skip
+    for e in status:
         name = e[3:].removeprefix(f"{rel}/")
         m = re.fullmatch(r"round-(\d+)/evidence\.json", name)
         if name == "criteria.json" or (m and int(m.group(1)) < rnd):
@@ -579,18 +580,14 @@ def _records_tampered(
     except (ValueError, AttributeError):
         committed = None
     now = load_json(sdir / rel / "job.json").get("checks_commit")
-    if now != (recorded or committed):
-        found.append(
-            f"job.json checks_commit ({now}, recorded {recorded or committed})"
-        )
+    if now != committed:
+        found.append(f"job.json checks_commit ({now}, committed {committed})")
     return found
 
 
-def _guard_records(
-    hub: Path, project: str, job_id: str, rnd: int, recorded: str | None = None
-) -> None:
+def _guard_records(hub: Path, project: str, job_id: str, rnd: int) -> None:
     """Stop, committing nothing, if a trusted file in the job folder changed."""
-    found = _records_tampered(hub, project, job_id, rnd, recorded)
+    found = _records_tampered(hub, project, job_id, rnd)
     if found:
         sdir = project_state_dir(hub, project)
         # Not a pause: a pause commits the job folder, which would keep the change.
@@ -617,7 +614,7 @@ def _cross_provider(
         a.get("provider")
         for a in job.get("attempts") or []
         if isinstance(a, dict) and a.get("role") == other and a.get("outcome") == "ok"
-    }
+    } - {None}  # an attempt without a provider proves nothing either way
     accounts = gcfg.get("accounts", {})
     for entry in [spec, *spec.get("fallback", [])]:
         provider = accounts.get(entry.get("account"), {}).get("provider")
@@ -775,7 +772,6 @@ def _verify_stage(
     problems = _worktree_problems(wt)
     if problems:
         raise Paused("error", f"{job_id} verify: {'; '.join(problems)}")
-    recorded = None
     # Not "round 1": a gate that failed in round 1 means the first verify is later.
     if not job.get("checks_commit"):
         if not isinstance(pcfg["roles"].get("verifier"), dict):
@@ -797,13 +793,15 @@ def _verify_stage(
                 "error",
                 f"{job_id} verify step refused: {res.stderr.strip().removeprefix('job: ')}",
             )
-        recorded = res.stdout.strip()
+        # Committed now, so a later failure in this stage cannot make the new
+        # checks_commit look forged against the last records commit.
+        _commit_stage(hub, project, job_id, f"{job_id} verify r{rnd} -> verify")
     res = _py_bin(
         hub, "verify", "--project", project, job_id,
         check=False, env=_checks_env(hub, pcfg),
     )  # fmt: skip
     (job_dir / f"round-{rnd}" / "verify.log").write_text(res.stdout + res.stderr)
-    _guard_records(hub, project, job_id, rnd, recorded)
+    _guard_records(hub, project, job_id, rnd)
     verdict = re.search(r"^VERIFY: (\S+) ", res.stdout, re.M)
     if res.returncode < 0:
         raise Paused("interrupted", f"verify killed by signal {-res.returncode}")

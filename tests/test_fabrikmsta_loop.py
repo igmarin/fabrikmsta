@@ -175,6 +175,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             [
                 f"{jid} review r1 -> ready",
                 f"{jid} verify r1 -> review",
+                f"{jid} verify r1 -> verify",  # the checks commit, recorded at once
                 f"{jid} gate r1 -> verify",
                 f"{jid} build r1 -> gate",
                 f"{jid} plan r1 -> build",
@@ -324,6 +325,18 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertIn(
             "README.md", git(wt, "show", "--name-only", f"{job['branch']}-wip-1")
         )
+        # resume --account in verify changes the verifier's account, same provider only.
+        target = f"demo/{job['id']}"
+        res = self.fx.run_bin("fabrikmsta", "resume", target, "--account", "codex-a")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("this verify runs model opus on claude", res.stderr)
+        # Resumed once the verifier keeps to checks_dir: it runs again and ends.
+        self.verifier_extra.unlink()
+        res = self.fx.run_bin("fabrikmsta", "resume", target)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job_by_id(job["id"])
+        self.assertEqual((job["stage"], len(job["checks_commit"])), ("ready", 40))
+        self.assertEqual(self._roles_called().count("verifier"), 2)
 
     def test_a_check_that_fails_twice_stops_with_no_progress(self) -> None:
         # AC-3
@@ -396,16 +409,19 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual((job["stage"], job["paused_from"]), ("paused", "verify"))
 
     def test_gate_and_checks_get_only_the_minimal_environment(self) -> None:
+        # end merge: `job merge` runs the gate once more after syncing with base.
+        self._set_project(end="merge", review_mode="blocking")
         self.fx.env["FAKE_RUNNER_SECRET"] = "leak-me"
         seen = self.fx.tmp / "gate-env.txt"
         (self.fx.hub / "projects" / "demo.checks.sh").write_text(
-            f"#!/usr/bin/env bash\nenv > {seen}\n"
+            f'#!/usr/bin/env bash\necho "secret=${{FAKE_RUNNER_SECRET:-unset}}" >> {seen}\n'
         )
         self.check_body.write_text('echo "secret=${FAKE_RUNNER_SECRET:-unset}"\n')
         job, job_dir = self._verify_run(76, "Minimal env")
-        self.assertEqual(job["stage"], "ready", self.last_run.stderr)
+        self.assertEqual(job["stage"], "merged", self.last_run.stderr)
         self.assertEqual(self._evidence(job_dir, 1)[0]["observed"], "secret=unset")
-        self.assertNotIn("leak-me", seen.read_text())
+        # The build's gate and the merge gate.
+        self.assertEqual(seen.read_text().splitlines(), ["secret=unset"] * 2)
 
     def test_hidden_worktree_edit_before_verify_stops_the_job(self) -> None:
         # Round 2's builder edits the committed check on disk and hides it from git.
@@ -468,6 +484,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(job["stage"], "verify")
         res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
         self.assertIn("criteria.json", res.stderr)  # still stopped, still named
+        self.assertNotIn("checks_commit", res.stderr)  # its own commit is not forged
         self.assertEqual(self._roles_called().count("verifier"), 1)
 
     def test_a_builder_that_rewrites_earlier_evidence_stops_the_run(self) -> None:
@@ -1939,6 +1956,27 @@ class TestOldRecords(unittest.TestCase):
         self.fx.set_issue(90, title="New one")
         res = self._ok("job", "create", "--project", "demo", "90")
         self.assertEqual(res.returncode, 0, res.stderr)
+
+
+class TestCrossProvider(unittest.TestCase):
+    """#28: the run-time verifier/builder provider rule."""
+
+    def test_an_attempt_without_a_provider_matches_nothing(self) -> None:
+        loader = importlib.machinery.SourceFileLoader(
+            "fabrikmsta_cross", str(REAL_HUB / "bin" / "fabrikmsta")
+        )
+        spec = importlib.util.spec_from_loader("fabrikmsta_cross", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        gcfg = {"accounts": {"claude-a": {"provider": "claude"}, "odd": {}}}
+        job = {
+            "id": "001-x",
+            "attempts": [{"role": "build", "outcome": "ok", "provider": None}],
+        }
+        mod._cross_provider(gcfg, job, "verify", {"account": "odd"})  # no raise
+        job["attempts"][0]["provider"] = "claude"
+        with self.assertRaises(mod.Paused):
+            mod._cross_provider(gcfg, job, "verify", {"account": "claude-a"})
 
 
 class TestEarlierRounds(unittest.TestCase):
