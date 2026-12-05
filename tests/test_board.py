@@ -31,6 +31,11 @@ def _epoch(ts: str) -> float:
     )
 
 
+def _write_review(path: Path, findings, prose: str = "## Summary\n- ok\n") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{prose}\n```json\n{json.dumps(findings)}\n```\n")
+
+
 class TestBoard(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
@@ -256,14 +261,34 @@ class TestBoard(unittest.TestCase):
             "code": {"account": "codex-a", "model": "m"},
             "security": {"account": "claude-a", "model": "opus"},
         }
-        d = self._job(stage="review", agents={"reviewers": reviewers})
+        # job.json holds the findings' text as `job sync` stores it.
+        note = {"class": "note", "ac": None, "steps": None, "text": "<script>x"}
+        stored = {"status": "done", "blocking": 0, "notes": 1, "findings": [note]}
+        d = self._job(
+            stage="review",
+            agents={"reviewers": reviewers},
+            reviews={"code": stored},
+        )
         (d / "round-1").mkdir()
-        (d / "round-1" / "review-code.md").write_text(
-            "VERDICT: PASS\n\n## Summary\n- ok\n"
+        (d / "criteria.json").write_text(json.dumps([{"id": "AC-1", "text": "x"}]))
+        _write_review(
+            d / "round-1" / "review-code.md",
+            [
+                {"class": "criterion", "ac": "AC-1", "steps": None, "text": "no"},
+                {"class": "note", "ac": None, "steps": None, "text": "<script>x"},
+            ],
         )
+        view = self._view()
         self.assertEqual(
-            self._view()["review_status"], {"code": "PASS", "security": "pending"}
+            view["review_status"],
+            {"code": "1 blocking, 1 notes", "security": "pending"},
         )
+        # Counts only: no finding text reaches /api/state.
+        self.assertNotIn("<script>", json.dumps(view))
+        self.assertNotIn("reviews", view)
+        # A review file from before #30 has no findings block: the review did not run.
+        (d / "round-1" / "review-security.md").write_text("VERDICT: PASS\n")
+        self.assertEqual(self._view()["review_status"]["security"], "unreadable")
 
     def test_roles_summary_lists_fallback_and_skill_names(self) -> None:
         self.pcfg["roles"]["verifier"]["fallback"] = [
@@ -643,6 +668,170 @@ class TestDashboardGrid(unittest.TestCase):
         self.assertIn("grid-auto-flow: column", body)
         self.assertIn("grid-auto-columns", body)
         self.assertNotIn("grid-template-columns", body)
+IDS = {"AC-1", "AC-2"}
+FENCE = "```"
+
+
+class TestParseReview(unittest.TestCase):
+    """The finding list comes from a model: every malformed shape is handled."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.path = Path(self._td.name) / "review-code.md"
+
+    def _parse(self, text: str, ids=IDS) -> dict:
+        self.path.write_text(text)
+        return _board.parse_review(self.path, ids)
+
+    def _block(self, findings) -> str:
+        return f"## Summary\n- x\n\n{FENCE}json\n{json.dumps(findings)}\n{FENCE}\n"
+
+    def test_missing_file_is_pending(self) -> None:
+        self.assertEqual(_board.parse_review(self.path, IDS), {"status": "pending"})
+
+    def test_counts_blocking_and_notes(self) -> None:
+        rec = self._parse(
+            self._block(
+                [
+                    {"class": "criterion", "ac": "AC-2", "steps": None, "text": "a"},
+                    {"class": "security", "ac": None, "steps": "curl x", "text": "b"},
+                    {"class": "regression", "ac": None, "steps": "run y", "text": "c"},
+                    {"class": "note", "ac": None, "steps": None, "text": "d"},
+                ]
+            )
+        )
+        self.assertEqual((rec["status"], rec["blocking"], rec["notes"]), ("done", 3, 1))
+        self.assertEqual(
+            [f["class"] for f in rec["findings"]],
+            ["criterion", "security", "regression", "note"],
+        )
+
+    def test_empty_list_is_a_review_with_no_findings(self) -> None:
+        rec = self._parse(self._block([]))
+        self.assertEqual((rec["status"], rec["blocking"], rec["notes"]), ("done", 0, 0))
+
+    def test_downgrades_keep_the_class_and_the_reason(self) -> None:
+        cases = [
+            ({"class": "criterion", "ac": "AC-9", "text": "t"}, "criterion"),
+            ({"class": "criterion", "ac": None, "text": "t"}, "criterion"),
+            ({"class": "criterion", "text": "t"}, "criterion"),
+            ({"class": "criterion", "ac": 2, "text": "t"}, "criterion"),
+            ({"class": "criterion", "ac": ["AC-1"], "text": "t"}, "criterion"),
+            ({"class": "criterion", "ac": {"id": "AC-1"}, "text": "t"}, "criterion"),
+            # Exact match after strip: case, spacing and trailing text do not match.
+            ({"class": "criterion", "ac": "ac-1", "text": "t"}, "criterion"),
+            ({"class": "criterion", "ac": "AC-1: x", "text": "t"}, "criterion"),
+            ({"class": "criterion", "ac": "AC 1", "text": "t"}, "criterion"),
+            ({"class": "regression", "steps": None, "text": "t"}, "regression"),
+            ({"class": "regression", "text": "t"}, "regression"),
+            ({"class": "regression", "steps": "  \n", "text": "t"}, "regression"),
+            ({"class": "security", "steps": 3, "text": "t"}, "security"),
+            ({"class": "security", "steps": ["a"], "text": "t"}, "security"),
+        ]
+        for finding, cls in cases:
+            with self.subTest(finding=finding):
+                rec = self._parse(self._block([finding]))
+                self.assertEqual(
+                    (rec["status"], rec["blocking"], rec["notes"]), ("done", 0, 1)
+                )
+                stored = rec["findings"][0]
+                self.assertEqual(stored["class"], "note")
+                self.assertEqual(stored["downgraded_from"], cls)
+                self.assertTrue(stored["downgrade_reason"])
+
+    def test_ac_with_spaces_around_it_matches(self) -> None:
+        finding = {"class": "criterion", "ac": " AC-1 ", "text": "t"}
+        rec = self._parse(self._block([finding]))
+        self.assertEqual(rec["blocking"], 1)
+        self.assertEqual(rec["findings"][0]["ac"], "AC-1")
+
+    def test_stored_finding_keeps_only_known_keys(self) -> None:
+        finding = {"class": "note", "text": "{{CRITERIA}}", "blocking": True, "x": 1}
+        rec = self._parse(self._block([finding]))
+        self.assertEqual(
+            rec["findings"],
+            [{"class": "note", "ac": None, "steps": None, "text": "{{CRITERIA}}"}],
+        )
+
+    def test_shapes_that_mean_the_review_did_not_run(self) -> None:
+        ok = {"class": "note", "text": "t"}
+        cases = {
+            "no block (old format)": "VERDICT: PASS\n\n## Summary\n- fine\n",
+            "empty file": "",
+            "two blocks": self._block([]) + self._block([]),
+            "invalid json": f"{FENCE}json\n[{{]\n{FENCE}\n",
+            "not a list": f'{FENCE}json\n{{"class": "note"}}\n{FENCE}\n',
+            "a string": f'{FENCE}json\n"[]"\n{FENCE}\n',
+            "null": f"{FENCE}json\nnull\n{FENCE}\n",
+            "entry not an object": self._block([ok, "note"]),
+            "entry is a list": self._block([[ok]]),
+            "unknown class": self._block([{"class": "nit", "text": "t"}]),
+            "class wrong case": self._block(
+                [{"class": "Criterion", "ac": "AC-1", "text": "t"}]
+            ),
+            "class missing": self._block([{"ac": "AC-1", "text": "t"}]),
+            "class is a list": self._block([{"class": ["criterion"], "text": "t"}]),
+            "text missing": self._block([{"class": "note"}]),
+            "text a number": self._block([{"class": "note", "text": 5}]),
+            "text empty": self._block([{"class": "note", "text": "  "}]),
+            "block inside prose": f"Here: {FENCE}json [] {FENCE} done.\n",
+            "unclosed block": f"{FENCE}json\n[]\n",
+            "block nested in another fence": (
+                f"````markdown\n{FENCE}json\n[]\n{FENCE}\n````\n"
+            ),
+            "other language only": f"{FENCE}python\n[]\n{FENCE}\n",
+            "deep nesting": f"{FENCE}json\n{'[' * 100000}{']' * 100000}\n{FENCE}\n",
+            "huge block": self._block([{"class": "note", "text": "x" * 300_000}]),
+            "not utf-8": None,
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                if text is None:
+                    self.path.write_bytes(b"\xff\xfe```json\n[]\n```\n")
+                    rec = _board.parse_review(self.path, IDS)
+                else:
+                    rec = self._parse(text)
+                self.assertEqual(rec["status"], "unreadable", rec)
+                self.assertTrue(rec["reason"])
+                self.assertNotIn("blocking", rec)  # never a pass with zero blocking
+
+    def test_prose_and_other_blocks_outside_are_ignored(self) -> None:
+        text = (
+            f"## Summary\n{FENCE}python\nprint(1)\n{FENCE}\n\n"
+            '~~~json\n[{"class": "note", "text": "t"}]\n~~~\n'
+        )
+        rec = self._parse(text)
+        self.assertEqual((rec["status"], rec["notes"]), ("done", 1))
+
+    def test_unreadable_criteria_means_the_review_cannot_be_judged(self) -> None:
+        rec = self._parse(self._block([]), ids=None)
+        self.assertEqual(rec["status"], "unreadable")
+
+    def test_review_summary_accepts_old_strings_and_records(self) -> None:
+        self.assertEqual(_board.review_summary("PASS"), "-")
+        self.assertEqual(_board.review_summary(None), "-")
+        self.assertEqual(_board.review_summary({"status": "pending"}), "pending")
+        self.assertEqual(_board.review_summary({"status": "unreadable"}), "unreadable")
+        self.assertEqual(
+            _board.review_summary({"status": "done", "blocking": 2, "notes": 0}),
+            "2 blocking, 0 notes",
+        )
+        self.assertEqual(
+            _board.review_summary({"status": "done", "blocking": "x"}), "-"
+        )
+        # A hand-edited job.json: an unhashable status must not crash the board.
+        for status in (["x"], {"a": 1}, 3, None):
+            self.assertEqual(_board.review_summary({"status": status}), "-", status)
+
+    def test_criteria_ids_tolerates_a_missing_or_bad_file(self) -> None:
+        d = Path(self._td.name)
+        self.assertIsNone(_board.criteria_ids(d))
+        for bad in ("{", "{}", "[1]", '[{"id": ["x"]}]', '[{"id": 3}]', "\xff"):
+            (d / "criteria.json").write_text(bad)
+            self.assertIsNone(_board.criteria_ids(d), bad)
+        (d / "criteria.json").write_text('[{"id": "AC-1", "text": "x"}]')
+        self.assertEqual(_board.criteria_ids(d), {"AC-1"})
 
 
 if __name__ == "__main__":
