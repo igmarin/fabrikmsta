@@ -314,6 +314,29 @@ class TestDoctorGateway(DoctorHubCase):
         self.assertNotIn("hunter2pw", res.stdout + res.stderr)
         self.assertNotIn("gw-key-value-1", res.stdout + res.stderr)
 
+    def test_gateway_reviewer_prints_a_warn_line_and_keeps_exit_zero(self) -> None:
+        # AC-2: a reviewer on a claude-compatible account loads, doctor warns.
+        self.use_gateway()
+        self.hub.edit_project(lambda p: p["reviewers"].update(sec={"account": "gw"}))
+        res = self.hub.run()
+        self.assertEqual(res.returncode, 0, res.stdout)
+        warns = [x for x in self.hub.lines(res, "[warn]") if "reviewers.sec" in x]
+        self.assertEqual(len(warns), 1, res.stdout)
+        self.assertIn("proj:demo", warns[0])
+        self.assertIn("'gw'", warns[0])
+        self.assertNotIn("hunter2pw", res.stdout + res.stderr)
+
+    def test_same_provider_reviewer_fails_the_project_line(self) -> None:
+        self.hub.edit_project(lambda p: p["reviewers"].update(code="builder"))
+        res = self.hub.run()
+        self.assertEqual(res.returncode, 2)
+        self.assertTrue(self.hub.lines(res, "[fail]  proj:demo"), res.stdout)
+        self.assertIn("reviewers.code", res.stdout)
+
+    def test_no_warn_line_for_claude_reviewers(self) -> None:
+        res = self.hub.run()
+        self.assertFalse([x for x in self.hub.lines(res, "[warn]") if "reviewers" in x])
+
     def test_missing_or_non_http_base_url_fails(self) -> None:  # AC-6
         for bad in ("", "ftp://gw.example.com", 7):
             with self.subTest(base_url=bad):
@@ -421,7 +444,8 @@ class TestDoctorEffort(DoctorHubCase):
             p["roles"]["verifier"]["fallback"] = [
                 {"profile": "builder", "effort": "hgih"}
             ]
-            p["reviewers"] = {"code": {"profile": "builder", "effort": 3}}
+            # A claude profile: a codex reviewer would not load next to the codex build (#31).
+            p["reviewers"] = {"code": {"profile": "reviewer-cross", "effort": 3}}
 
         self.hub.edit_project(typos)
         res = self.hub.run()
