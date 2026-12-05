@@ -444,6 +444,10 @@ class JobContext:
             plan.exists(),
             f"plan.md is missing in {d}; the plan stage writes it before any build",
         )
+        require(
+            (d / "criteria.json").exists(),
+            f"criteria.json is missing in {d}; reject the job and label the issue again",
+        )
         ids = [c["id"] for c in json.loads((d / "criteria.json").read_text())]
         found = re.findall(r"^##[ \t]+([^\s:]+)", plan.read_text(), re.MULTILINE)
         problems = [

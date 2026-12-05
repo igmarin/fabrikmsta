@@ -670,6 +670,13 @@ class TestPlanStageAndDraftPr(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("not in criteria.json: AC-9", res.stderr)
         self.assertEqual(self._job(job_dir)["stage"], "plan")
+        criteria = (job_dir / "criteria.json").read_text()
+        (job_dir / "criteria.json").unlink()
+        res = self._advance(job_dir, "build")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("criteria.json is missing", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        (job_dir / "criteria.json").write_text(criteria)
 
         _write_plan(job_dir)
         res = self._advance(job_dir, "build")
