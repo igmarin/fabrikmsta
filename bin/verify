@@ -132,6 +132,59 @@ def check_script(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@contextlib.contextmanager
+def fresh_checkout(wt: Path, parent: Path, prefix: str, commit: str) -> Iterator[Path]:
+    """Yield a clean detached checkout of commit in a new folder under parent.
+
+    Ignored, excluded, skip-worktree and uncommitted files of the worktree are
+    absent there, so the checks see what the evidence names. The checkout is
+    removed and pruned on every exit, an exception or Ctrl-C included.
+    """
+    found = run_cmd(
+        [
+            "git",
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{commit}^{{commit}}",
+        ],
+        cwd=wt,
+        check=False,
+    )
+    if not FULL_SHA.fullmatch(commit) or found.returncode != 0:
+        raise FabrikmstaError(
+            f"HEAD of {wt} ({commit!r}) is not a commit to check out; repair the "
+            "worktree or recreate the job"
+        )
+    # Not under state/: the records repository commits with `add -A`, so a
+    # checkout left by a killed verify would copy the project source into it.
+    parent.mkdir(parents=True, exist_ok=True)
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    try:
+        # Repository hooks are project code: none may run during the checkout.
+        git(
+            wt,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            "--quiet",
+            str(path),
+            commit,
+        )
+        yield path
+    finally:
+        run_cmd(
+            ["git", "worktree", "remove", "--force", "--force", str(path)],
+            cwd=wt,
+            check=False,
+        )
+        shutil.rmtree(path, ignore_errors=True)
+        run_cmd(["git", "worktree", "prune"], cwd=wt, check=False)
+
+
 def run_check(script: Path, wt: Path, timeout: int) -> tuple[int, str]:
     """Run one check with the worktree as cwd; return (exit status, last 40 lines).
 
@@ -171,6 +224,17 @@ def checks_timeout(pcfg: dict[str, Any], project: str) -> int:
         raise FabrikmstaError(
             f"checks_timeout {value!r} in projects/{project}.json must be a "
             "positive whole number of seconds, such as 1800; fix the project file"
+        )
+    return value
+
+
+def checks_fresh_checkout(pcfg: dict[str, Any], project: str) -> bool:
+    """Return checks_fresh_checkout (default false) if it is a boolean, else raise."""
+    value = pcfg.get("checks_fresh_checkout", False)
+    if not isinstance(value, bool):
+        raise FabrikmstaError(
+            f"checks_fresh_checkout {value!r} in projects/{project}.json must be "
+            "true or false; fix the project file"
         )
     return value
 
@@ -240,15 +304,30 @@ def cell(text: str, code: bool = False) -> str:
 
 
 def evidence_block(
-    rows: list[dict[str, Any]], round_no: int, commit: str, checks_commit: str | None
+    rows: list[dict[str, Any]],
+    round_no: int,
+    commit: str,
+    checks_commit: str | None,
+    fresh: bool = False,
 ) -> str:
     passed = sum(r["exit_status"] == 0 for r in rows)
-    source = f"checks_commit `{checks_commit}`" if checks_commit else "the worktree"
+    where = (
+        f"in a fresh checkout of commit `{commit}`"
+        if fresh
+        else f"on commit `{commit}`"
+    )
+    source = (
+        f"checks_commit `{checks_commit}`"
+        if checks_commit
+        else "that checkout"
+        if fresh
+        else "the worktree"
+    )
     lines = [
         START,
         f"### Evidence, round {round_no}",
         "",
-        f"Run by `bin/verify` (no model) on commit `{commit}`, checks from "
+        f"Run by `bin/verify` (no model) {where}, checks from "
         f"{source}. {passed} of {len(rows)} criteria passed.",
         "",
         "| Criterion | Result | Exit | Command | Expected | Observed (last 40 lines) | Commit |",
@@ -330,25 +409,35 @@ def run_verify(project: str, job_id: str) -> int:
         checks_commit = resolve_checks_commit(wt, job["checks_commit"])
     earlier = earlier_evidence(job_dir, round_no)
     timeout = checks_timeout(pcfg, project)
+    fresh = checks_fresh_checkout(pcfg, project)
 
     commit = git(wt, "rev-parse", "HEAD").stdout.strip()
     rows = []
-    for c in criteria:
-        command = f"bash {checks_dir}/{c['id']}.sh"
-        if checks_commit:
-            command += f" (from checks_commit {checks_commit})"
-        with check_script(wt, checks_dir, checks_commit, c["id"]) as (script, why):
-            code, observed = run_check(script, wt, timeout) if script else (None, why)
-        rows.append(
-            {
-                "criterion": c["id"],
-                "command": command,
-                "expected": c["text"],
-                "observed": observed,
-                "exit_status": code,
-                "commit": commit,
-            }
-        )
+    with (
+        fresh_checkout(wt, hub / "worktrees" / project, f"verify-{job_id}-", commit)
+        if fresh
+        else contextlib.nullcontext(wt)
+    ) as cwd:
+        for c in criteria:
+            command = f"bash {checks_dir}/{c['id']}.sh"
+            if checks_commit:
+                command += f" (from checks_commit {checks_commit})"
+            if fresh:
+                command += f" in a fresh checkout of {commit}"
+            with check_script(cwd, checks_dir, checks_commit, c["id"]) as (script, why):
+                code, observed = (
+                    run_check(script, cwd, timeout) if script else (None, why)
+                )
+            rows.append(
+                {
+                    "criterion": c["id"],
+                    "command": command,
+                    "expected": c["text"],
+                    "observed": observed,
+                    "exit_status": code,
+                    "commit": commit,
+                }
+            )
     after = git(wt, "rev-parse", "HEAD").stdout.strip()
     if after != commit:
         raise FabrikmstaError(
@@ -366,7 +455,7 @@ def run_verify(project: str, job_id: str) -> int:
         update_pr(
             pcfg["repo_path"],
             job["pr"],
-            evidence_block(rows, round_no, commit, checks_commit),
+            evidence_block(rows, round_no, commit, checks_commit, fresh),
         )
     else:
         print(

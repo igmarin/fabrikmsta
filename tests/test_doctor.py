@@ -593,5 +593,30 @@ class TestDoctorMalformed(DoctorHubCase):
                 self.assertEqual(res.returncode, 2, res.stdout)
 
 
+class TestDoctorFreshCheckout(DoctorHubCase):  # #65 AC-6
+    def warns(self, **fields) -> list[str]:
+        self.hub.edit_project(lambda p: p.update(**fields))
+        res = self.hub.run()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        return [
+            x
+            for x in self.hub.lines(res, "[warn]")
+            if "checks_fresh_checkout" in x and "proj:demo" in x
+        ]
+
+    def test_client_project_with_the_field_false_warns(self) -> None:
+        self.assertEqual(len(self.warns(client=True, checks_fresh_checkout=False)), 1)
+
+    def test_client_project_without_the_field_warns(self) -> None:
+        self.hub.edit_project(lambda p: p.pop("checks_fresh_checkout"))
+        self.assertEqual(len(self.warns(client=True)), 1)
+
+    def test_client_project_with_the_field_does_not_warn(self) -> None:
+        self.assertEqual(self.warns(client=True, checks_fresh_checkout=True), [])
+
+    def test_non_client_project_does_not_warn(self) -> None:
+        self.assertEqual(self.warns(client=False, checks_fresh_checkout=False), [])
+
+
 if __name__ == "__main__":
     unittest.main()
