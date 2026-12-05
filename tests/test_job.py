@@ -902,6 +902,96 @@ class TestPlanStageAndDraftPr(unittest.TestCase):
             (job["stage"], job["round"], job["stop_reason"]), ("build", 1, None)
         )
 
+    def _plan_refused(self, job_dir: Path, plan: bytes | None, *needles: str) -> None:
+        """Advance to build with this plan.md: refused with a message, no traceback."""
+        if plan is not None:
+            (job_dir / "plan.md").write_bytes(plan)
+        res = self._advance(job_dir, "build")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        for needle in needles:
+            self.assertIn(needle, res.stderr)
+        self.assertEqual(self._job(job_dir)["stage"], "plan")
+
+    def _plan_accepted(self, job_dir: Path, plan: bytes) -> None:
+        (job_dir / "plan.md").write_bytes(plan)
+        res = self._advance(job_dir, "build")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_dir)["stage"], "build")
+
+    def _back_to_plan(self, job_dir: Path) -> None:
+        job = self._job(job_dir)
+        job["stage"] = "plan"
+        (job_dir / "job.json").write_text(json.dumps(job))
+
+    def test_plan_that_is_not_text_is_refused_with_a_message(self) -> None:
+        job_dir = self._create()
+        self._plan_refused(job_dir, b"\xff\xfe", "plan.md", "UTF-8")
+        self._plan_refused(job_dir, b"", "missing: AC-1, AC-2, AC-3")
+        (job_dir / "plan.md").unlink()
+        (job_dir / "plan.md").mkdir()
+        self._plan_refused(job_dir, None, "plan.md")
+        (job_dir / "plan.md").rmdir()
+        # A BOM from an editor must not hide the first heading.
+        self._plan_accepted(job_dir, b"\xef\xbb\xbf## AC-1\n## AC-2\n## AC-3\n")
+
+    def test_plan_with_a_section_twice_is_refused(self) -> None:
+        job_dir = self._create()
+        _write_plan(job_dir, ["AC-1", "AC-1", "AC-2", "AC-3"])
+        res = self._advance(job_dir, "build")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("duplicated: AC-1", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+
+    def test_plan_headings_inside_fences_do_not_count(self) -> None:
+        job_dir = self._create()
+        rest = b"## AC-1\n## AC-3\n"
+        for fence in (b"```", b"~~~", b"   ```"):
+            body = fence + b"\n## AC-2\n" + fence.strip() + b"\n"
+            self._plan_refused(job_dir, rest + body, "missing: AC-2")
+        # A longer fence is closed only by a fence at least as long: the inner
+        # ``` line is content, so the heading after it is still inside.
+        self._plan_refused(
+            job_dir, rest + b"````\n```\n## AC-2\n````\n", "missing: AC-2"
+        )
+        # A fence of the other kind does not close it.
+        self._plan_refused(job_dir, rest + b"```\n~~~\n## AC-2\n~~~\n", "missing: AC-2")
+        # An unclosed fence runs to the end of the file.
+        self._plan_refused(job_dir, rest + b"```\n## AC-2\n", "missing: AC-2")
+        # A closing fence with an info string does not close.
+        self._plan_refused(
+            job_dir, rest + b"```\n```text\n## AC-2\n```\n", "missing: AC-2"
+        )
+        # A heading directly after a closing fence is a section again.
+        self._plan_accepted(job_dir, rest + b"```\nx\n```\n## AC-2\n")
+        # The same heading outside a fence is accepted, for both fence kinds.
+        for fence in (b"```", b"~~~"):
+            self._back_to_plan(job_dir)
+            self._plan_accepted(
+                job_dir, b"## AC-2\n" + fence + b"\ncode\n" + fence + b"\n" + rest
+            )
+
+    def test_malformed_criteria_json_is_refused_naming_the_file(self) -> None:
+        job_dir = self._create()
+        _write_plan(job_dir, ["AC-1", "AC-2", "AC-3"])
+        for bad in (
+            b"{",
+            b"[1]",
+            b'[{"text": "x"}]',
+            b'[{"id": 3}]',
+            b"[]",
+            b"null",
+            b"[" * 100000,  # json.loads raises RecursionError, not ValueError
+            b"\xff\xfe",
+        ):
+            (job_dir / "criteria.json").write_bytes(bad)
+            with self.subTest(criteria=bad):
+                self._plan_refused(job_dir, None, "criteria.json")
+        good = [{"id": f"AC-{n}", "text": "x"} for n in (1, 2, 3)]
+        bom = b"\xef\xbb\xbf" + json.dumps(good).encode()
+        (job_dir / "criteria.json").write_bytes(bom)
+        self._plan_accepted(job_dir, (job_dir / "plan.md").read_bytes())
+
     def test_plan_stop_waits_for_approval_then_goes_to_build(self) -> None:
         job_dir = self._create(stops=["plan"])
         self.assertEqual(self._job(job_dir)["stops_in_force"], ["plan"])
