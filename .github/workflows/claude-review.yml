@@ -8,7 +8,7 @@
 # Claude too, so this review is NOT cross-provider: treat the Cline review as
 # the independent one when it works.
 #
-# Secret: CLAUDE_TOKEN, a Claude Code OAuth token (`claude setup-token`).
+# Secret: CLAUDE_TOKEN, an Anthropic API key (sk-ant-svc..., billed as API credit).
 # The action is pinned to a commit because that step receives the token.
 
 name: Claude PR Review
@@ -41,7 +41,7 @@ jobs:
         # anthropics/claude-code-action, the commit the v1 tag points to.
         uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1
         with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN }}
+          anthropic_api_key: ${{ secrets.CLAUDE_TOKEN }}
           # Given, so the action uses it and does not ask for an OIDC token.
           github_token: ${{ secrets.GITHUB_TOKEN }}
           claude_args: >-
