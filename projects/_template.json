@@ -41,7 +41,7 @@
       "profile": "reviewer-cross"
     }
   },
-  "_reviewers_note": "reviewers run on every review round, in parallel, each with prompts/reviewer-<name>.md and its VERDICT: line. An entry is written like a role (account, model, effort, skills, or a profile). At least one is required: a project without reviewers does not load.",
+  "_reviewers_note": "reviewers run on every review round, in parallel, each with prompts/reviewer-<name>.md and its VERDICT: line. An entry is written like a role (account, model, effort, skills, or a profile). At least one is required: a project without reviewers does not load. An entry may add when_paths, a list of globs (\"docs/**\"; * and ** both cross /): the reviewer then runs only when the branch changes a matching file, and is recorded as skipped otherwise. review_mode advice posts the findings as one PR comment and goes on to the end (security findings as a count only); blocking sends the job to the next round on a blocking finding. state/<project>/review_stats.json lists the PRs reviewed in advice mode.",
   "reviewers": {
     "code": {
       "profile": "reviewer-cross"

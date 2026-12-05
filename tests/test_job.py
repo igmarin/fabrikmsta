@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -51,6 +52,18 @@ def _reviews(job_dir: Path, findings: list, rnd: int = 1) -> None:
     for name in ("code", "security"):
         path = job_dir / f"round-{rnd}" / f"review-{name}.md"
         path.write_text(_review_text(findings))
+
+
+def _set_project(fx: HubFixture, **changes) -> None:
+    path = fx.hub / "projects" / "demo.json"
+    cfg = json.loads(path.read_text())
+    cfg.update(changes)
+    path.write_text(json.dumps(cfg))
+
+
+def _blocking(fx: HubFixture) -> None:
+    """#32: the template is advice; tests of a finding that blocks need blocking mode."""
+    _set_project(fx, review_mode="blocking")
 
 
 def _write_plan(job_dir: Path, ids: list[str] | None = None) -> None:
@@ -232,6 +245,7 @@ class TestJobSpine(unittest.TestCase):
         self.assertIn(["pr", "ready", "99"], calls)
 
     def test_review_with_changes_cannot_reach_the_end(self) -> None:
+        _blocking(self.fx)
         job_id, job_dir, wt = self._job_in_build()
         self._commit(wt, "a.txt", push=True)
         self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
@@ -396,6 +410,7 @@ class TestJobSpine(unittest.TestCase):
         cfg_path = self.fx.hub / "projects" / "demo.json"
         cfg = json.loads(cfg_path.read_text())
         cfg["stops"] = ["review"]
+        cfg["review_mode"] = "blocking"
         cfg_path.write_text(json.dumps(cfg))
         job_id, job_dir, wt = self._job_in_build()
         self._commit(wt, "a.txt", push=True)
@@ -587,6 +602,7 @@ class TestReviewFindings(unittest.TestCase):
     def test_ac1_criterion_and_security_with_steps_block_and_a_note_does_not(
         self,
     ) -> None:
+        _blocking(self.fx)
         job_id, job_dir = self._job_in_review()
         self._write(
             job_dir,
@@ -644,6 +660,7 @@ class TestReviewFindings(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_an_unreadable_review_is_neither_a_pass_nor_a_failure(self) -> None:
+        _blocking(self.fx)
         job_id, job_dir = self._job_in_review()
         # A reviewer cannot forge a pass: no block is not "no findings".
         self._write(job_dir, "code", "VERDICT: PASS\n\nAll good.\n")
@@ -658,6 +675,7 @@ class TestReviewFindings(unittest.TestCase):
         self.assertEqual(self._job(job_id)["stage"], "review")
 
     def test_reviews_done_names_why_each_record_is_not_done(self) -> None:
+        _blocking(self.fx)  # #32: advice mode accepts an unreadable review
         job_id, job_dir = self._job_in_review()
         _reviews(job_dir, [])
         mod = _load_job_module()
@@ -702,6 +720,7 @@ class TestReviewFindings(unittest.TestCase):
             self.assertNotIn(text, log)
 
     def test_finding_text_never_reaches_github_when_rounds_run_out(self) -> None:
+        _blocking(self.fx)
         job_id, job_dir = self._job_in_review()
         job = self._job(job_id)
         job["round_limit"] = 1
@@ -718,6 +737,278 @@ class TestReviewFindings(unittest.TestCase):
         self.assertIn("needs a human", log)
         self.assertNotIn("<script>", log)
         self.assertNotIn("evil.example", log)
+
+
+ADVICE = "<!-- fabrikmsta:advice -->"
+
+
+def _outside_fences(body: str) -> str:
+    """The lines GitHub renders as Markdown: every backtick fenced block removed."""
+    out, fence = [], ""
+    for line in body.splitlines():
+        m = re.fullmatch(r" {0,3}(`{3,})(.*)", line)
+        if not fence:
+            if m:
+                fence = m[1]
+            else:
+                out.append(line)
+        elif m and len(m[1]) >= len(fence) and not m[2].strip():
+            fence = ""
+    return "\n".join(out)
+
+
+def _done(*findings: dict) -> dict:
+    blocking = sum(f["class"] != "note" for f in findings)
+    return {
+        "status": "done",
+        "blocking": blocking,
+        "notes": len(findings) - blocking,
+        "findings": list(findings),
+    }
+
+
+def _note(text: str, **extra) -> dict:
+    return {"class": "note", "ac": None, "steps": None, "text": text, **extra}
+
+
+class TestReviewAdvice(unittest.TestCase):
+    """#32: advice mode posts findings and goes on; when_paths skips a reviewer."""
+
+    _job = TestJobSpine._job
+    _commit = TestJobSpine._commit
+    _job_in_build = TestJobSpine._job_in_build
+    _job_in_review = TestReviewFindings._job_in_review
+    _write = TestReviewFindings._write
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo", concurrency=1)
+        self.run = self.fx.run_bin
+        self.mod = _load_job_module()
+
+    def _advance(self, job_id: str, stage: str) -> subprocess.CompletedProcess:
+        return self.run("job", "advance", "--project", "demo", job_id, stage)
+
+    def _body(self, reviews: dict, rnd: int = 1) -> str:
+        return self.mod.advice_body({"round": rnd, "reviews": reviews}, list(reviews))
+
+    # ---- transitions -------------------------------------------------------
+
+    def test_advice_mode_takes_a_blocking_finding_to_the_end_never_back(self) -> None:
+        job_id, job_dir = self._job_in_review()
+        evil = {**BLOCKING, "text": "<script>x</script>"}
+        _reviews(job_dir, [evil])
+        for target in ("build", "needs-human"):
+            res = self._advance(job_id, target)
+            self.assertEqual(res.returncode, 1, target)
+            self.assertIn("review_mode is advice", res.stderr)
+        res = self._advance(job_id, "ready")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job = self._job(job_id)
+        self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+        decision = (job_dir / "decision.md").read_text()
+        self.assertIn("advice mode", decision)
+        self.assertIn("code (1), security (1)", decision)
+        self.assertNotIn("<script>", self.fx.gh_log.read_text())  # counts only
+
+    def test_advice_mode_takes_an_unreadable_review_to_the_end(self) -> None:
+        job_id, job_dir = self._job_in_review()
+        self._write(job_dir, "code", "VERDICT: PASS\n")
+        self._write(job_dir, "security", _review_text([]))
+        res = self._advance(job_id, "ready")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("code: unreadable", (job_dir / "decision.md").read_text())
+
+    def test_advice_mode_still_refuses_a_review_that_never_ran(self) -> None:
+        job_id, job_dir = self._job_in_review()
+        self._write(job_dir, "code", _review_text([]))
+        res = self._advance(job_id, "ready")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("round 1 missing reviews: security", res.stderr)
+
+    # ---- when_paths --------------------------------------------------------
+
+    def _when(self, globs) -> None:
+        cfg = json.loads((self.fx.hub / "projects" / "demo.json").read_text())
+        cfg["reviewers"]["security"] = {
+            "profile": "reviewer-security",
+            "when_paths": globs,
+        }
+        _set_project(self.fx, reviewers=cfg["reviewers"])
+
+    def _commit_paths(self, wt: Path, *names: str) -> None:
+        for name in names:
+            (wt / name).parent.mkdir(parents=True, exist_ok=True)
+            (wt / name).write_text("x\n")
+        subprocess.run(["git", "-C", str(wt), "add", "-A"], check=True)
+        subprocess.run(
+            ["git", "-C", str(wt), "commit", "-qm", "paths"],
+            check=True,
+            capture_output=True,
+        )
+
+    def _security(self, job_id: str) -> dict:
+        res = self.run("job", "sync", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return self._job(job_id)["reviews"]["security"]
+
+    def test_a_reviewer_whose_when_paths_match_nothing_is_skipped(self) -> None:
+        self._when(["docs/**"])
+        job_id, job_dir = self._job_in_review()  # the branch touches a.txt only
+        skipped = {"status": "skipped", "reason": "no changed file matches when_paths"}
+        self.assertEqual(self._security(job_id), skipped)
+        res = self.run("job", "sync", "--project", "demo", job_id)
+        self.assertIn("security: skipped", res.stdout)
+        # Skipped is not "did not run": no review file, and the job reaches its end.
+        self._write(job_dir, "code", _review_text([]))
+        res = self._advance(job_id, "ready")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((job_dir / "round-1" / "review-security.md").exists())
+        self.assertIn("security: skipped", (job_dir / "decision.md").read_text())
+        # Past review the record stands, even with the worktree gone (job summary).
+        shutil.rmtree(self._job(job_id)["worktree"])
+        self.assertEqual(self._security(job_id), skipped)
+        res = self.run("job", "summary", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_a_skipped_reviewer_also_passes_in_blocking_mode(self) -> None:
+        _blocking(self.fx)
+        self._when(["docs/**"])
+        job_id, job_dir = self._job_in_review()
+        self._write(job_dir, "code", _review_text([]))
+        res = self._advance(job_id, "ready")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_when_paths_read_odd_file_names_exactly(self) -> None:
+        # git quotes these names without -z ("docs/\303\261..."): no glob would match.
+        for names, globs in (
+            (["docs/my file.md"], ["docs/my file.md"]),
+            (["docs/ñandú.md"], ["docs/ñandú.md"]),
+            (["src/x.py", "docs/a.md"], ["docs/**"]),
+            (["docs/deep/er/b.md"], ["docs/**"]),
+        ):
+            with self.subTest(names=names):
+                self.fx.cleanup()
+                self.setUp()
+                self._when(globs)
+                job_id, _ = self._job_in_review()
+                wt = Path(self._job(job_id)["worktree"])
+                self._commit_paths(wt, *names)
+                self.assertEqual(self._security(job_id), {"status": "pending"})
+
+    def test_an_empty_diff_skips_and_a_git_error_runs_the_reviewer(self) -> None:
+        self._when(["docs/**"])
+        job_id, _ = self._job_in_review()
+        wt = Path(self._job(job_id)["worktree"])
+        subprocess.run(
+            ["git", "-C", str(wt), "reset", "-q", "--hard", "origin/main"], check=True
+        )
+        self.assertEqual(self._security(job_id)["status"], "skipped")
+        # Fail open: when the diff cannot be read, the reviewer runs.
+        shutil.rmtree(wt)
+        self.assertEqual(self._security(job_id), {"status": "pending"})
+
+    def test_when_paths_must_be_a_list_of_globs(self) -> None:
+        job_id, _ = self._job_in_review()
+        for bad in ("docs/**", [], [""], [3]):
+            with self.subTest(bad=bad):
+                self._when(bad)
+                res = self.run("job", "sync", "--project", "demo", job_id)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("reviewers.security.when_paths", res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+
+    # ---- the advice comment ------------------------------------------------
+
+    def test_hostile_finding_text_stays_inside_a_fence(self) -> None:
+        hostile = (
+            "@someone look ```` and ``` here\n```\n</details><script>alert(1)"
+            "</script>\n![x](https://evil.example/i.png)\n```````\nTAILTOKEN"
+        )
+        body = self._body(
+            {"code": _done(_note(hostile, ac="@ac-person ![y](https://evil.example)"))}
+        )
+        self.assertTrue(body.startswith(ADVICE))
+        self.assertNotIn("@someone", body)
+        self.assertNotIn("@ac-person", body)
+        self.assertIn("@​someone", body)
+        outside = _outside_fences(body)
+        for text in ("@", "<script", "</details", "![", "evil.example", "TAILTOKEN"):
+            self.assertNotIn(text, outside)
+        self.assertIn("script", body)  # inside the fence, as plain text
+        self.assertRegex(body, r"(?m)^`{8,}text$")  # longer than the 7-run
+
+    def test_each_finding_is_cut_and_the_comment_is_capped(self) -> None:
+        big = "a" * 100_000
+        body = self._body({"code": _done(_note(big))})
+        self.assertEqual(body.count("a" * 2000), 1)
+        self.assertNotIn("a" * 2001, body)
+        many = self._body(
+            {"code": _done(*[_note(f"{i}" + "b" * 3000) for i in range(40)])}
+        )
+        self.assertLessEqual(len(many), 60_000)
+        self.assertRegex(many, r"\d+ more finding\(s\) not shown")
+        self.assertNotIn("bbb", _outside_fences(many))
+
+    def test_security_findings_show_only_a_count(self) -> None:
+        sec = {
+            "class": "security",
+            "ac": None,
+            "steps": "curl -d SECRETSTEPS",
+            "text": "SQL injection in SECRETTEXT",
+        }
+        downgraded = _note(
+            "XSS in DOWNGRADED", downgraded_from="security", downgrade_reason="no steps"
+        )
+        body = self._body({"security": _done(sec, downgraded, _note("plain nit"))})
+        for text in ("SECRETSTEPS", "SECRETTEXT", "DOWNGRADED", "injection"):
+            self.assertNotIn(text, body)
+        self.assertIn("security: 2 finding(s), see the job record", body)
+        self.assertIn("plain nit", body)
+
+    def test_skipped_unreadable_and_control_characters(self) -> None:
+        body = self._body(
+            {
+                "code": _done(_note("nul\x00here\x1b[31m")),
+                "ux": {"status": "skipped", "reason": "x"},
+                "ui": {"status": "unreadable", "reason": "SECRET-REASON"},
+            }
+        )
+        self.assertNotIn("\x00", body)
+        self.assertNotIn("\x1b", body)
+        self.assertIn("nulhere", body)
+        self.assertIn("ux: skipped", body)
+        self.assertIn("ui: did not produce readable findings", body)
+        self.assertNotIn("SECRET-REASON", body)
+
+    def _pr_comments(self) -> list[dict]:
+        state = json.loads(self.fx.gh_state.read_text())
+        return next(p for p in state["prs"] if p["number"] == 99).get("comments", [])
+
+    def test_advise_posts_one_comment_and_edits_it_in_place(self) -> None:
+        job_id, job_dir = self._job_in_review()
+        _reviews(job_dir, [_note("first text")])
+        for _ in range(2):
+            res = self.run("job", "advise", "--project", "demo", job_id)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        _reviews(job_dir, [_note("second text")])
+        res = self.run("job", "advise", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        (comment,) = self._pr_comments()
+        self.assertTrue(comment["body"].startswith(ADVICE))
+        self.assertIn("second text", comment["body"])
+        self.assertNotIn("first text", comment["body"])
+        self.assertEqual(self._job(job_id)["stage"], "review")  # advise moves nothing
+
+    def test_a_failed_advice_post_only_warns(self) -> None:
+        job_id, job_dir = self._job_in_review()
+        _reviews(job_dir, [_note("text")])
+        self.fx.set_gh("fail_api", True)
+        res = self.run("job", "advise", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("warning: advice comment on PR #99 not posted", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
 
 
 class TestCriteriaAtCreate(unittest.TestCase):

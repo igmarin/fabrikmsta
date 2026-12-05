@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import fnmatch
 import json
 import re
 import subprocess
@@ -20,6 +21,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _accounts import role_env
 from _board import (
+    FINDING_CLASSES,
     _criteria_passing,
     _last_account,
     criteria_ids,
@@ -46,6 +48,10 @@ from _criteria import parse_ticket
 MARKER = "<!-- fabrikmsta -->"
 # Its own marker: `replied_since_question` keys on MARKER and must not see it.
 STATUS_MARKER = "<!-- fabrikmsta:status -->"
+# The PR's one advice comment (#32), found by this marker and the operator's login.
+ADVICE_MARKER = "<!-- fabrikmsta:advice -->"
+ADVICE_FINDING_MAX = 2000
+ADVICE_COMMENT_MAX = 60000  # GitHub refuses a comment over 65536 characters
 
 TRANSITIONS: dict[str, set[str]] = {
     "needs-info": {"plan", "rejected"},
@@ -136,6 +142,73 @@ def status_body(job: dict[str, Any], job_dir: Path, accounts: Any) -> str:
             f"- Account: {_known(_last_account(job), accounts)}",
         ]
     )
+
+
+def _fenced(text: str) -> str:
+    """Model text as a code block nothing can leave: no Markdown, HTML, image or mention.
+
+    The fence is longer than any backtick run inside, so no line can close it.
+    """
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)[:ADVICE_FINDING_MAX]
+    text = text.replace("@", "@\u200b")  # a zero-width space: nobody is notified
+    fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", text)), default=0))
+    return f"{fence}text\n{text}\n{fence}"
+
+
+def advice_body(job: dict[str, Any], reviewers: list[str]) -> str:
+    """The advice comment (#32): reviewer findings, posted on a public or client PR.
+
+    Outside the fences only reviewer names, known classes and counts appear.
+    A security finding (or one downgraded from security) shows as a count only:
+    its text would disclose an unfixed vulnerability; it stays in the job record.
+    """
+    budget = ADVICE_COMMENT_MAX - 2000  # room for the headings and closing lines
+    lines = [
+        ADVICE_MARKER,
+        "### fabrikmsta: review advice",
+        "",
+        f"Round {job.get('round')}. Review is in advice mode: these findings did not "
+        "send the job back. The full findings are in the job record.",
+    ]
+    omitted = 0
+    for name in reviewers:
+        rec = (job.get("reviews") or {}).get(name)
+        status = rec.get("status") if isinstance(rec, dict) else None
+        if status == "skipped":
+            lines += ["", f"#### {name}: skipped (no changed file matches when_paths)"]
+            continue
+        if status != "done":
+            lines += ["", f"#### {name}: did not produce readable findings"]
+            continue
+        lines += ["", f"#### {name}: {review_summary(rec)}"]
+        secret = 0
+        for f in rec.get("findings") or []:
+            cls = f.get("class")
+            if "security" in (cls, f.get("downgraded_from")):
+                secret += 1
+                continue
+            was = f.get("downgraded_from")
+            label = cls if cls in FINDING_CLASSES else "note"
+            if was in FINDING_CLASSES:
+                label += f" (downgraded from {was})"
+            text = str(f.get("text") or "")
+            for key in ("ac", "steps"):
+                if f.get(key):
+                    text += f"\n\n{key}: {f[key]}"
+            block = f"- {label}\n\n{_fenced(text)}"
+            if sum(map(len, lines)) + len(lines) + len(block) > budget:
+                omitted += 1
+                continue
+            lines += ["", block]
+        if secret:
+            lines += ["", f"- security: {secret} finding(s), see the job record"]
+    if omitted:
+        lines += [
+            "",
+            f"{omitted} more finding(s) not shown: the comment is limited to "
+            f"{ADVICE_COMMENT_MAX} characters. See the job record.",
+        ]
+    return "\n".join(lines)[:ADVICE_COMMENT_MAX]
 
 
 class PrNotOpened(FabrikmstaError):
@@ -298,33 +371,37 @@ class JobContext:
     def comment(self, kind: str, number: int, body: str) -> None:
         self.gh(kind, "comment", str(number), "--body", f"{MARKER}\n{body}")
 
+    def _upsert_comment(self, number: Any, marker: str, body: str) -> None:
+        """Edit the one comment of ours that starts with `marker` on an issue or PR, or post it."""
+        me = self.operator()
+        # By id, never "edit my last comment": the runner posts as the owner,
+        # so his last comment may be his own words.
+        listed = self.gh(
+            "api",
+            "--paginate",
+            f"repos/{{owner}}/{{repo}}/issues/{number}/comments",
+            "--jq",
+            ".[] | {id, user: .user.login, body}",
+        )
+        ids = [
+            c["id"]
+            for c in map(json.loads, filter(str.strip, listed.splitlines()))
+            if c["user"] == me and (c["body"] or "").startswith(marker)
+        ]
+        if ids:
+            path = f"repos/{{owner}}/{{repo}}/issues/comments/{ids[0]}"
+            self.gh("api", "-X", "PATCH", path, "-f", f"body={body}")
+        else:
+            path = f"repos/{{owner}}/{{repo}}/issues/{number}/comments"
+            self.gh("api", "-X", "POST", path, "-f", f"body={body}")
+
     def post_status(self, job: dict[str, Any]) -> None:
         """Edit the issue's one status comment, or create it; failure only warns."""
         issue = job.get("issue")
         try:
             accounts = self.gcfg.get("accounts") or {}
             body = status_body(job, self.job_dir(job["id"]), accounts)
-            me = self.operator()
-            # By id, never "edit my last comment": the runner posts as the owner,
-            # so his last comment may be his own words.
-            listed = self.gh(
-                "api",
-                "--paginate",
-                f"repos/{{owner}}/{{repo}}/issues/{issue}/comments",
-                "--jq",
-                ".[] | {id, user: .user.login, body}",
-            )
-            ids = [
-                c["id"]
-                for c in map(json.loads, filter(str.strip, listed.splitlines()))
-                if c["user"] == me and (c["body"] or "").startswith(STATUS_MARKER)
-            ]
-            if ids:
-                path = f"repos/{{owner}}/{{repo}}/issues/comments/{ids[0]}"
-                self.gh("api", "-X", "PATCH", path, "-f", f"body={body}")
-            else:
-                path = f"repos/{{owner}}/{{repo}}/issues/{issue}/comments"
-                self.gh("api", "-X", "POST", path, "-f", f"body={body}")
+            self._upsert_comment(issue, STATUS_MARKER, body)
         except Exception as exc:  # the status is a view: it never fails a transition
             print(
                 f"job: warning: status comment on issue #{issue} not updated ({exc}); "
@@ -374,12 +451,66 @@ class JobContext:
                 "needs-human",
             }:
                 ids = criteria_ids(self.job_dir(job["id"]))
+                old = job.get("reviews") if isinstance(job.get("reviews"), dict) else {}
                 job["reviews"] = {
-                    r: parse_review(rd / f"review-{r}.md", ids)
+                    r: self._review_record(
+                        job, r, rd / f"review-{r}.md", ids, old.get(r)
+                    )
                     for r in self.pcfg["reviewers"]
                 }
         job["cost_usd"] = self.cost_usd(job)
         return job
+
+    def _review_record(
+        self, job: dict[str, Any], name: str, path: Path, ids: Any, old: Any
+    ) -> dict[str, Any]:
+        """parse_review, or `skipped` when the reviewer's when_paths match no changed file.
+
+        #32: decided in the review stage only; later the stored record stands
+        (the worktree may be gone). Any git error runs the reviewer.
+        """
+        rec = parse_review(path, ids)
+        globs = self.pcfg["reviewers"][name].get("when_paths")
+        if rec["status"] != "pending" or globs is None:
+            return rec
+        require(
+            isinstance(globs, list)
+            and globs
+            and all(isinstance(g, str) and g for g in globs),
+            f"projects/{self.project}.json reviewers.{name}.when_paths must be a "
+            'non-empty list of globs such as ["docs/**"]; remove it to always run',
+        )
+        if job["stage"] != "review":
+            skipped = isinstance(old, dict) and old.get("status") == "skipped"
+            return old if skipped else rec
+        try:  # -z: names with spaces or non-ASCII characters come unquoted
+            res = self._git_wt(
+                job, "diff", "--name-only", "-z", "--no-renames",
+                f"origin/{self.base}...HEAD", check=False,
+            )  # fmt: skip
+        except (OSError, ValueError):
+            return rec
+        if res.returncode:
+            return rec
+        changed = [p for p in res.stdout.split("\0") if p]
+        if any(fnmatch.fnmatchcase(p, g) for p in changed for g in globs):
+            return rec
+        return {"status": "skipped", "reason": "no changed file matches when_paths"}
+
+    def cmd_advise(self, job: dict[str, Any]) -> None:
+        """Post or edit the PR's one advice comment (#32); a failure only warns."""
+        self.sync(job)
+        try:
+            require(job.get("pr"), f"{job['id']} has no PR yet")
+            body = advice_body(job, list(self.pcfg["reviewers"]))
+            self._upsert_comment(job["pr"], ADVICE_MARKER, body)
+        except Exception as exc:  # the findings stay in the job record
+            print(
+                f"job: warning: advice comment on PR #{job.get('pr')} not posted "
+                f"(...{str(exc)[-300:]}); the findings stay in round-{job['round']}/"
+                "review-<name>.md (check `gh auth status`)",
+                file=sys.stderr,
+            )
 
     # ---- Transitions -------------------------------------------------------
 
@@ -512,18 +643,36 @@ class JobContext:
 
         Walks the project's reviewers, not the stored map, so a reviewer missing
         from it is never taken as done. An unreadable review did not run (O2):
-        it neither passes nor sends the job back.
+        it neither passes nor sends the job back. #32: a reviewer skipped by
+        when_paths counts 0, and so, in advice mode, does an unreadable review
+        (the driver retried it once; the advice comment names it).
         """
         rd = self.round_dir(job)
         revs = list(self.pcfg["reviewers"])
         require(revs, f"projects/{self.project}.json has no reviewers; add one")
-        missing = [r for r in revs if not (rd / f"review-{r}.md").exists()]
+        reviews = job.get("reviews")
+        reviews = reviews if isinstance(reviews, dict) else {}
+        status = {
+            r: reviews[r].get("status") if isinstance(reviews.get(r), dict) else None
+            for r in revs
+        }
+        missing = [
+            r
+            for r in revs
+            if status[r] != "skipped" and not (rd / f"review-{r}.md").exists()
+        ]
         require(
             not missing, f"round {job['round']} missing reviews: {', '.join(missing)}"
         )
-        reviews = job.get("reviews")
-        reviews = reviews if isinstance(reviews, dict) else {}
+        advice = self.pcfg["review_mode"] == "advice"
+        zero = {
+            r
+            for r in revs
+            if status[r] == "skipped" or (advice and status[r] == "unreadable")
+        }
         for r in revs:
+            if r in zero:
+                continue
             rec = reviews.get(r)
             done = isinstance(rec, dict) and rec.get("status") == "done"
             why = rec.get("reason") if isinstance(rec, dict) else None
@@ -537,7 +686,7 @@ class JobContext:
                 )
                 + f"; `fabrikmsta run --project {self.project}` runs that reviewer",
             )
-        return {r: reviews[r]["blocking"] for r in revs}
+        return {r: 0 if r in zero else reviews[r]["blocking"] for r in revs}
 
     def _checks_dir(self) -> str:
         checks_dir = (self.pcfg.get("checks_dir") or DEFAULT_CHECKS_DIR).strip("/")
@@ -878,23 +1027,37 @@ class JobContext:
             counts = self._check_reviews_done(job)
             # Counts and reviewer names only: decision.md is posted on the PR.
             blocking = ", ".join(f"{r} ({n})" for r, n in counts.items() if n)
+            # #32: in advice mode findings are posted (`job advise`) and never block.
+            advice = self.pcfg["review_mode"] == "advice"
             if stage in {"ready", "merging"}:
-                require(not blocking, f"blocking review findings: {blocking}")
+                require(advice or not blocking, f"blocking review findings: {blocking}")
                 end = end_in_force(job, self.pcfg)
                 require(
                     stage == "ready" or end == "merge",
                     f"{job['id']} ends at {end}, not merge; advance to `ready` instead",
                 )
                 # No approver (#25): the runner writes why the job reached its end.
+                found = (
+                    f"advice mode, blocking findings did not send it back: {blocking}"
+                    if blocking
+                    else "no blocking review findings"
+                )
+                tally = [
+                    f"{r}: {rec['notes']} notes"
+                    if rec.get("status") == "done"
+                    else f"{r}: {rec.get('status')}"
+                    for r, rec in ((r, job["reviews"][r]) for r in counts)
+                ]
                 (d / "decision.md").write_text(
                     f"READY\n\n## Summary\n- Round {job['round']}: gate PASS, "
-                    "no blocking review findings ("
-                    + ", ".join(
-                        f"{r}: {job['reviews'][r]['notes']} notes" for r in counts
-                    )
-                    + ").\n"
+                    f"{found} ({', '.join(tally)}).\n"
                 )
             else:
+                require(
+                    not advice,
+                    f"review_mode is advice in projects/{self.project}.json: findings "
+                    "never send a job back; advance to ready",
+                )
                 require(blocking, "no review has a blocking finding")
                 last = job["round"] >= job["round_limit"]
                 require(
@@ -1339,6 +1502,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("merge")
     add_proj(sp)
     sp.add_argument("job")
+    sp = sub.add_parser("advise", help="post or edit the PR's advice comment (#32)")
+    add_proj(sp)
+    sp.add_argument("job")
     sp = sub.add_parser("feedback")
     add_proj(sp)
     sp.add_argument("job")
@@ -1381,6 +1547,8 @@ def main(argv: list[str] | None = None) -> None:
             )
             ctx.save(ctx.sync(job))
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
+        elif args.cmd == "advise":
+            ctx.cmd_advise(ctx.resolve(args.job))
         elif args.cmd == "record-checks":
             ctx.cmd_record_checks(ctx.resolve(args.job))
         elif args.cmd == "merge":

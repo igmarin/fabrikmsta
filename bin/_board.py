@@ -283,7 +283,8 @@ def review_summary(rec: Any) -> str:
         b, n = rec.get("blocking"), rec.get("notes")
         return f"{b} blocking, {n} notes" if type(b) is int and type(n) is int else "-"
     status = rec.get("status")
-    return status if status in ("pending", "unreadable") else "-"  # a tuple: no hashing
+    # A tuple: no hashing. skipped: when_paths matched no changed file (#32).
+    return status if status in ("pending", "unreadable", "skipped") else "-"
 
 
 def _review_status(
@@ -291,10 +292,18 @@ def _review_status(
 ) -> dict[str, str]:
     ids = criteria_ids(job_dir)
     rd = job_dir / f"round-{job.get('round')}"
-    return {
-        r: review_summary(parse_review(rd / f"review-{r}.md", ids))
-        for r in (reviewers if isinstance(reviewers, dict) else {})
-    }
+    stored = job.get("reviews") if isinstance(job.get("reviews"), dict) else {}
+    out = {}
+    for r in reviewers if isinstance(reviewers, dict) else {}:
+        rec = parse_review(rd / f"review-{r}.md", ids)
+        # A skipped reviewer has no file; only bin/job's record knows it was skipped.
+        skipped = (
+            isinstance(stored.get(r), dict) and stored[r].get("status") == "skipped"
+        )
+        out[r] = (
+            "skipped" if rec["status"] == "pending" and skipped else review_summary(rec)
+        )
+    return out
 
 
 def _last_account(job: dict[str, Any]) -> str | None:

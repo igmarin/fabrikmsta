@@ -695,6 +695,8 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertNotIn("{{", prompt)
 
     def test_ac4_a_blocking_finding_sends_the_job_to_round_2(self) -> None:
+        # #32 AC-2: blocking mode keeps #30's rule (the template is advice).
+        self._set_project(review_mode="blocking")
         blocking = {"class": "criterion", "ac": "AC-1", "steps": None, "text": "no"}
         self._queue_reviews([blocking], [])
         job = self._run_one(71, "Blocking once")
@@ -713,6 +715,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(self._review_runs(job), ["ok", "ok"])
 
     def test_a_review_unreadable_twice_stops_for_the_owner_never_passes(self) -> None:
+        self._set_project(review_mode="blocking")  # #32: advice mode goes on
         bad = "VERDICT: PASS\n"  # the old format is not a findings block
         self._queue_reviews(bad, "```json\n[1]\n```\n", [])
         self.fx.set_issue(73, title="Stop review")
@@ -733,6 +736,146 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         job = json.loads((job_dir / "job.json").read_text())
         self.assertEqual((job["stage"], job["round"]), ("ready", 1))
         self.assertEqual(self._review_runs(job), ["ok", "ok", "ok"])
+
+    # ---- review as advice (#32) --------------------------------------------
+
+    def _fresh(self) -> None:
+        self.fx.cleanup()
+        self.setUp()
+
+    def _advice_posts(self) -> list[str]:
+        return [
+            c[c.index("-f") + 1]
+            for c in self._gh_calls()
+            if c[:3] == ["api", "-X", "POST"]
+            and c[3] == "repos/{owner}/{repo}/issues/42/comments"
+        ]
+
+    def _records_file(self, name: str) -> str:
+        return git(self.fx.hub / "state" / "demo", "show", f"HEAD:{name}")
+
+    def test_ac1_advice_mode_posts_a_blocking_finding_and_reaches_the_end(self) -> None:
+        blocking = {
+            "class": "criterion",
+            "ac": "AC-1",
+            "steps": None,
+            "text": "AC-1 not met @someone",
+        }
+        self._queue_reviews([blocking])
+        job = self._run_one(80, "Advice end")
+        self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+        self.assertEqual(job["reviews"]["code"]["blocking"], 1)
+        self.assertEqual(self._review_runs(job), ["ok"])
+        (post,) = self._advice_posts()
+        self.assertTrue(post.startswith("body=<!-- fabrikmsta:advice -->"))
+        self.assertIn("AC-1 not met @\u200bsomeone", post)
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(log[0], f"{job['id']} review r1 -> ready")
+        self.assertNotIn(f"{job['id']} review r1 -> build", log)
+
+    def test_ac3_a_note_only_review_never_blocks_in_either_mode(self) -> None:
+        for mode in ("advice", "blocking"):
+            with self.subTest(mode=mode):
+                self._fresh()
+                self._set_project(review_mode=mode)
+                note = {"class": "note", "ac": None, "steps": None, "text": "nit"}
+                self._queue_reviews([note])
+                job = self._run_one(81, "Notes only")
+                self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+                self.assertEqual(self._review_runs(job), ["ok"])
+                # Only advice mode posts the findings; blocking mode keeps counts only.
+                self.assertEqual(len(self._advice_posts()), mode == "advice")
+
+    def test_advice_mode_names_a_review_unreadable_twice_and_goes_on(self) -> None:
+        self._queue_reviews("VERDICT: PASS\n", "```json\n[1]\n```\n")
+        job = self._run_one(82, "Unreadable advice")
+        self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+        self.assertEqual(self._review_runs(job), ["ok", "ok"])  # one retry, as #30
+        (post,) = self._advice_posts()
+        self.assertIn("code: did not produce readable findings", post)
+
+    def _when_paths_project(self, extra: str) -> None:
+        self._set_project(
+            reviewers={
+                "code": {"account": "claude-a", "model": "haiku"},
+                "ux": {
+                    "account": "claude-a",
+                    "model": "haiku",
+                    "when_paths": ["docs/**"],
+                },
+            }
+        )
+        (self.fx.tmp / "builder-extra.py").write_text(
+            f"(wt / {extra!r}).parent.mkdir(exist_ok=True)\n"
+            f"(wt / {extra!r}).write_text('x\\n')\n"
+            f"subprocess.run(['git', '-C', str(wt), 'add', {extra!r}], check=True)\n"
+        )
+
+    def _ux_calls(self) -> int:
+        return sum("**UX reviewer**" in c["first"] for c in self._calls())
+
+    def test_ac4_when_paths_runs_a_reviewer_only_for_matching_paths(self) -> None:
+        for mode in ("advice", "blocking"):
+            for path, runs in (("src/x.py", False), ("docs/a.md", True)):
+                with self.subTest(mode=mode, path=path):
+                    self._fresh()
+                    self._set_project(review_mode=mode)
+                    self._when_paths_project(path)
+                    job = self._run_one(83, "When paths")
+                    self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+                    self.assertEqual(self._ux_calls(), int(runs))
+                    status = job["reviews"]["ux"]["status"]
+                    self.assertEqual(status, "done" if runs else "skipped")
+                    roles = [a["role"] for a in job["attempts"]]
+                    self.assertEqual("review-ux" in roles, runs)
+
+    def test_ac5_the_advice_count_is_a_set_of_prs_in_the_records_repo(self) -> None:
+        # The records secret scan runs on every commit and must pass with the file.
+        gcfg_path = self.fx.hub / "config.json"
+        gcfg = json.loads(gcfg_path.read_text())
+        gcfg["accounts"]["claude-a"]["secrets"] = ["FAKE_REVIEW_SECRET"]
+        gcfg_path.write_text(json.dumps(gcfg, indent=2))
+        self.fx.env["FAKE_REVIEW_SECRET"] = "s3cr3t-value-for-scan"
+        state = self.fx.hub / "state" / "demo"
+        job = self._run_one(84, "First advice")
+        self.assertEqual(
+            json.loads(self._records_file("review_stats.json")), {"advice_prs": [42]}
+        )
+        # A second round of the same PR (owner feedback) does not count it again.
+        res = self.fx.run_bin(
+            "job", "feedback", "--project", "demo", job["id"], stdin_text="More.\n"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual((self._job_by_id(job["id"])["round"]), 2)
+        self.assertEqual(
+            json.loads(self._records_file("review_stats.json")), {"advice_prs": [42]}
+        )
+        self.fx.set_issue(85, title="Second advice")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        stats = json.loads(self._records_file("review_stats.json"))
+        self.assertEqual(len(stats["advice_prs"]), 2)
+        self.assertEqual(stats, {"advice_prs": [42, 43]})
+        self.assertEqual(git(state, "status", "--porcelain"), "")
+        self.assertNotIn(
+            "s3cr3t-value-for-scan", (state / "review_stats.json").read_text()
+        )
+
+    def test_blocking_mode_counts_no_advice_pr(self) -> None:
+        self._set_project(review_mode="blocking")
+        self._run_one(86, "Blocking count")
+        self.assertFalse((self.fx.hub / "state/demo/review_stats.json").exists())
+        self.assertEqual(self._advice_posts(), [])
+
+    def test_a_failed_advice_post_warns_and_the_job_still_ends(self) -> None:
+        self.fx.set_gh("fail_api", True)
+        job = self._run_one(87, "Post fails")
+        self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+        self.assertEqual(
+            json.loads(self._records_file("review_stats.json")), {"advice_prs": [42]}
+        )
 
     def test_project_review_stop_waits_for_approval(self) -> None:
         # AC-2, first half: the job stops after review, before it reaches its end.

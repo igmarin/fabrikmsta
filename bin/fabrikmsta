@@ -417,8 +417,37 @@ def _record_attempt(
 
 
 def _review_done(rec: Any) -> bool:
-    """A reviewer's findings were read (bin/job sync); a str is a record from before #30."""
-    return isinstance(rec, dict) and rec.get("status") == "done"
+    """A reviewer's findings were read, or when_paths skipped it (bin/job sync, #32);
+    a str is a record from before #30."""
+    return isinstance(rec, dict) and rec.get("status") in ("done", "skipped")
+
+
+def _count_advice(hub: Path, project: str, pr: int) -> None:
+    """Add `pr` to the project's PRs reviewed in advice mode (#32, decision 1).
+
+    A set, not a counter, so a second round or a resume never counts a PR twice.
+    The records commit at the stage end carries the file.
+    """
+    path = project_state_dir(hub, project) / "review_stats.json"
+    with _records_lock(hub, project):
+        try:
+            stats = load_json(path) if path.exists() else {}
+            prs = set(stats.get("advice_prs", []))
+            if pr in prs:
+                return
+            stats["advice_prs"] = sorted(prs | {pr})
+        except (FabrikmstaError, AttributeError, TypeError) as exc:
+            # Never overwrite it: the count is the owner's evidence for blocking mode.
+            print(
+                f"[{project}] advice count not updated: {path} is malformed ({exc}); "
+                'fix it to {"advice_prs": [<PR numbers>]}',
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        tmp = path.with_name(path.name + ".tmp")  # *.tmp never enters the records
+        tmp.write_text(json.dumps(stats, indent=2) + "\n")
+        tmp.replace(path)
 
 
 def _role_spec(
@@ -1011,9 +1040,12 @@ def drive_job(
             elif stage == "review":
                 rd = job_dir / f"round-{job['round']}"
                 reviewers: dict[str, dict[str, Any]] = pcfg["reviewers"]
+                advice = pcfg["review_mode"] == "advice"
                 # Owner decision O2: a review with no readable findings did not run.
                 # Each run's reviewers that are not done run again once, then the
                 # job stops for the owner; such a review never counts as a pass.
+                # In advice mode (#32, decision 2) the job goes on and the advice
+                # comment names it.
                 for runs in range(3):
                     _py_bin(hub, "job", "sync", "--project", project, job_id)
                     synced = load_json(job_dir / "job.json")
@@ -1022,7 +1054,7 @@ def drive_job(
                         for r, spec in reviewers.items()
                         if not _review_done(synced["reviews"].get(r))
                     }
-                    if not pending:
+                    if not pending or (runs == 2 and advice):
                         break
                     if runs == 2:
                         raise Paused(
@@ -1053,8 +1085,24 @@ def drive_job(
                         }
                         for fut in concurrent.futures.as_completed(futs):
                             fut.result()
-                blocking = [r for r in reviewers if synced["reviews"][r]["blocking"]]
-                if not blocking:  # on to the job's end; no approver (#25)
+                blocking = [
+                    r for r in reviewers if synced["reviews"][r].get("blocking")
+                ]
+                if advice:
+                    # #32: findings go on the PR, never back to build. A failed
+                    # post only warns (decision 5): the findings stay in the record.
+                    res = _py_bin(
+                        hub, "job", "advise", "--project", project, job_id,
+                        check=False,
+                    )  # fmt: skip
+                    if res.returncode or res.stderr.strip():
+                        print(
+                            res.stderr.strip() or f"job advise exited {res.returncode}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    _count_advice(hub, project, synced["pr"])
+                if advice or not blocking:  # on to the job's end; no approver (#25)
                     end = "merging" if end_in_force(job, pcfg) == "merge" else "ready"
                     _py_bin(hub, "job", "advance", "--project", project, job_id, end)
                 else:
