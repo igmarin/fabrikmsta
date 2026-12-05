@@ -34,6 +34,7 @@ from _common import (
     utc_now,
     worktree_path,
 )
+from _criteria import parse_ticket
 
 MARKER = "<!-- fabrikmsta -->"
 # Its own marker: `replied_since_question` keys on MARKER and must not see it.
@@ -41,7 +42,7 @@ STATUS_MARKER = "<!-- fabrikmsta:status -->"
 
 TRANSITIONS: dict[str, set[str]] = {
     "intake": {"needs-info", "rejected", "spec"},
-    "needs-info": {"intake", "rejected"},
+    "needs-info": {"build", "rejected"},
     "spec": {"build"},
     "build": {"gate", "needs-human", "paused"},
     "gate": {"review", "build", "needs-human", "paused"},
@@ -388,6 +389,55 @@ class JobContext:
             f"ESCALATE\n\n## Why\n{why}\n"
         )
 
+    def _criteria(self, job: dict[str, Any], issue: dict[str, Any]) -> None:
+        """Write criteria.json from the issue body, or raise naming what is missing."""
+        sections = self.pcfg.get("ticket_sections") or {}
+        require(
+            isinstance(sections, dict),
+            f"projects/{self.project}.json ticket_sections must be an object such as "
+            '{"criteria": "Acceptance criteria", "steps": "Steps to verify"}',
+        )
+        criteria = parse_ticket(issue.get("body"), sections)
+        (self.job_dir(job["id"]) / "criteria.json").write_text(
+            json.dumps(criteria, indent=2, ensure_ascii=False) + "\n"
+        )
+
+    def _needs_info(self, job: dict[str, Any], why: str) -> None:
+        """Wait for the owner to edit the ticket; the next run parses it again."""
+        (self.job_dir(job["id"]) / "needs-info.md").write_text(
+            f"# Needs info\n\n{why}\n"
+        )
+        self.comment(
+            "issue",
+            job["issue"],
+            f"### fabrikmsta: needs info\n\n{why}\n\n"
+            "Edit the issue body; the next `fabrikmsta run` reads it again.",
+        )
+        self.label("issue", job["issue"], add=self.labels["needs_info"])
+        job["stage"], job["ended"] = "needs-info", utc_now()
+
+    def _start(self, job: dict[str, Any]) -> None:
+        """Create the job's worktree from origin/<base> and enter round 1 of build."""
+        run_cmd(["git", "fetch", "origin", self.base], cwd=self.repo)
+        wt = Path(job["worktree"])
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        run_cmd(
+            [
+                "git",
+                "worktree",
+                "add",
+                "-b",
+                job["branch"],
+                str(wt),
+                f"origin/{self.base}",
+            ],
+            cwd=self.repo,
+        )
+        # save_wip needs a commit to reset to even in round 1's build.
+        job["stage_commit"] = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
+        job["stage"] = "build"
+        self._next_round(job)
+
     def _next_round(self, job: dict[str, Any]) -> None:
         job["round"] += 1
         self.round_dir(job).mkdir(parents=True, exist_ok=True)
@@ -520,12 +570,15 @@ class JobContext:
                     job, "rev-parse", "HEAD"
                 ).stdout.strip()
 
-        elif old == "needs-info":
+        elif old == "needs-info":  # -> build: the owner edited the ticket
             self.require_slot(job["id"])
-            k = len(list(d.glob("intake-*.md"))) + 1
-            (d / "intake.md").rename(d / f"intake-{k}.md")
-            job["intake"] = None
-            self.write_issue_md(job)
+            try:
+                self._criteria(job, self.write_issue_md(job))
+            except FabrikmstaError as exc:
+                raise FabrikmstaError(
+                    f"issue #{job['issue']} still has no usable criteria: {exc}"
+                ) from exc
+            self._start(job)
             self.label("issue", job["issue"], remove=self.labels["needs_info"])
 
         elif old == "spec":
@@ -778,8 +831,14 @@ class JobContext:
             "started": utc_now(),
             "ended": None,
         }
-        self.write_issue_md(job)
+        try:
+            self._criteria(job, self.write_issue_md(job))
+        except FabrikmstaError as exc:
+            self._needs_info(job, str(exc))
+        else:
+            self._start(job)
         self.save(job)
+        self.post_status(job)
         print(job_id)
 
     def cmd_queue(self) -> None:
@@ -807,14 +866,20 @@ class JobContext:
             if not j:
                 new_rows.append(("new", n, "-", "-", issue["title"]))
             elif j["stage"] == "needs-info":
-                if self.replied_since_question(self.fetch_issue(n)):
+                # The owner answers by editing the ticket: parse it again.
+                issue = self.fetch_issue(n)
+                try:
+                    parse_ticket(issue.get("body"), self.pcfg.get("ticket_sections"))
                     replied_rows.append(
-                        ("resume", n, j["id"], j["stage"], "author replied")
+                        ("resume", n, j["id"], j["stage"], "ticket has criteria")
                     )
-                else:
-                    other_rows.append(
-                        ("wait", n, j["id"], j["stage"], "waiting for author")
+                except (FabrikmstaError, TypeError):
+                    note = (
+                        "author replied; the criteria must go in the issue body"
+                        if self.replied_since_question(issue)
+                        else "waiting for author"
                     )
+                    other_rows.append(("wait", n, j["id"], j["stage"], note))
             elif j["stage"] == "paused":
                 verb = (
                     "approve"

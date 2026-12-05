@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import REAL_HUB, HubFixture
+from tests.helpers import ISSUE_BODY, REAL_HUB, HubFixture
 
 # The records repo is new, so no repo config gives it an identity; CI has no global one.
 GIT_ID = {
@@ -164,6 +164,32 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
                 ("review-code", "ok"),
                 ("approve", "ok"),
             ],
+        )
+
+    def test_ticket_without_criteria_waits_until_its_body_is_edited(self) -> None:
+        # AC-2: needs-info at create with a comment naming the section; an edit moves it on.
+        self.fx.set_issue(26, title="Needs criteria", body="Please build it.\n")
+        jid = "001-needs-criteria"
+        for args in ([], [], ["--issue", "26"]):
+            res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo", *args)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(self._job_by_id(jid)["stage"], "needs-info")
+        self.assertIn("still waits for info", res.stdout)
+        self.assertEqual(
+            self._calls(), []
+        )  # no model call for a ticket without criteria
+        comments = [c for c in self._gh_calls() if c[:3] == ["issue", "comment", "26"]]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("Acceptance criteria", comments[0][-1])
+
+        self.fx.set_issue(26, title="Needs criteria", body=ISSUE_BODY)
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job_by_id(jid)["stage"], "ready")
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertEqual(
+            log[-2:],
+            [f"{jid} needs-info r0 -> build", f"{jid} create r0 -> needs-info"],
         )
 
     # ---- stops and ends (#18) ---------------------------------------------

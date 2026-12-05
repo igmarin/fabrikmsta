@@ -477,6 +477,114 @@ class TestJobSpine(unittest.TestCase):
         self.assertEqual(len(self._job(job_id)["attempts"]), 1)
 
 
+# Items with quotes, backticks, an own ID and template braces: none may change.
+ITEMS = [
+    '`GET /health` returns "ok" — status 200',
+    '**AC-2** The `--json` flag prints {"a": 1}',
+    "{{ROUND}} and {{JOB_DIR}} stay literal",
+]
+CRITERIA_BODY = (
+    "Context.\n\n## Acceptance criteria\n\n"
+    + "".join(f"- {item}\n" for item in ITEMS)
+    + "\n## Steps to verify\n\n1. `curl -s localhost/health` (AC-1)\n2. Run the tests.\n"
+)
+NO_CRITERIA = "Please build it.\n\n## Notes\n\n- no criteria here\n"
+
+
+class TestCriteriaAtCreate(unittest.TestCase):
+    """#25: the job starts from criteria.json; a ticket without them waits at needs-info."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo", concurrency=1)
+
+    def _create(self, num: int, body: str) -> tuple[str, Path]:
+        self.fx.set_issue(num, title="Criteria job", body=body)
+        res = self.fx.run_bin("job", "create", "--project", "demo", str(num))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job_id = res.stdout.strip()
+        return job_id, self.fx.hub / "state" / "demo" / "jobs" / job_id
+
+    def _job(self, job_dir: Path) -> dict:
+        return json.loads((job_dir / "job.json").read_text())
+
+    def test_criteria_json_holds_the_ticket_items_unchanged(self) -> None:
+        # AC-1
+        _, job_dir = self._create(3, CRITERIA_BODY)
+        criteria = json.loads((job_dir / "criteria.json").read_text())
+        self.assertEqual([c["id"] for c in criteria], ["AC-1", "AC-2", "AC-3"])
+        self.assertEqual([c["text"] for c in criteria], ITEMS)
+        self.assertEqual(
+            criteria[0]["steps"],
+            ["`curl -s localhost/health` (AC-1)", "Run the tests."],
+        )
+        job = self._job(job_dir)
+        self.assertEqual((job["stage"], job["round"]), ("build", 1))
+        self.assertTrue(Path(job["worktree"]).is_dir())  # made when create has criteria
+        head = subprocess.run(
+            ["git", "-C", job["worktree"], "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(job["stage_commit"], head)  # save_wip can reset in round 1
+
+    def _comments(self) -> list[str]:
+        calls = [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
+        return [
+            c[c.index("--body") + 1] for c in calls if c[:2] == ["issue", "comment"]
+        ]
+
+    def test_no_criteria_section_waits_at_needs_info_and_is_read_again(self) -> None:
+        # AC-2, the bin/job half; the loop test drives it with `fabrikmsta run`.
+        job_id, job_dir = self._create(4, NO_CRITERIA)
+        job = self._job(job_dir)
+        self.assertEqual((job["stage"], job["round"]), ("needs-info", 0))
+        self.assertFalse(Path(job["worktree"]).exists())
+        self.assertFalse((job_dir / "criteria.json").exists())
+        (comment,) = self._comments()
+        self.assertIn("Acceptance criteria", comment)
+        calls = [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
+        self.assertIn(
+            ["issue", "edit", "4", "--add-label", "a-chambear:needs-info"], calls
+        )
+        q = self.fx.run_bin("job", "queue", "--project", "demo").stdout
+        self.assertIn(f"wait\t4\t{job_id}\tneeds-info\twaiting for author", q)
+        refused = self.fx.run_bin(
+            "job", "advance", "--project", "demo", job_id, "build"
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("issue #4 still has no usable criteria", refused.stderr)
+        self.assertIn("Acceptance criteria", refused.stderr)
+
+        self.fx.set_issue(4, title="Criteria job", body=CRITERIA_BODY)  # owner edits it
+        q = self.fx.run_bin("job", "queue", "--project", "demo").stdout
+        self.assertIn(f"resume\t4\t{job_id}\tneeds-info\tticket has criteria", q)
+        res = self.fx.run_bin("job", "advance", "--project", "demo", job_id, "build")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job = self._job(job_dir)
+        self.assertEqual((job["stage"], job["round"]), ("build", 1))
+        self.assertTrue(Path(job["worktree"]).is_dir())
+        criteria = json.loads((job_dir / "criteria.json").read_text())
+        self.assertEqual([c["text"] for c in criteria], ITEMS)
+        self.assertIn(
+            ["issue", "edit", "4", "--remove-label", "a-chambear:needs-info"],
+            [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()],
+        )
+
+    def test_project_ticket_sections_name_the_headings(self) -> None:
+        cfg_path = self.fx.hub / "projects" / "demo.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["ticket_sections"] = {"criteria": "Done when"}
+        cfg_path.write_text(json.dumps(cfg))
+        _, job_dir = self._create(5, CRITERIA_BODY)
+        self.assertEqual(self._job(job_dir)["stage"], "needs-info")
+        self.assertIn("'Done when'", self._comments()[0])
+        _, job_dir = self._create(6, "## Done when\n\n- it works\n")
+        self.assertEqual(self._job(job_dir)["stage"], "build")
+
+
 class TestStatusComment(unittest.TestCase):
     """One status comment per issue, edited in place (#21)."""
 

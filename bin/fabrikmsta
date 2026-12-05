@@ -591,6 +591,20 @@ def drive_job(
         job_dir = jobs_dir(hub, project) / job_id
         job = load_json(job_dir / "job.json")
         stage = job["stage"]
+        if stage == "needs-info":
+            # The owner answers by editing the ticket; bin/job parses it again.
+            res = _py_bin(
+                hub, "job", "advance", "--project", project, job_id, "build",
+                check=False,
+            )  # fmt: skip
+            if res.returncode == 0:
+                _commit_stage(hub, project, job_id, f"{job_id} needs-info r0 -> build")
+                continue
+            print(
+                f"[{project}/{job_id}] still waits for info: "
+                f"{res.stderr.strip().removeprefix('job: ')}",
+                flush=True,
+            )
         if stage in TERMINAL_OR_WAIT:
             reason = job.get("stop_reason") or ""
             if reason.startswith("approval: "):
@@ -623,10 +637,6 @@ def drive_job(
         )
         keep_running = False
         try:
-            if stage == "needs-info":
-                _py_bin(hub, "job", "advance", "--project", project, job_id, "intake")
-                continue
-
             if stage == "intake":
                 out = job_dir / "intake.md"
                 _run_role(
@@ -902,6 +912,16 @@ def _cap_line(hub: Path, project: str, cap: int) -> str | None:
     )
 
 
+def _create(hub: Path, project: str, issue: int | str) -> str:
+    """Create a job for `issue` and commit its record (it may wait at needs-info)."""
+    job_id = _py_bin(
+        hub, "job", "create", "--project", project, str(issue)
+    ).stdout.strip()
+    stage = load_json(jobs_dir(hub, project) / job_id / "job.json")["stage"]
+    _commit_stage(hub, project, job_id, f"{job_id} create r0 -> {stage}")
+    return job_id
+
+
 def cmd_run(hub: Path, project: str, issue: int | None) -> int:
     pcfg = load_project_config(hub, project)
     concurrency = int(pcfg["concurrency"])
@@ -922,12 +942,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
         if line:
             print(line, flush=True)
             return 1
-        job_id = (
-            existing_id
-            or _py_bin(
-                hub, "job", "create", "--project", project, str(issue)
-            ).stdout.strip()
-        )
+        job_id = existing_id or _create(hub, project, issue)
         if job_id in held:
             print(f"{project}/{job_id}: left alone, see above", file=sys.stderr)
             return 1
@@ -968,9 +983,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
                             print(line, flush=True)
                         capped = True
                         continue
-                    new_id = _py_bin(
-                        hub, "job", "create", "--project", project, num
-                    ).stdout.strip()
+                    new_id = _create(hub, project, num)
                     touched.append(new_id)
                     active[pool.submit(drive_job, hub, project, new_id)] = new_id
             if not active:
