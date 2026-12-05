@@ -260,7 +260,14 @@ class TestBoard(unittest.TestCase):
             "code": {"account": "codex-a", "model": "m"},
             "security": {"account": "claude-a", "model": "opus"},
         }
-        d = self._job(stage="review", agents={"reviewers": reviewers})
+        # job.json holds the findings' text as `job sync` stores it.
+        note = {"class": "note", "ac": None, "steps": None, "text": "<script>x"}
+        stored = {"status": "done", "blocking": 0, "notes": 1, "findings": [note]}
+        d = self._job(
+            stage="review",
+            agents={"reviewers": reviewers},
+            reviews={"code": stored},
+        )
         (d / "round-1").mkdir()
         (d / "criteria.json").write_text(json.dumps([{"id": "AC-1", "text": "x"}]))
         _write_review(
