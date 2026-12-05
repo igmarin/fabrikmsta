@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import unittest
 from unittest import mock
@@ -507,6 +508,43 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
             ("codex-a", "gpt-6.1-terra", "medium"),
         )
         self.assertEqual(cfg["roles"]["verifier"]["model"], "opus")  # reviewer-cross
+
+    def test_verifier_on_the_builders_provider_is_refused_naming_both_roles(
+        self,
+    ) -> None:
+        # #28 AC-5: the template's verifier is claude; put the builder on claude too.
+        self._edit(
+            self.path, lambda c: c["roles"].update(build={"profile": "orchestrator"})
+        )
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        msg = str(cm.exception)
+        self.assertIn("roles.verifier", msg)
+        self.assertIn("roles.build", msg)
+        self.assertIn("provider claude", msg)
+
+    def test_a_build_fallback_on_the_verifiers_provider_is_refused(self) -> None:
+        self._edit(
+            self.path,
+            lambda c: c["roles"]["build"].update(fallback=["reviewer-security"]),
+        )
+        with self.assertRaises(FabrikmstaError) as cm:
+            self._load()
+        self.assertIn("roles.build", str(cm.exception))
+
+    def test_real_project_files_keep_the_verifier_off_the_builders_provider(
+        self,
+    ) -> None:
+        # #28: both registered projects load with the provider rule in force.
+        for name in ("fabrikmsta", "rs-nightshift"):
+            shutil.copy(
+                REAL_HUB / "projects" / f"{name}.json",
+                self.fx.hub / "projects" / f"{name}.json",
+            )
+            with self.subTest(project=name):
+                cfg = self._load(name)
+                self.assertEqual(cfg["roles"]["verifier"]["account"], "claude-a")
+                self.assertEqual(cfg["roles"]["build"]["account"], "codex-a")
 
     def test_two_projects_follow_one_profile_edit(self) -> None:
         # AC-2 through the loader, neither project file edited.

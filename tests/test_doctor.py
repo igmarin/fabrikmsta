@@ -419,7 +419,7 @@ class TestDoctorEffort(DoctorHubCase):
     def test_typo_in_a_fallback_and_reviewer_entry_fails(self) -> None:  # AC-5
         def typos(p) -> None:
             p["roles"]["verifier"]["fallback"] = [
-                {"profile": "builder", "effort": "hgih"}
+                {"profile": "reviewer-security", "effort": "hgih"}
             ]
             p["reviewers"] = {"code": {"profile": "builder", "effort": 3}}
 
