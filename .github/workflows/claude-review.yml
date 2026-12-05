@@ -1,0 +1,75 @@
+# Claude pull request review (Sonnet 5.5, medium effort).
+#
+# Reads the PR diff against the linked issue's acceptance criteria and
+# AGENTS.md, and posts one comment. Read-only: it cannot edit files, push,
+# or run the project's tests (CI does that).
+#
+# This runs beside the ocr/Cline review (ocr-review.yml). The builders are
+# Claude too, so this review is NOT cross-provider: treat the Cline review as
+# the independent one when it works.
+#
+# Secret: CLAUDE_TOKEN, a Claude Code OAuth token (`claude setup-token`).
+# The action is pinned to a commit because that step receives the token.
+
+name: Claude PR Review
+
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Only the owner's own PRs: a fork PR gets no secrets anyway, and this keeps
+    # the token from being spent on PRs nobody asked for.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Claude review
+        # anthropics/claude-code-action, the commit the v1 tag points to.
+        uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN }}
+          # Given, so the action uses it and does not ask for an OIDC token.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          claude_args: >-
+            --model claude-sonnet-5-5
+            --effort medium
+            --allowedTools "Read,Grep,Glob,Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh issue view:*),Bash(gh pr comment:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+          prompt: |
+            Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}.
+
+            1. Read AGENTS.md. Its hard rules and definition of done are the standard.
+            2. Find the linked issue ("Closes #N" in the PR body) with `gh issue view N --comments`.
+               Its acceptance criteria (AC-1, AC-2, ...) and the owner's comments are the specification.
+            3. Read the diff (`gh pr diff`) and the changed files in full.
+            4. For each acceptance criterion, say whether the diff meets it and point to the
+               file and line or the test that proves it. A criterion without a test that can fail
+               is a finding.
+            5. Look for what the author did not think of: bad input, a missing file, a crash
+               that exits with the wrong status, a secret printed or written, a check that
+               can be bypassed, a test that cannot fail, a change outside the issue's scope.
+
+            You cannot run code. Say so for anything you could not check, instead of guessing.
+
+            Post ONE comment with `gh pr comment ${{ github.event.pull_request.number }} --body-file -`
+            (write the body on stdin). Format:
+            - First line: "Blocking: N, Notes: M".
+            - Blocking = a failed criterion, a regression, a security problem, or a way to reproduce
+              a wrong result. Give the file, line, and the steps or input that show it.
+            - Notes = everything else, short.
+            - End with "Not checked:" and what you could not verify.
+            Do not praise. Do not repeat the diff. If there is nothing to report, say
+            "Blocking: 0, Notes: 0" and list what you checked.
