@@ -44,6 +44,8 @@ jobs:
           anthropic_api_key: ${{ secrets.CLAUDE_TOKEN }}
           # Given, so the action uses it and does not ask for an OIDC token.
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          # TEMPORARY: show the real error. Remove after the first green run.
+          show_full_output: true
           claude_args: >-
             --model claude-sonnet-5-5
             --effort medium
