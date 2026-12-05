@@ -416,6 +416,11 @@ def _record_attempt(
     return outcome
 
 
+def _review_done(rec: Any) -> bool:
+    """A reviewer's findings were read (bin/job sync); a str is a record from before #30."""
+    return isinstance(rec, dict) and rec.get("status") == "done"
+
+
 def _role_spec(
     spec: dict[str, Any],
     override: dict[str, Any] | None,
@@ -509,6 +514,30 @@ def _failing_rows(job_dir: Path, rnd: int) -> str:
         except (FabrikmstaError, TypeError, KeyError):
             lines += [f"- Round {n}: `{path}` is unreadable; read it yourself", ""]
     return "\n".join(lines).rstrip() or "- none: no check has failed yet"
+
+
+def _evidence_table(job_dir: Path, rnd: int) -> str:
+    """This round's evidence rows (bin/verify) for the reviewers; never raises."""
+    path = job_dir / f"round-{rnd}" / "evidence.json"
+    if not path.exists():
+        return "- none: verify has not run in this round"
+    lines: list[str] = []
+    try:
+        rows = load_json(path)
+        if not isinstance(rows, list):
+            raise TypeError("not a list")
+        for r in rows:
+            observed = str(r["observed"]).strip() or "(no output)"
+            lines += [
+                f"- {r['criterion']}: exit {r['exit_status']} at "
+                f"{str(r['commit'])[:12]}, `{r['command']}`",
+                "",
+                *("    " + ln for ln in observed.splitlines()),
+                "",
+            ]
+    except (FabrikmstaError, TypeError, KeyError):
+        return f"- `{path}` is unreadable; read it yourself"
+    return "\n".join(lines).rstrip() or "- none: evidence.json has no rows"
 
 
 def _checks_env(hub: Path, pcfg: dict[str, Any]) -> dict[str, str]:
@@ -647,6 +676,7 @@ def _stage_vars(
         # Check output and ticket text last, so a `{{...}}` in them stays as written.
         "FAILING_ROWS": _failing_rows(job_dir, job["round"]),
         "CRITERIA": _criteria_text(job_dir),
+        "EVIDENCE": _evidence_table(job_dir, job["round"]),
     }
 
 
@@ -981,12 +1011,27 @@ def drive_job(
             elif stage == "review":
                 rd = job_dir / f"round-{job['round']}"
                 reviewers: dict[str, dict[str, Any]] = pcfg["reviewers"]
-                pending = {
-                    r: spec
-                    for r, spec in reviewers.items()
-                    if not (rd / f"review-{r}.md").exists()
-                }
-                if pending:
+                # Owner decision O2: a review with no readable findings did not run.
+                # Each run's reviewers that are not done run again once, then the
+                # job stops for the owner; such a review never counts as a pass.
+                for runs in range(3):
+                    _py_bin(hub, "job", "sync", "--project", project, job_id)
+                    synced = load_json(job_dir / "job.json")
+                    pending = {
+                        r: spec
+                        for r, spec in reviewers.items()
+                        if not _review_done(synced["reviews"].get(r))
+                    }
+                    if not pending:
+                        break
+                    if runs == 2:
+                        raise Paused(
+                            "error",
+                            f"review-{', review-'.join(pending)} did not run: no "
+                            "readable ```json findings block after a retry; see "
+                            f"{rd}/review-<name>.md, then `fabrikmsta resume "
+                            f"{project}/{job_id}` runs it again",
+                        )
                     with concurrent.futures.ThreadPoolExecutor(
                         max_workers=len(pending)
                     ) as pool:
@@ -1008,10 +1053,8 @@ def drive_job(
                         }
                         for fut in concurrent.futures.as_completed(futs):
                             fut.result()
-                _py_bin(hub, "job", "sync", "--project", project, job_id)
-                synced = load_json(job_dir / "job.json")
-                changes = [r for r, v in synced["reviews"].items() if v == "CHANGES"]
-                if not changes:  # on to the job's end; no approver (#25)
+                blocking = [r for r in reviewers if synced["reviews"][r]["blocking"]]
+                if not blocking:  # on to the job's end; no approver (#25)
                     end = "merging" if end_in_force(job, pcfg) == "merge" else "ready"
                     _py_bin(hub, "job", "advance", "--project", project, job_id, end)
                 else:
