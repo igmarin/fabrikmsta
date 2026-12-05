@@ -38,10 +38,19 @@ def _comment(login: str, body: str, cid: int) -> dict:
     }
 
 
-def _reviews(job_dir: Path, verdict: str) -> None:
-    """Round 1's review files for every reviewer in the template's `reviewers`."""
+# A finding that blocks: a criterion the fixture ticket has (AC-1, AC-2).
+BLOCKING = {"class": "criterion", "ac": "AC-1", "steps": None, "text": "Not met."}
+
+
+def _review_text(findings: list) -> str:
+    return f"## Summary\n- Reviewed.\n\n```json\n{json.dumps(findings)}\n```\n"
+
+
+def _reviews(job_dir: Path, findings: list, rnd: int = 1) -> None:
+    """Round `rnd`'s review files for every reviewer in the template's `reviewers`."""
     for name in ("code", "security"):
-        (job_dir / "round-1" / f"review-{name}.md").write_text(f"VERDICT: {verdict}\n")
+        path = job_dir / f"round-{rnd}" / f"review-{name}.md"
+        path.write_text(_review_text(findings))
 
 
 def _write_plan(job_dir: Path, ids: list[str] | None = None) -> None:
@@ -199,7 +208,7 @@ class TestJobSpine(unittest.TestCase):
         _verify_to_review(self.fx, job_dir)
         self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))  # AC-6
 
-        _reviews(job_dir, "PASS")
+        _reviews(job_dir, [])
         # No approver (#25): review goes to the end. ready-pr refuses merging.
         refused = self.fx.run_bin(
             "job", "advance", "--project", "demo", job_id, "merging"
@@ -216,7 +225,8 @@ class TestJobSpine(unittest.TestCase):
         # The runner, not an approver, writes why the job reached its end.
         self.assertEqual(
             (job_dir / "decision.md").read_text(),
-            "READY\n\n## Summary\n- Round 1: gate PASS, reviews PASS (code, security).\n",
+            "READY\n\n## Summary\n- Round 1: gate PASS, no blocking review "
+            "findings (code: 0 notes, security: 0 notes).\n",
         )
         calls = [json.loads(ln) for ln in self.fx.gh_log.read_text().splitlines()]
         self.assertIn(["pr", "ready", "99"], calls)
@@ -235,10 +245,10 @@ class TestJobSpine(unittest.TestCase):
             run("job", "advance", "--project", "demo", job_id, "verify").returncode, 0
         )
         _verify_to_review(self.fx, job_dir)
-        _reviews(job_dir, "CHANGES")
+        _reviews(job_dir, [BLOCKING])
         res = run("job", "advance", "--project", "demo", job_id, "ready")
         self.assertEqual(res.returncode, 1)
-        self.assertIn("reviews requested CHANGES: code, security", res.stderr)
+        self.assertIn("blocking review findings: code (1), security (1)", res.stderr)
         (job_dir / "round-1" / "review-security.md").unlink()
         res = run("job", "advance", "--project", "demo", job_id, "ready")
         self.assertEqual(res.returncode, 1)
@@ -398,7 +408,7 @@ class TestJobSpine(unittest.TestCase):
             res = run("job", "advance", "--project", "demo", job_id, step)
             self.assertEqual(res.returncode, 0, res.stderr)
         _verify_to_review(self.fx, job_dir)
-        _reviews(job_dir, "CHANGES")
+        _reviews(job_dir, [BLOCKING])
         res = run("job", "advance", "--project", "demo", job_id, "build")
         self.assertEqual(res.returncode, 0, res.stderr)
         job = self._job(job_id)
@@ -436,7 +446,7 @@ class TestJobSpine(unittest.TestCase):
         res = run("job", "approve", "--project", "demo", job_id)
         self.assertEqual(res.returncode, 0, res.stderr)
         _verify_to_review(self.fx, job_dir)
-        _reviews(job_dir, "PASS")
+        _reviews(job_dir, [])
         res = run("job", "advance", "--project", "demo", job_id, "merging")
         self.assertEqual(res.returncode, 1)
         self.assertIn("ends at ready-pr, not merge", res.stderr)
@@ -452,7 +462,7 @@ class TestJobSpine(unittest.TestCase):
                 self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
             if step == "ready":
                 _verify_to_review(self.fx, job_dir)
-                _reviews(job_dir, "PASS")
+                _reviews(job_dir, [])
             res = run("job", "advance", "--project", "demo", job_id, step)
             self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._job(job_id)["stop_reason"], "pr-ready")
@@ -535,6 +545,157 @@ CRITERIA_BODY = (
     + "\n## Steps to verify\n\n1. `curl -s localhost/health` (AC-1)\n2. Run the tests.\n"
 )
 NO_CRITERIA = "Please build it.\n\n## Notes\n\n- no criteria here\n"
+
+
+class TestReviewFindings(unittest.TestCase):
+    """#30: classed findings replace the verdict line."""
+
+    _job = TestJobSpine._job
+    _commit = TestJobSpine._commit
+    _job_in_build = TestJobSpine._job_in_build
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo", concurrency=1)
+        self.run = self.fx.run_bin
+
+    def _job_in_review(self) -> tuple[str, Path]:
+        job_id, job_dir, wt = self._job_in_build()
+        self._commit(wt, "a.txt", push=True)
+        self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        for res in (
+            self.run("job", "advance", "--project", "demo", job_id, "gate"),
+            self.run("gate", "--project", "demo", job_id),
+            self.run("job", "advance", "--project", "demo", job_id, "verify"),
+        ):
+            self.assertEqual(res.returncode, 0, res.stderr)
+        _verify_to_review(self.fx, job_dir)
+        self.assertEqual(self._job(job_id)["stage"], "review")
+        return job_id, job_dir
+
+    def _write(self, job_dir: Path, name: str, text: str) -> None:
+        (job_dir / "round-1" / f"review-{name}.md").write_text(text)
+
+    def _sync(self, job_id: str) -> dict:
+        res = self.run("job", "sync", "--project", "demo", job_id)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        return self._job(job_id)["reviews"]
+
+    def test_ac1_criterion_and_security_with_steps_block_and_a_note_does_not(
+        self,
+    ) -> None:
+        job_id, job_dir = self._job_in_review()
+        self._write(
+            job_dir,
+            "code",
+            _review_text(
+                [
+                    {"class": "criterion", "ac": "AC-2", "steps": None, "text": "a"},
+                    {
+                        "class": "security",
+                        "ac": None,
+                        "steps": "curl -d x",
+                        "text": "b",
+                    },
+                    {"class": "note", "ac": None, "steps": None, "text": "c"},
+                ]
+            ),
+        )
+        self._write(job_dir, "security", _review_text([]))
+        reviews = self._sync(job_id)
+        self.assertEqual(
+            (reviews["code"]["status"], reviews["code"]["blocking"]), ("done", 2)
+        )
+        self.assertEqual(reviews["code"]["notes"], 1)
+        self.assertEqual(reviews["security"]["blocking"], 0)
+        res = self.run("job", "advance", "--project", "demo", job_id, "ready")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("blocking review findings: code (2)", res.stderr)
+        res = self.run("job", "advance", "--project", "demo", job_id, "build")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_id)["round"], 2)
+
+    def test_ac2_criterion_without_a_known_ac_and_regression_without_steps_are_notes(
+        self,
+    ) -> None:
+        job_id, job_dir = self._job_in_review()
+        self._write(
+            job_dir,
+            "code",
+            _review_text(
+                [
+                    {"class": "criterion", "ac": "AC-9", "steps": None, "text": "a"},
+                    {"class": "regression", "ac": None, "steps": None, "text": "b"},
+                ]
+            ),
+        )
+        self._write(job_dir, "security", _review_text([]))
+        code = self._sync(job_id)["code"]
+        self.assertEqual((code["blocking"], code["notes"]), (0, 2))
+        self.assertEqual(
+            [(f["class"], f["downgraded_from"]) for f in code["findings"]],
+            [("note", "criterion"), ("note", "regression")],
+        )
+        self.assertTrue(all(f["downgrade_reason"] for f in code["findings"]))
+        res = self.run("job", "advance", "--project", "demo", job_id, "ready")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_an_unreadable_review_is_neither_a_pass_nor_a_failure(self) -> None:
+        job_id, job_dir = self._job_in_review()
+        # A reviewer cannot forge a pass: no block is not "no findings".
+        self._write(job_dir, "code", "VERDICT: PASS\n\nAll good.\n")
+        self._write(job_dir, "security", _review_text([]))
+        res = self.run("job", "sync", "--project", "demo", job_id)
+        self.assertIn("code: unreadable", res.stdout)
+        self.assertIn("security: 0 blocking, 0 notes", res.stdout)
+        for target in ("ready", "build"):
+            res = self.run("job", "advance", "--project", "demo", job_id, target)
+            self.assertEqual(res.returncode, 1, target)
+            self.assertIn("review-code.md did not run", res.stderr)
+        self.assertEqual(self._job(job_id)["stage"], "review")
+
+    def test_finding_text_never_reaches_github(self) -> None:
+        hostile = (
+            "<script>alert(1)</script> [click](https://evil.example/x) "
+            "@someone {{CRITERIA}}"
+        )
+        job_id, job_dir = self._job_in_review()
+        self._write(
+            job_dir,
+            "code",
+            _review_text(
+                [{"class": "note", "ac": None, "steps": None, "text": hostile}]
+            ),
+        )
+        self._write(job_dir, "security", _review_text([]))
+        res = self.run("job", "advance", "--project", "demo", job_id, "ready")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("code: 1 notes", (job_dir / "decision.md").read_text())
+        log = self.fx.gh_log.read_text()
+        self.assertIn("ready to merge", log)  # the decision comment was posted
+        for text in ("<script>", "evil.example", "@someone", "{{CRITERIA}}"):
+            self.assertNotIn(text, log)
+
+    def test_finding_text_never_reaches_github_when_rounds_run_out(self) -> None:
+        job_id, job_dir = self._job_in_review()
+        job = self._job(job_id)
+        job["round_limit"] = 1
+        (job_dir / "job.json").write_text(json.dumps(job))
+        evil = {**BLOCKING, "text": "<script>x</script> [a](https://evil.example)"}
+        _reviews(job_dir, [evil])
+        res = self.run("job", "advance", "--project", "demo", job_id, "needs-human")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(
+            "Blocking review findings from: code (1), security (1).",
+            (job_dir / "decision.md").read_text(),
+        )
+        log = self.fx.gh_log.read_text()
+        self.assertIn("needs a human", log)
+        self.assertNotIn("<script>", log)
+        self.assertNotIn("evil.example", log)
 
 
 class TestCriteriaAtCreate(unittest.TestCase):

@@ -71,6 +71,9 @@ class TestFabrikmstaLoop(unittest.TestCase):
         # present, runs afterwards to touch other paths.
         self.check_body = self.fx.tmp / "check-body.sh"
         self.verifier_extra = self.fx.tmp / "verifier-extra.py"
+        # As a reviewer it answers with the first queued text in review-queue.json
+        # (and drops it), else a review with no findings.
+        self.review_queue = self.fx.tmp / "review-queue.json"
         claude_bin.write_text(f"""#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -90,7 +93,12 @@ if "**verifier**" in prompt.splitlines()[0]:
         exec(extra.read_text())
     print(json.dumps({{"result": "# Checks\\n\\n- Wrote one check per criterion.\\n", "total_cost_usd": 0.01}}))
     sys.exit(0)
-print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Review ok.\\n", "total_cost_usd": 0.02}}))
+queue_file = Path({str(self.review_queue)!r})
+queue = json.loads(queue_file.read_text()) if queue_file.exists() else []
+text = queue.pop(0) if queue else "## Summary\\n- Review ok.\\n\\n```json\\n[]\\n```\\n"
+if queue_file.exists():
+    queue_file.write_text(json.dumps(queue))
+print(json.dumps({{"result": text, "total_cost_usd": 0.02}}))
 """)
         os.chmod(claude_bin, 0o755)
 
@@ -164,7 +172,10 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(job["stage"], "ready")
         self.assertEqual(job["pr"], 42)
         self.assertEqual(job["gate"], "PASS")
-        self.assertEqual(job["reviews"], {"code": "PASS"})
+        self.assertEqual(
+            job["reviews"],
+            {"code": {"status": "done", "blocking": 0, "notes": 0, "findings": []}},
+        )
         self.assertGreater(job["cost_usd"], 0.0)
 
         # AC-4: one records commit per stage end, newest first.
@@ -645,6 +656,73 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
     def _roles_run(self, job: dict) -> list[str]:
         return [a["role"] for a in job["attempts"]]
 
+    # ---- reviewer findings (#30) -------------------------------------------
+
+    def _queue_reviews(self, *findings_lists) -> None:
+        """The fake reviewer's next answers: a list is a findings block, a str as is."""
+        self.review_queue.write_text(
+            json.dumps(
+                [
+                    f
+                    if isinstance(f, str)
+                    else f"## Summary\n- r\n\n```json\n{json.dumps(f)}\n```\n"
+                    for f in findings_lists
+                ]
+            )
+        )
+
+    def _review_runs(self, job: dict) -> list[str]:
+        return [a["outcome"] for a in job["attempts"] if a["role"] == "review-code"]
+
+    def test_ac4_a_review_with_only_notes_reaches_the_end(self) -> None:
+        note = {"class": "note", "ac": None, "steps": None, "text": "nit"}
+        downgraded = {"class": "criterion", "ac": "AC-9", "steps": None, "text": "x"}
+        self._queue_reviews([note, downgraded])
+        job = self._run_one(70, "Notes only")
+        self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+        code = job["reviews"]["code"]
+        self.assertEqual((code["blocking"], code["notes"]), (0, 2))
+
+    def test_ac4_a_blocking_finding_sends_the_job_to_round_2(self) -> None:
+        blocking = {"class": "criterion", "ac": "AC-1", "steps": None, "text": "no"}
+        self._queue_reviews([blocking], [])
+        job = self._run_one(71, "Blocking once")
+        self.assertEqual((job["stage"], job["round"]), ("ready", 2))
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertIn(f"{job['id']} review r1 -> build", log)
+        self.assertEqual(
+            self._roles_run(job),
+            ["plan", "build", "verify", "review-code", "build", "review-code"],
+        )
+
+    def test_an_unreadable_review_is_retried_once(self) -> None:
+        self._queue_reviews("No block here.\n", [])
+        job = self._run_one(72, "Retry review")
+        self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+        self.assertEqual(self._review_runs(job), ["ok", "ok"])
+
+    def test_a_review_unreadable_twice_stops_for_the_owner_never_passes(self) -> None:
+        bad = "VERDICT: PASS\n"  # the old format is not a findings block
+        self._queue_reviews(bad, "```json\n[1]\n```\n", [])
+        self.fx.set_issue(73, title="Stop review")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("review-code did not run", res.stderr)
+        (job_dir,) = (self.fx.hub / "state" / "demo" / "jobs").iterdir()
+        job = json.loads((job_dir / "job.json").read_text())
+        self.assertEqual(
+            (job["stage"], job["paused_from"], job["stop_reason"]),
+            ("paused", "review", "error"),
+        )
+        self.assertEqual(self._review_runs(job), ["ok", "ok"])
+        self.assertFalse(any(c[:2] == ["pr", "ready"] for c in self._gh_calls()))
+        # Resume runs the reviewer whose file is unreadable again.
+        res = self.fx.run_bin("fabrikmsta", "resume", f"demo/{job_dir.name}")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = json.loads((job_dir / "job.json").read_text())
+        self.assertEqual((job["stage"], job["round"]), ("ready", 1))
+        self.assertEqual(self._review_runs(job), ["ok", "ok", "ok"])
+
     def test_project_review_stop_waits_for_approval(self) -> None:
         # AC-2, first half: the job stops after review, before it reaches its end.
         self._set_project(stops=["review"])
@@ -947,7 +1025,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         return hits
 
     def test_parallel_reviewers_reach_ready(self) -> None:
-        # Owner decision O1 on #25: every reviewer in the map runs, with VERDICT: parsing.
+        # Owner decision O1 on #25: every reviewer in the map runs (#30: findings).
         hits = self._start_fake_rapid_mlx()
         self._set_project(
             reviewers={
@@ -972,8 +1050,8 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         )
         self.assertEqual(job["stage"], "ready", res.stdout)
         self.assertEqual(
-            job["reviews"],
-            {"code": "PASS", "ux": "PASS", "ui": "PASS", "security": "PASS"},
+            {r: v["status"] for r, v in job["reviews"].items()},
+            {"code": "done", "ux": "done", "ui": "done", "security": "done"},
         )
         reviews = {a["role"] for a in job["attempts"] if a["role"].startswith("review")}
         self.assertEqual(
@@ -1939,6 +2017,55 @@ class TestOldRecords(unittest.TestCase):
             jobs["003-old-approve"]["review_status"],
             {"code": "pending", "security": "pending"},
         )
+
+    def test_records_paused_at_review_with_old_verdict_files_do_not_crash(
+        self,
+    ) -> None:
+        # #30: review files and `reviews` values from before findings existed.
+        old_line = "VERDICT: PASS\n\n## Summary\n- ok\n"
+        made = {}
+        for i, (paused_from, reason) in enumerate(
+            (("review", "quota-paused"), ("ready", "approval: review")), 5
+        ):
+            self.fx.set_issue(80 + i, title=f"Old review {i}")
+            d = self.fx.hub / "state/demo/jobs" / f"00{i}-old-review"
+            (d / "round-1").mkdir(parents=True)
+            for r in ("code", "security"):
+                (d / "round-1" / f"review-{r}.md").write_text(old_line)
+            (d / "decision.md").write_text("READY\n\n## Summary\n- Old review.\n")
+            (d / "criteria.json").write_text('[{"id": "AC-1", "text": "x"}]')
+            job = {
+                "id": d.name, "project": "demo", "issue": 80 + i, "title": "old",
+                "issue_url": "", "pr": None, "pr_url": None,
+                "branch": f"fabrikmsta/{d.name}",
+                "worktree": str(self.fx.hub / "worktrees/demo" / d.name),
+                "stage": "paused", "round": 1, "round_limit": 3, "gate": "PASS",
+                "reviews": {"code": "PASS", "security": "CHANGES"},
+                "cost_usd": 0.0, "stop_reason": reason, "paused_from": paused_from,
+                "handoff": None, "stage_commit": None, "attempts": [],
+                "started": "2026-12-01T00:00:00Z", "ended": None,
+            }  # fmt: skip
+            (d / "job.json").write_text(json.dumps(job))
+            made[paused_from] = d
+        for args in (
+            ("fabrikmsta", "status"),
+            ("fabrikmsta", "status", "--project", "demo"),
+            ("job", "sync", "--project", "demo", made["review"].name),
+        ):
+            res = self._ok(*args)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("code: -", res.stdout)  # job sync: no verdict, no crash
+        with mock.patch.dict(os.environ, {"FABRIKMSTA_HOME": str(self.fx.hub)}):
+            state = _board.build_state(self.fx.hub)
+        jobs = {j["id"]: j for j in state["projects"]["demo"]["jobs"]}
+        self.assertEqual(
+            jobs[made["review"].name]["review_status"],
+            {"code": "unreadable", "security": "unreadable"},
+        )
+        # Approving a review stop taken before #30 continues to its end.
+        res = self._ok("job", "approve", "--project", "demo", made["ready"].name)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(made["ready"].name)["stage"], "ready")
 
     def test_run_on_a_removed_stage_says_so_and_runs_nothing(self) -> None:
         res = self._ok("fabrikmsta", "run", "--project", "demo", "--issue", "81")

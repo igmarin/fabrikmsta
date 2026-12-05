@@ -416,6 +416,11 @@ def _record_attempt(
     return outcome
 
 
+def _review_done(rec: Any) -> bool:
+    """A reviewer's findings were read (bin/job sync); a str is a record from before #30."""
+    return isinstance(rec, dict) and rec.get("status") == "done"
+
+
 def _role_spec(
     spec: dict[str, Any],
     override: dict[str, Any] | None,
@@ -981,12 +986,27 @@ def drive_job(
             elif stage == "review":
                 rd = job_dir / f"round-{job['round']}"
                 reviewers: dict[str, dict[str, Any]] = pcfg["reviewers"]
-                pending = {
-                    r: spec
-                    for r, spec in reviewers.items()
-                    if not (rd / f"review-{r}.md").exists()
-                }
-                if pending:
+                # Owner decision O2: a review with no readable findings did not run.
+                # Each run's reviewers that are not done run again once, then the
+                # job stops for the owner; such a review never counts as a pass.
+                for runs in range(3):
+                    _py_bin(hub, "job", "sync", "--project", project, job_id)
+                    synced = load_json(job_dir / "job.json")
+                    pending = {
+                        r: spec
+                        for r, spec in reviewers.items()
+                        if not _review_done(synced["reviews"].get(r))
+                    }
+                    if not pending:
+                        break
+                    if runs == 2:
+                        raise Paused(
+                            "error",
+                            f"review-{', review-'.join(pending)} did not run: no "
+                            "readable ```json findings block after a retry; see "
+                            f"{rd}/review-<name>.md, then `fabrikmsta resume "
+                            f"{project}/{job_id}` runs it again",
+                        )
                     with concurrent.futures.ThreadPoolExecutor(
                         max_workers=len(pending)
                     ) as pool:
@@ -1008,10 +1028,8 @@ def drive_job(
                         }
                         for fut in concurrent.futures.as_completed(futs):
                             fut.result()
-                _py_bin(hub, "job", "sync", "--project", project, job_id)
-                synced = load_json(job_dir / "job.json")
-                changes = [r for r, v in synced["reviews"].items() if v == "CHANGES"]
-                if not changes:  # on to the job's end; no approver (#25)
+                blocking = [r for r in reviewers if synced["reviews"][r]["blocking"]]
+                if not blocking:  # on to the job's end; no approver (#25)
                     end = "merging" if end_in_force(job, pcfg) == "merge" else "ready"
                     _py_bin(hub, "job", "advance", "--project", project, job_id, end)
                 else:

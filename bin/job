@@ -19,7 +19,13 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _accounts import role_env
-from _board import _criteria_passing, _last_account
+from _board import (
+    _criteria_passing,
+    _last_account,
+    criteria_ids,
+    parse_review,
+    review_summary,
+)
 from _common import (
     STOP_STAGES,
     FabrikmstaError,
@@ -367,13 +373,11 @@ class JobContext:
                 "merged",
                 "needs-human",
             }:
-                job["reviews"] = {}
-                for r in self.pcfg["reviewers"]:
-                    line = first_line(rd / f"review-{r}.md")
-                    m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES)", line or "")
-                    job["reviews"][r] = (
-                        m.group(1) if m else ("pending" if line is None else "invalid")
-                    )
+                ids = criteria_ids(self.job_dir(job["id"]))
+                job["reviews"] = {
+                    r: parse_review(rd / f"review-{r}.md", ids)
+                    for r in self.pcfg["reviewers"]
+                }
         job["cost_usd"] = self.cost_usd(job)
         return job
 
@@ -503,7 +507,13 @@ class JobContext:
         )
         return prs[0]["number"], prs[0]["url"]
 
-    def _check_reviews_done(self, job: dict[str, Any]) -> None:
+    def _check_reviews_done(self, job: dict[str, Any]) -> dict[str, int]:
+        """Every configured reviewer's findings were read; the blocking count of each.
+
+        Walks the project's reviewers, not the stored map, so a reviewer missing
+        from it is never taken as done. An unreadable review did not run (O2):
+        it neither passes nor sends the job back.
+        """
         rd = self.round_dir(job)
         revs = list(self.pcfg["reviewers"])
         require(revs, f"projects/{self.project}.json has no reviewers; add one")
@@ -511,8 +521,18 @@ class JobContext:
         require(
             not missing, f"round {job['round']} missing reviews: {', '.join(missing)}"
         )
-        bad = [r for r, v in job["reviews"].items() if v not in {"PASS", "CHANGES"}]
-        require(not bad, f"invalid first line in review-{bad[0]}.md" if bad else "")
+        reviews = job.get("reviews")
+        reviews = reviews if isinstance(reviews, dict) else {}
+        for r in revs:
+            rec = reviews.get(r)
+            done = isinstance(rec, dict) and rec.get("status") == "done"
+            require(
+                done and type(rec.get("blocking")) is int,
+                f"review-{r}.md did not run: it has no readable ```json findings "
+                f"block ({rec.get('reason') if isinstance(rec, dict) else 'old format'}); "
+                f"`fabrikmsta run --project {self.project}` runs that reviewer again",
+            )
+        return {r: reviews[r]["blocking"] for r in revs}
 
     def _checks_dir(self) -> str:
         checks_dir = (self.pcfg.get("checks_dir") or DEFAULT_CHECKS_DIR).strip("/")
@@ -824,7 +844,9 @@ class JobContext:
             last = job["round"] >= job["round_limit"]
             if stage == "review":
                 require(not failed, f"criteria failed: {', '.join(failed)}")
-                job["reviews"] = dict.fromkeys(self.pcfg["reviewers"], "pending")
+                job["reviews"] = {
+                    r: {"status": "pending"} for r in self.pcfg["reviewers"]
+                }
             else:
                 require(failed, "every criterion passed")
                 if stage == "build":
@@ -848,10 +870,11 @@ class JobContext:
                     )
 
         elif old == "review":
-            self._check_reviews_done(job)
-            changes = [r for r, v in job["reviews"].items() if v == "CHANGES"]
+            counts = self._check_reviews_done(job)
+            # Counts and reviewer names only: decision.md is posted on the PR.
+            blocking = ", ".join(f"{r} ({n})" for r, n in counts.items() if n)
             if stage in {"ready", "merging"}:
-                require(not changes, f"reviews requested CHANGES: {', '.join(changes)}")
+                require(not blocking, f"blocking review findings: {blocking}")
                 end = end_in_force(job, self.pcfg)
                 require(
                     stage == "ready" or end == "merge",
@@ -860,10 +883,14 @@ class JobContext:
                 # No approver (#25): the runner writes why the job reached its end.
                 (d / "decision.md").write_text(
                     f"READY\n\n## Summary\n- Round {job['round']}: gate PASS, "
-                    f"reviews PASS ({', '.join(job['reviews'])}).\n"
+                    "no blocking review findings ("
+                    + ", ".join(
+                        f"{r}: {job['reviews'][r]['notes']} notes" for r in counts
+                    )
+                    + ").\n"
                 )
             else:
-                require(changes, "all reviews passed")
+                require(blocking, "no review has a blocking finding")
                 last = job["round"] >= job["round_limit"]
                 require(
                     last == (stage == "needs-human"),
@@ -872,7 +899,7 @@ class JobContext:
                 if last:
                     self._escalate_doc(
                         job,
-                        f"Review rounds exhausted. CHANGES from: {', '.join(changes)}.",
+                        f"Review rounds exhausted. Blocking review findings from: {blocking}.",
                     )
                 else:
                     self._next_round(job)
@@ -1366,7 +1393,9 @@ def main(argv: list[str] | None = None) -> None:
         elif args.cmd == "sync":
             job = ctx.sync(ctx.resolve(args.job))
             ctx.save(job)
-            revs = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())
+            revs = "; ".join(
+                f"{k}: {review_summary(v)}" for k, v in job["reviews"].items()
+            )
             print(
                 f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {revs}".rstrip()
             )
