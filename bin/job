@@ -181,7 +181,8 @@ class JobContext:
         ]
 
     def running_jobs(self, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [j for j in jobs if j["stage"] not in TERMINAL | WAITING]
+        # A record at a stage that no longer exists (intake, spec, approve) runs nothing.
+        return [j for j in jobs if j["stage"] in TRANSITIONS.keys() - WAITING]
 
     def require_slot(self, job_id: str | None) -> None:
         busy = [
@@ -839,6 +840,17 @@ class JobContext:
                 other_rows.append(("wait", n, j["id"], j["stage"], note))
             elif j["stage"] in TERMINAL:
                 other_rows.append(("skip", n, j["id"], j["stage"], j["stage"]))
+            elif j["stage"] not in TRANSITIONS:
+                other_rows.append(
+                    (
+                        "skip",
+                        n,
+                        j["id"],
+                        j["stage"],
+                        f"stage {j['stage']} was removed; to start the issue again, "
+                        f"remove {self.job_dir(j['id'])} and its worktree and branch",
+                    )
+                )
             else:
                 running_rows.append(
                     ("resume", n, j["id"], j["stage"], f"round {j['round']}")

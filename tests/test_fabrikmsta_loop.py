@@ -22,6 +22,9 @@ from unittest import mock
 from tests.helpers import ISSUE_BODY, REAL_HUB, HubFixture
 from tests.test_job import CRITERIA_BODY, ITEMS
 
+sys.path.insert(0, str(REAL_HUB / "bin"))
+import _board
+
 # The records repo is new, so no repo config gives it an identity; CI has no global one.
 GIT_ID = {
     "GIT_AUTHOR_NAME": "Test User",
@@ -1443,6 +1446,97 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         res = self.fx.run_bin(*argv)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertEqual(self._job()["stage"], "ready")
+
+
+class TestOldRecords(unittest.TestCase):
+    """#25: job.json files written before intake, spec and approve were removed."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo")
+        self.fx.env.update(GIT_ID)
+        for name in ("run-agent", "fabrikmsta"):
+            shutil.copy(REAL_HUB / "bin" / name, self.fx.hub / "bin" / name)
+        shutil.copytree(REAL_HUB / "prompts", self.fx.hub / "prompts")
+        old = {
+            "agents": {"reviewers": {"code": {"provider": "claude", "model": "opus"}}},
+            "intake": {"decision": "ACCEPT", "risk": "low", "surfaces": []},
+        }
+        # One per removed stage, and one at a stage that stays but has old keys
+        # and no criteria.json (the real rs-nightshift job 001).
+        for i, (stage, rnd) in enumerate(
+            (("intake", 0), ("spec", 0), ("approve", 1), ("build", 1)), 1
+        ):
+            self.fx.set_issue(80 + i, title=f"Old {stage}")
+            d = self.fx.hub / "state/demo/jobs" / f"00{i}-old-{stage}"
+            (d / f"round-{rnd}").mkdir(parents=True)
+            job = {
+                "id": d.name, "project": "demo", "issue": 80 + i, "title": "old",
+                "issue_url": "", "pr": None, "pr_url": None,
+                "branch": f"fabrikmsta/{d.name}",
+                "worktree": str(self.fx.hub / "worktrees/demo" / d.name),
+                "stage": stage, "round": rnd, "round_limit": 3, "gate": None,
+                "reviews": {}, "cost_usd": 0.0, "stop_reason": None,
+                "paused_from": None, "handoff": None, "stage_commit": None,
+                "attempts": [], "started": "2026-12-01T00:00:00Z", "ended": None,
+                **old,
+            }  # fmt: skip
+            (d / "job.json").write_text(json.dumps(job))
+
+    def _ok(self, *args: str) -> subprocess.CompletedProcess[str]:
+        res = self.fx.run_bin(*args)
+        self.assertNotIn("Traceback", res.stderr + res.stdout)
+        return res
+
+    def test_status_board_and_queue_show_old_records_without_a_traceback(self) -> None:
+        res = self._ok("fabrikmsta", "status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = self._ok("fabrikmsta", "status", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for jid in (
+            "001-old-intake",
+            "002-old-spec",
+            "003-old-approve",
+            "004-old-build",
+        ):
+            self.assertIn(jid, res.stdout)
+        q = self._ok("job", "queue", "--project", "demo")
+        self.assertEqual(q.returncode, 0, q.stderr)
+        for i, stage in enumerate(("intake", "spec", "approve"), 1):
+            self.assertIn(
+                f"skip\t{80 + i}\t00{i}-old-{stage}\t{stage}\tstage {stage} was removed",
+                q.stdout,
+            )
+        self.assertIn("resume\t84\t004-old-build\tbuild", q.stdout)
+        with mock.patch.dict(os.environ, {"FABRIKMSTA_HOME": str(self.fx.hub)}):
+            state = _board.build_state(self.fx.hub)
+        jobs = {j["id"]: j for j in state["projects"]["demo"]["jobs"]}
+        self.assertEqual(
+            set(jobs),
+            {"001-old-intake", "002-old-spec", "003-old-approve", "004-old-build"},
+        )
+        self.assertEqual(
+            jobs["003-old-approve"]["review_status"],
+            {"code": "pending", "security": "pending"},
+        )
+
+    def test_run_on_a_removed_stage_says_so_and_runs_nothing(self) -> None:
+        res = self._ok("fabrikmsta", "run", "--project", "demo", "--issue", "81")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("001-old-intake: stage intake no longer exists", res.stderr)
+        self.assertEqual(self._job("001-old-intake")["stage"], "intake")
+
+    def _job(self, job_id: str) -> dict:
+        return json.loads(
+            (self.fx.hub / "state/demo/jobs" / job_id / "job.json").read_text()
+        )
+
+    def test_removed_stages_take_no_slot(self) -> None:
+        # concurrency 2 in the template: three old records must not hold it full.
+        self.fx.set_issue(90, title="New one")
+        res = self._ok("job", "create", "--project", "demo", "90")
+        self.assertEqual(res.returncode, 0, res.stderr)
 
 
 class TestEarlierRounds(unittest.TestCase):

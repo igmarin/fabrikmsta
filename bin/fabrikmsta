@@ -767,7 +767,10 @@ def drive_job(
                 _py_bin(hub, "job", "merge", "--project", project, job_id)
 
             else:
-                raise FabrikmstaError(f"{job_id}: unhandled stage {stage}")
+                raise FabrikmstaError(
+                    f"{job_id}: stage {stage} no longer exists (the runner removed "
+                    f"it); `fabrikmsta status --project {project}` lists the job"
+                )
         except BaseException as exc:
             if isinstance(exc, Paused) and stage in PAUSABLE:
                 try:

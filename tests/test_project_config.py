@@ -143,6 +143,26 @@ class TestLoadProjectConfig(unittest.TestCase):
                 self.assertIn("has no reviewers", res.stderr)
                 self.assertNotIn("Traceback", res.stderr)
 
+    def test_registered_projects_load_in_the_new_shape(self) -> None:
+        # #25 entry 29: roles plan, build, verifier; reviewers; checks_dir; ticket_sections.
+        for path in sorted((REAL_HUB / "projects").glob("*.json")):
+            name = path.stem.lstrip("_")
+            with self.subTest(project=name):
+                (self.fx.hub / "projects" / f"{name}.json").write_text(
+                    path.read_text().replace('"PROJECT_NAME"', f'"{name}"')
+                )
+                cfg = self._load(name)
+                self.assertEqual(sorted(cfg["roles"]), ["build", "plan", "verifier"])
+                self.assertEqual(sorted(cfg["reviewers"]), ["code", "security"])
+                self.assertEqual(cfg["checks_dir"], ".fabrikmsta/checks")
+                self.assertEqual(
+                    cfg["ticket_sections"],
+                    {"criteria": "Acceptance criteria", "steps": "Steps to verify"},
+                )
+                self.assertNotIn("security_checks", cfg)  # optional, absent by default
+                for gone in ("routing", "surface_reviewers"):
+                    self.assertNotIn(gone, cfg)
+
     def test_env_allow_refuses_provider_variables(self) -> None:
         # AC-10: these would override the named account's folder, token or URL.
         for var in (
