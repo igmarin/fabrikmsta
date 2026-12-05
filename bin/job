@@ -448,6 +448,31 @@ class JobContext:
         job["gate"] = None
         job["reviews"] = {}
 
+    @staticmethod
+    def _plan_criteria_ids(path: Path) -> list[str]:
+        """The IDs in criteria.json, or a FabrikmstaError that names the file."""
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise FabrikmstaError(
+                f"{path} cannot be read as JSON ({exc.__class__.__name__}); "
+                "reject the job and label the issue again"
+            ) from None
+        ok = (
+            isinstance(raw, list)
+            and raw
+            and all(
+                isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"].strip()
+                for c in raw
+            )
+        )
+        require(
+            ok,
+            f"{path} must be a non-empty list of objects with a text `id`; "
+            "reject the job and label the issue again",
+        )
+        return [c["id"] for c in raw]
+
     def _check_plan(self, d: Path) -> None:
         """plan.md has exactly one `## <ID>` section per criterion in criteria.json."""
         plan = d / "plan.md"
@@ -459,13 +484,37 @@ class JobContext:
             (d / "criteria.json").exists(),
             f"criteria.json is missing in {d}; reject the job and label the issue again",
         )
-        ids = [c["id"] for c in json.loads((d / "criteria.json").read_text())]
-        found = re.findall(r"^##[ \t]+([^\s:]+)", plan.read_text(), re.MULTILINE)
+        ids = self._plan_criteria_ids(d / "criteria.json")
+        try:
+            # utf-8-sig: an editor's BOM must not hide the first heading.
+            text = plan.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise FabrikmstaError(
+                f"plan.md in {d} cannot be read as UTF-8 text ({exc.__class__.__name__}); "
+                "run the plan stage again"
+            ) from None
+        found, fence = [], ""
+        for line in text.split("\n"):
+            m = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", line.rstrip())
+            if not fence:
+                if m and not (m[1][0] == "`" and "`" in m[2]):
+                    fence = m[1]  # same fence rule as _board._json_blocks
+                elif h := re.match(r"##[ \t]+([^\s:]+)", line):
+                    found.append(h[1])
+            elif (
+                m
+                and m[1][0] == fence[0]
+                and len(m[1]) >= len(fence)
+                and not m[2].strip()
+            ):
+                fence = ""
+        twice = [i for i in dict.fromkeys(found) if found.count(i) > 1 and i in ids]
         problems = [
             f"{label}: {', '.join(names)}"
             for label, names in (
                 ("missing", [i for i in ids if i not in found]),
                 ("not in criteria.json", [f for f in found if f not in ids]),
+                ("duplicated", twice),
             )
             if names
         ]
