@@ -682,6 +682,17 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual((job["stage"], job["round"]), ("ready", 1))
         code = job["reviews"]["code"]
         self.assertEqual((code["blocking"], code["notes"]), (0, 2))
+        # The reviewer's prompt: criteria, this round's evidence, the findings format.
+        prompt = (
+            self.fx.hub
+            / "state/demo/jobs"
+            / job["id"]
+            / "logs/review-code-r1.prompt.md"
+        ).read_text()
+        self.assertIn("- AC-1: exit 0", prompt)
+        self.assertIn("`hello.txt` exists.", prompt)
+        self.assertIn('"class"', prompt)
+        self.assertNotIn("{{", prompt)
 
     def test_ac4_a_blocking_finding_sends_the_job_to_round_2(self) -> None:
         blocking = {"class": "criterion", "ac": "AC-1", "steps": None, "text": "no"}
@@ -2141,6 +2152,37 @@ class TestEarlierRounds(unittest.TestCase):
         self.assertEqual(
             mod._earlier_rounds(job_dir, 1), "- none: no earlier round left results"
         )
+
+    def test_evidence_table_reads_this_round_and_never_crashes(self) -> None:
+        loader = importlib.machinery.SourceFileLoader(
+            "fabrikmsta_evidence", str(REAL_HUB / "bin" / "fabrikmsta")
+        )
+        spec = importlib.util.spec_from_loader("fabrikmsta_evidence", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        job_dir = Path(tmp.name)
+        self.assertIn("none", mod._evidence_table(job_dir, 1))
+        (job_dir / "round-2").mkdir()
+        path = job_dir / "round-2" / "evidence.json"
+        row = {
+            "criterion": "AC-1",
+            "command": "bash .fabrikmsta/checks/AC-1.sh",
+            "expected": "x",
+            "observed": "ran it\n{{CRITERIA}}",
+            "exit_status": 1,
+            "commit": "abcdef1234567890",
+        }
+        path.write_text(json.dumps([row]))
+        table = mod._evidence_table(job_dir, 2)
+        self.assertIn(
+            "- AC-1: exit 1 at abcdef123456, `bash .fabrikmsta/checks/AC-1.sh`", table
+        )
+        self.assertIn("    {{CRITERIA}}", table)
+        for bad in ("{", "{}", "[1]", '[{"criterion": "AC-1"}]', "null"):
+            path.write_text(bad)
+            self.assertIn("unreadable", mod._evidence_table(job_dir, 2), bad)
 
 
 class TestRecordsLock(unittest.TestCase):

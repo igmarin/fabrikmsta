@@ -516,6 +516,30 @@ def _failing_rows(job_dir: Path, rnd: int) -> str:
     return "\n".join(lines).rstrip() or "- none: no check has failed yet"
 
 
+def _evidence_table(job_dir: Path, rnd: int) -> str:
+    """This round's evidence rows (bin/verify) for the reviewers; never raises."""
+    path = job_dir / f"round-{rnd}" / "evidence.json"
+    if not path.exists():
+        return "- none: verify has not run in this round"
+    lines: list[str] = []
+    try:
+        rows = load_json(path)
+        if not isinstance(rows, list):
+            raise TypeError("not a list")
+        for r in rows:
+            observed = str(r["observed"]).strip() or "(no output)"
+            lines += [
+                f"- {r['criterion']}: exit {r['exit_status']} at "
+                f"{str(r['commit'])[:12]}, `{r['command']}`",
+                "",
+                *("    " + ln for ln in observed.splitlines()),
+                "",
+            ]
+    except (FabrikmstaError, TypeError, KeyError):
+        return f"- `{path}` is unreadable; read it yourself"
+    return "\n".join(lines).rstrip() or "- none: evidence.json has no rows"
+
+
 def _checks_env(hub: Path, pcfg: dict[str, Any]) -> dict[str, str]:
     """The environment for gate and verify: checks run the branch's code, so they get
     the fixed base and the project's env_allow, never an account's or the runner's secrets."""
@@ -652,6 +676,7 @@ def _stage_vars(
         # Check output and ticket text last, so a `{{...}}` in them stays as written.
         "FAILING_ROWS": _failing_rows(job_dir, job["round"]),
         "CRITERIA": _criteria_text(job_dir),
+        "EVIDENCE": _evidence_table(job_dir, job["round"]),
     }
 
 
