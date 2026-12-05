@@ -36,6 +36,7 @@ class HubFixture:
             "_record.py",
             "job",
             "gate",
+            "verify",
         ):
             shutil.copy(REAL_HUB / "bin" / name, self.hub / "bin" / name)
             os.chmod(self.hub / "bin" / name, 0o755)
@@ -182,6 +183,10 @@ elif args[:2] == ["pr", "create"]:
     )
     STATE_PATH.write_text(json.dumps(state))
     print(url)
+elif args[:2] == ["pr", "edit"] and "--body-file" in args:
+    pr = next(p for p in state["prs"] if p["number"] == int(args[2]))
+    pr["body"] = Path(args[args.index("--body-file") + 1]).read_text()
+    STATE_PATH.write_text(json.dumps(state))
 elif args[:2] == ["pr", "view"]:
     num = int(args[2])
     pr = next(p for p in state["prs"] if p["number"] == num)

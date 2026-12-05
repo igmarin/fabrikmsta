@@ -14,10 +14,11 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _accounts import role_env
 from _board import _criteria_passing, _last_account
 from _common import (
     STOP_STAGES,
@@ -45,21 +46,23 @@ TRANSITIONS: dict[str, set[str]] = {
     # plan -> build needs plan.md; a record already in build never comes back here.
     "plan": {"build", "paused"},
     "build": {"gate", "needs-human", "paused"},
-    "gate": {"review", "build", "needs-human", "paused"},
+    "gate": {"verify", "build", "needs-human", "paused"},
+    # A failed criterion goes back to build; no-progress or the last round waits.
+    "verify": {"review", "build", "needs-human", "paused"},
     # After review the job goes to its end: ready (draft-pr, ready-pr) or merging.
     "review": {"ready", "merging", "build", "needs-human", "paused"},
     "ready": {"merged", "build", "rejected"},
     "merging": {"merged", "needs-human"},
     "needs-human": {"build", "rejected"},
     # Only back to the stage it left (`paused_from`); `advance` enforces that.
-    "paused": {"plan", "build", "gate", "review", "ready", "merging"},
+    "paused": {"plan", "build", "gate", "verify", "review", "ready", "merging"},
 }
 # (from, to) -> the stop it passes. The job waits paused at the start of `to`
-# until `job approve`: after plan.md for plan, after a gate PASS for build, after
-# every review round for review.
+# until `job approve`: after plan.md for plan, after a gate PASS for build (before
+# the verifier spends a model call), after every review round for review.
 APPROVAL_STOPS = {
     ("plan", "build"): "plan",
-    ("gate", "review"): "build",
+    ("gate", "verify"): "build",
     ("review", "ready"): "review",
     ("review", "merging"): "review",
     ("review", "build"): "review",
@@ -70,12 +73,16 @@ WAITING = {"needs-info", "needs-human", "ready", "paused"}
 # quota-paused: run-agent exit 3. interrupted: the worker or the provider was killed.
 # auth, error: an auth failure or any other failed run (#12: they wait for the owner).
 STOP_REASONS = {"quota-paused", "interrupted", "auth", "error"}
+# Why verify sent a job to needs-human (the design's stop-reason table).
+VERIFY_STOPS = {"no-progress", "rounds-exhausted"}
 # Every stop_reason `advance` can set; the status comment shows only these.
 STATUS_STOP_REASONS = (
     STOP_REASONS
     | {f"approval: {s}" for s in APPROVAL_STOPS.values()}
     | {"pr-draft", "pr-ready"}
+    | VERIFY_STOPS
 )
+DEFAULT_CHECKS_DIR = ".fabrikmsta/checks"
 ATTEMPT_KEYS = (
     "role",
     "account",
@@ -507,6 +514,153 @@ class JobContext:
         bad = [r for r, v in job["reviews"].items() if v not in {"PASS", "CHANGES"}]
         require(not bad, f"invalid first line in review-{bad[0]}.md" if bad else "")
 
+    def _checks_dir(self) -> str:
+        checks_dir = (self.pcfg.get("checks_dir") or DEFAULT_CHECKS_DIR).strip("/")
+        parts = PurePosixPath(checks_dir).parts
+        require(
+            checks_dir and not checks_dir.startswith("/") and ".." not in parts,
+            f"checks_dir {checks_dir!r} must be a path inside the repository; "
+            f"fix projects/{self.project}.json",
+        )
+        return checks_dir
+
+    def _criteria_ids(self, job: dict[str, Any]) -> list[str]:
+        path = self.job_dir(job["id"]) / "criteria.json"
+        try:
+            return [c["id"] for c in json.loads(path.read_text())]
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise FabrikmstaError(
+                f"{path} is missing or unreadable ({exc}); reject the job and "
+                "label the issue again"
+            ) from exc
+
+    def _check_evidence(self, job: dict[str, Any]) -> list[str]:
+        """This round's evidence.json covers every criterion at HEAD; return the failed IDs."""
+        require(
+            job.get("checks_commit"),
+            f"{job['id']} has no checks_commit, so no committed checks ran; run "
+            f"`job record-checks --project {self.project} {job['id']}` after the verifier",
+        )
+        path = self.round_dir(job) / "evidence.json"
+        require(
+            path.exists(),
+            f"run verify first: bin/verify --project {self.project} {job['id']}",
+        )
+        ids = self._criteria_ids(job)
+        try:
+            rows = json.loads(path.read_text())
+            found = [r["criterion"] for r in rows]
+            commits = {r["commit"] for r in rows}
+            # Only the integer 0 passes: False == 0 in Python.
+            failed = [
+                r["criterion"]
+                for r in rows
+                if type(r["exit_status"]) is not int or r["exit_status"] != 0
+            ]
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise FabrikmstaError(
+                f"{path} is not bin/verify's evidence ({exc}); run verify again"
+            ) from exc
+        require(
+            sorted(found) == sorted(ids),
+            f"{path} has rows for {', '.join(found) or 'nothing'}, not for the "
+            f"criteria {', '.join(ids)}; run verify again",
+        )
+        head = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
+        require(commits == {head}, "evidence.json commit mismatch; re-run verify")
+        return failed
+
+    def cmd_record_checks(self, job: dict[str, Any]) -> None:
+        """Commit the verifier's checks on the job branch, push, record checks_commit.
+
+        Refuses, and commits nothing, if the verifier committed, changed or hid a
+        path outside checks_dir, if the build had already put files in
+        checks_dir, or if a criterion has no `<checks_dir>/<ID>.sh`.
+        """
+        require(
+            job["stage"] == "verify", f"{job['id']} is in {job['stage']}, not verify"
+        )
+        require(
+            not job.get("checks_commit"),
+            f"{job['id']} already has checks_commit {job.get('checks_commit')}; "
+            "the verifier writes the checks once per job",
+        )
+        checks_dir = self._checks_dir()
+        wt = Path(job["worktree"])
+        before = job.get("stage_commit")
+        head = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
+        require(
+            head == before,
+            f"HEAD moved from {before} to {head} while the verifier ran; the "
+            "verifier must not commit (the runner commits its checks)",
+        )
+        flags = self._git_wt(job, "ls-files", "-v", "-z").stdout.split("\0")
+        hidden = [e[2:] for e in flags if e and (e[0] == "S" or e[0].islower())]
+        require(
+            not hidden,
+            f"git is told to skip changes to {', '.join(hidden)} (skip-worktree or "
+            f"assume-unchanged), so edits there cannot be seen; clear it with "
+            f"`git update-index --no-skip-worktree --no-assume-unchanged <path>` in {wt}",
+        )
+        built = self._git_wt(
+            job, "diff", "--name-only", "-z", "--no-renames",
+            f"origin/{self.base}...{before}", "--", checks_dir,
+        ).stdout.split("\0")  # fmt: skip
+        built = [p for p in built if p]
+        require(
+            not built,
+            f"{checks_dir} already held files before the verifier ran: "
+            f"{', '.join(built)} (committed by the build, which must not write "
+            "checks); remove them from the branch, then run the job again",
+        )
+        status = self._git_wt(
+            job, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"
+        ).stdout.split("\0")  # fmt: skip
+        outside = [
+            e[3:]
+            for e in status
+            if e and not (e[3:] == checks_dir or e[3:].startswith(checks_dir + "/"))
+        ]
+        require(
+            not outside,
+            f"the verifier changed paths outside {checks_dir}: {', '.join(outside)}; "
+            f"it may write only {checks_dir}/<ID>.sh files",
+        )
+        missing = [
+            i
+            for i in self._criteria_ids(job)
+            if not (wt / checks_dir / f"{i}.sh").is_file()
+            or (wt / checks_dir / f"{i}.sh").is_symlink()
+        ]
+        require(
+            not missing,
+            f"the verifier wrote no check for {', '.join(missing)}: every criterion "
+            f"needs {checks_dir}/<ID>.sh, one with no step to verify included",
+        )
+        self._git_wt(job, "add", "-A", "--", checks_dir)
+        # Repository hooks are project code: never run them with the runner's environment.
+        no_hooks = ("-c", "core.hooksPath=/dev/null")
+        if self._git_wt(job, "diff", "--cached", "--quiet", check=False).returncode:
+            self._git_wt(
+                job, *no_hooks, "commit", "-q", "-m",
+                f"test: acceptance checks for #{job['issue']}\n\n"
+                f"Written by the fabrikmsta verifier for job {job['id']}; "
+                "committed by the runner.",
+            )  # fmt: skip
+            self._git_wt(
+                job,
+                *no_hooks,
+                "push",
+                "-q",
+                "origin",
+                f"HEAD:refs/heads/{job['branch']}",
+            )
+        job["checks_commit"] = job["stage_commit"] = self._git_wt(
+            job, "rev-parse", "HEAD"
+        ).stdout.strip()
+        self.save(job)
+        print(job["checks_commit"])
+
     def advance(
         self,
         job: dict[str, Any],
@@ -648,9 +802,8 @@ class JobContext:
             h = parse_header(checks)
             head = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
             require(h.get("COMMIT") == head, "checks.md commit mismatch; re-run gate")
-            if stage == "review":
+            if stage == "verify":
                 require(h.get("GATE") == "PASS", "gate did not PASS")
-                job["reviews"] = dict.fromkeys(self.pcfg["reviewers"], "pending")
             else:
                 require(h.get("GATE") == "FAIL", "gate PASSED")
                 last = job["round"] >= job["round_limit"]
@@ -665,6 +818,34 @@ class JobContext:
                     )
                 else:
                     self._next_round(job)
+
+        elif old == "verify":
+            failed = self._check_evidence(job)
+            last = job["round"] >= job["round_limit"]
+            if stage == "review":
+                require(not failed, f"criteria failed: {', '.join(failed)}")
+                job["reviews"] = dict.fromkeys(self.pcfg["reviewers"], "pending")
+            else:
+                require(failed, "every criterion passed")
+                if stage == "build":
+                    require(not last, f"round {job['round']}/{job['round_limit']}")
+                    self._next_round(job)
+                else:  # needs-human: no-progress, or the last round failed
+                    require(
+                        reason in VERIFY_STOPS,
+                        f"verify -> needs-human needs --reason "
+                        f"({', '.join(sorted(VERIFY_STOPS))})",
+                    )
+                    require(
+                        reason != "rounds-exhausted" or last,
+                        f"round {job['round']}/{job['round_limit']}: rounds are left",
+                    )
+                    self._escalate_doc(
+                        job,
+                        f"Verify stopped with {reason} in round {job['round']}: "
+                        f"{', '.join(failed)} failed. See "
+                        f"round-{job['round']}/evidence.json.",
+                    )
 
         elif old == "review":
             self._check_reviews_done(job)
@@ -743,13 +924,15 @@ class JobContext:
                 self.comment("issue", job["issue"], body)
             self.label("issue", job["issue"], add=lbl)
 
-        if old in {"build", "gate"} and Path(job["worktree"]).exists():
+        if old in {"build", "gate", "verify"} and Path(job["worktree"]).exists():
             job["stage_commit"] = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
         if stage == "ready":
             end = end_in_force(job, self.pcfg)
             job["stop_reason"] = "pr-draft" if end == "draft-pr" else "pr-ready"
         elif stage != "paused":
             job["paused_from"], job["stop_reason"] = None, None
+            if old == "verify" and stage == "needs-human":
+                job["stop_reason"] = reason
         if stage in TERMINAL and Path(job["worktree"]).exists():
             run_cmd(
                 ["git", "worktree", "remove", "--force", job["worktree"]], cwd=self.repo
@@ -980,6 +1163,8 @@ class JobContext:
             ],
             capture_output=True,
             text=True,
+            # The checks run the branch's code: no account variables, no runner secrets.
+            env={**role_env({}, self.pcfg), "FABRIKMSTA_HOME": str(self.hub)},
         )
         if gate.returncode != 0:
             fail(
@@ -1109,6 +1294,16 @@ def build_parser() -> argparse.ArgumentParser:
     add_proj(sp)
     sp.add_argument("job")
     sp.add_argument("stage")
+    sp.add_argument(
+        "--reason",
+        choices=sorted(VERIFY_STOPS),
+        help="why verify sends the job to needs-human",
+    )
+    sp = sub.add_parser(
+        "record-checks", help="commit the verifier's checks and record checks_commit"
+    )
+    add_proj(sp)
+    sp.add_argument("job")
     sp = sub.add_parser("merge")
     add_proj(sp)
     sp.add_argument("job")
@@ -1149,9 +1344,13 @@ def main(argv: list[str] | None = None) -> None:
         elif args.cmd == "create":
             ctx.cmd_create(args.issue)
         elif args.cmd == "advance":
-            job = ctx.advance(ctx.sync(ctx.resolve(args.job)), args.stage)
+            job = ctx.advance(
+                ctx.sync(ctx.resolve(args.job)), args.stage, reason=args.reason
+            )
             ctx.save(ctx.sync(job))
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
+        elif args.cmd == "record-checks":
+            ctx.cmd_record_checks(ctx.resolve(args.job))
         elif args.cmd == "merge":
             ctx.cmd_merge(ctx.resolve(args.job))
         elif args.cmd == "feedback":

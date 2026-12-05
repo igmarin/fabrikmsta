@@ -26,6 +26,7 @@ from _common import (
 STAGE_ROLE = {
     "plan": "plan",
     "build": "build",
+    "verify": "verifier",
 }
 WAITING = {"needs-info", "needs-human"}
 # Stages where the job waits for the owner (bin/job WAITING minus nothing: it stops there).

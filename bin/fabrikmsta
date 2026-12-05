@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _board
 import _record
 from _accounts import resolve as resolve_account
+from _accounts import role_env
 from _common import (
     FabrikmstaError,
     end_in_force,
@@ -51,7 +52,7 @@ TERMINAL_OR_WAIT = {
     "paused",
 }
 # Stages `bin/job` lets pause; elsewhere quota or a kill fails the stage as before.
-PAUSABLE = {"plan", "build", "gate", "review"}
+PAUSABLE = {"plan", "build", "gate", "verify", "review"}
 EXIT_OUTCOMES = {0: "ok", 3: "quota", 4: "model-unavailable"}
 # Attempt outcome -> stop reason; anything else (model-unavailable last, other) is "error".
 STOP_REASON = {"quota": "quota-paused", "interrupted": "interrupted", "auth": "auth"}
@@ -69,13 +70,19 @@ class Paused(FabrikmstaError):
 
 
 def _py_bin(
-    hub: Path, name: str, *args: str, stdin_text: str | None = None, check: bool = True
+    hub: Path,
+    name: str,
+    *args: str,
+    stdin_text: str | None = None,
+    check: bool = True,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     res = subprocess.run(
         [sys.executable, str(hub / "bin" / name), *args],
         input=stdin_text,
         capture_output=True,
         text=True,
+        env=env,
     )
     if check and res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()
@@ -481,6 +488,149 @@ def _criteria_text(job_dir: Path) -> str:
     return "\n\n".join(blocks)
 
 
+def _failing_rows(job_dir: Path, rnd: int) -> str:
+    """Every earlier round's failing evidence rows (bin/verify), not only the last round's."""
+    lines = []
+    for n in range(1, rnd):
+        path = job_dir / f"round-{n}" / "evidence.json"
+        if not path.exists():
+            continue  # the gate failed, so verify did not run in that round
+        try:
+            rows = [r for r in load_json(path) if r["exit_status"] != 0]
+            for r in rows:
+                observed = str(r["observed"]).strip() or "(no output)"
+                lines += [
+                    f"- Round {n}, {r['criterion']} failed (exit {r['exit_status']}): "
+                    f"`{r['command']}`",
+                    "",
+                    *("    " + ln for ln in observed.splitlines()),
+                    "",
+                ]
+        except (FabrikmstaError, TypeError, KeyError):
+            lines += [f"- Round {n}: `{path}` is unreadable; read it yourself", ""]
+    return "\n".join(lines).rstrip() or "- none: no check has failed yet"
+
+
+def _checks_env(hub: Path, pcfg: dict[str, Any]) -> dict[str, str]:
+    """The environment for gate and verify: checks run the branch's code, so they get
+    the fixed base and the project's env_allow, never an account's or the runner's secrets."""
+    return {**role_env({}, pcfg), "FABRIKMSTA_HOME": str(hub)}
+
+
+def _git_paths(wt: Path, *args: str) -> list[str]:
+    out = run_cmd(["git", *args], cwd=wt).stdout.split("\0")
+    return [e for e in out if e]
+
+
+def _worktree_problems(wt: Path) -> list[str]:
+    """Why the files on disk might not be HEAD's: the checks run on disk, the evidence names HEAD."""
+    problems = []
+    hidden = [
+        e[2:]
+        for e in _git_paths(wt, "ls-files", "-v", "-z")
+        if e[0] == "S" or e[0].islower()
+    ]
+    if hidden:
+        problems.append(
+            f"skip-worktree or assume-unchanged hides changes to {', '.join(hidden)} "
+            "(clear it with `git update-index --no-skip-worktree --no-assume-unchanged`)"
+        )
+    dirty = _git_paths(
+        wt, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"
+    )
+    if dirty:
+        problems.append(
+            "files differ from HEAD: "
+            + ", ".join(e[3:] for e in dirty)
+            + " (an untracked file the checks script leaves belongs in .gitignore)"
+        )
+    return problems
+
+
+def _records_tampered(
+    hub: Path, project: str, job_id: str, rnd: int, recorded: str | None = None
+) -> list[str]:
+    """Files the runner trusts that differ from the last records commit.
+
+    criteria.json and earlier rounds' evidence.json drive the verifier, the
+    builder and the no-progress rule; checks_commit tells gate and verify which
+    checks to trust. The builder and every check can write in the job folder,
+    so each is compared with what the last stage end committed. `recorded` is a
+    checks_commit `job record-checks` set in this stage, not yet committed.
+    """
+    sdir = project_state_dir(hub, project)
+    rel = f"jobs/{job_id}"
+    if not (sdir / ".git").exists():  # else git would read the hub's own repository
+        return []
+    shown = run_cmd(["git", "show", f"HEAD:{rel}/job.json"], cwd=sdir, check=False)
+    if shown.returncode != 0:
+        return []  # never committed: nothing to compare with
+    found = []
+    for e in _git_paths(
+        sdir, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+        "--no-renames", "--", rel,
+    ):  # fmt: skip
+        name = e[3:].removeprefix(f"{rel}/")
+        m = re.fullmatch(r"round-(\d+)/evidence\.json", name)
+        if name == "criteria.json" or (m and int(m.group(1)) < rnd):
+            found.append(name)
+    try:
+        committed = json.loads(shown.stdout).get("checks_commit")
+    except (ValueError, AttributeError):
+        committed = None
+    now = load_json(sdir / rel / "job.json").get("checks_commit")
+    if now != (recorded or committed):
+        found.append(
+            f"job.json checks_commit ({now}, recorded {recorded or committed})"
+        )
+    return found
+
+
+def _guard_records(
+    hub: Path, project: str, job_id: str, rnd: int, recorded: str | None = None
+) -> None:
+    """Stop, committing nothing, if a trusted file in the job folder changed."""
+    found = _records_tampered(hub, project, job_id, rnd, recorded)
+    if found:
+        sdir = project_state_dir(hub, project)
+        # Not a pause: a pause commits the job folder, which would keep the change.
+        raise FabrikmstaError(
+            f"{', '.join(found)} in {sdir / 'jobs' / job_id} changed since the last "
+            "records commit (the builder or a check can write there). See "
+            f"`git -C {sdir} diff HEAD -- jobs/{job_id}`, restore with "
+            f"`git -C {sdir} checkout HEAD -- jobs/{job_id}/<file>` (delete a new "
+            "file), then run the job again"
+        )
+
+
+def _cross_provider(
+    gcfg: dict[str, Any], job: dict[str, Any], role: str, spec: dict[str, Any]
+) -> None:
+    """Run-time half of the verifier/builder rule: compare with the providers that ran.
+
+    The load-time check in `_accounts.validate_project` sees the project file
+    only; a builder that ran on another provider (a file edited between rounds)
+    is seen here, before the other role spends a call.
+    """
+    other = "build" if role == "verify" else "verify"
+    ran = {
+        a.get("provider")
+        for a in job.get("attempts") or []
+        if isinstance(a, dict) and a.get("role") == other and a.get("outcome") == "ok"
+    }
+    accounts = gcfg.get("accounts", {})
+    for entry in [spec, *spec.get("fallback", [])]:
+        provider = accounts.get(entry.get("account"), {}).get("provider")
+        if provider in ran:
+            raise Paused(
+                "error",
+                f"{job['id']}: {role} would run on {provider} (account "
+                f"'{entry['account']}'), the provider {other} already ran on; the "
+                "verifier must use a provider other than the builder's. Change the "
+                "role in the project file, then resume",
+            )
+
+
 def _stage_vars(
     job: dict[str, Any], pcfg: dict[str, Any], job_dir: Path, output_file: Path
 ) -> dict[str, Any]:
@@ -497,8 +647,8 @@ def _stage_vars(
         "OUTPUT_FILE": str(output_file),
         "CHECKS_DIR": (pcfg.get("checks_dir") or ".fabrikmsta/checks").strip("/"),
         "EARLIER_ROUNDS": _earlier_rounds(job_dir, job["round"]),
-        # Last: the ticket's text is put in after every other variable, so a
-        # `{{...}}` inside a criterion stays as the ticket wrote it.
+        # Check output and ticket text last, so a `{{...}}` in them stays as written.
+        "FAILING_ROWS": _failing_rows(job_dir, job["round"]),
         "CRITERIA": _criteria_text(job_dir),
     }
 
@@ -607,6 +757,75 @@ def _run_role(
         output_file.unlink(missing_ok=True)
 
 
+VERIFY_EXITS = {0: "PASS", 1: "FAIL", 2: "NO-PROGRESS"}
+
+
+def _verify_stage(
+    hub: Path,
+    project: str,
+    pcfg: dict[str, Any],
+    job: dict[str, Any],
+    override: dict[str, Any] | None,
+) -> None:
+    """The verifier writes the checks once per job; bin/verify replays them every round."""
+    job_id, rnd = job["id"], job["round"]
+    job_dir = jobs_dir(hub, project) / job_id
+    wt = Path(job["worktree"])
+    _guard_records(hub, project, job_id, rnd)
+    problems = _worktree_problems(wt)
+    if problems:
+        raise Paused("error", f"{job_id} verify: {'; '.join(problems)}")
+    recorded = None
+    # Not "round 1": a gate that failed in round 1 means the first verify is later.
+    if not job.get("checks_commit"):
+        if not isinstance(pcfg["roles"].get("verifier"), dict):
+            raise FabrikmstaError(
+                f"projects/{project}.json has no roles.verifier; add one on a "
+                "provider other than roles.build's"
+            )
+        spec = _role_spec(pcfg["roles"]["verifier"], override, "verify", job)
+        _cross_provider(load_global_config(hub), job, "verify", spec)
+        _run_role(
+            hub, project, pcfg, job, "verify", "verifier.md", spec,
+            "workspace-write", job_dir / f"round-{rnd}" / "verifier.md", wt,
+        )  # fmt: skip
+        res = _py_bin(
+            hub, "job", "record-checks", "--project", project, job_id, check=False
+        )
+        if res.returncode:
+            raise Paused(
+                "error",
+                f"{job_id} verify step refused: {res.stderr.strip().removeprefix('job: ')}",
+            )
+        recorded = res.stdout.strip()
+    res = _py_bin(
+        hub, "verify", "--project", project, job_id,
+        check=False, env=_checks_env(hub, pcfg),
+    )  # fmt: skip
+    (job_dir / f"round-{rnd}" / "verify.log").write_text(res.stdout + res.stderr)
+    _guard_records(hub, project, job_id, rnd, recorded)
+    verdict = re.search(r"^VERIFY: (\S+) ", res.stdout, re.M)
+    if res.returncode < 0:
+        raise Paused("interrupted", f"verify killed by signal {-res.returncode}")
+    # 3 is verify's own error; any other status, or one without its VERIFY line,
+    # is a crash (Python exits 1 too): it waits for the owner, never "failed".
+    if not verdict or VERIFY_EXITS.get(res.returncode) != verdict.group(1):
+        raise Paused(
+            "error",
+            f"verify error (exit {res.returncode}): "
+            + (res.stderr.strip() or res.stdout.strip() or "no output"),
+        )
+    advance = ("job", "advance", "--project", project, job_id)
+    if res.returncode == 0:
+        _py_bin(hub, *advance, "review")
+    elif res.returncode == 2:
+        _py_bin(hub, *advance, "needs-human", "--reason", "no-progress")
+    elif rnd >= job["round_limit"]:
+        _py_bin(hub, *advance, "needs-human", "--reason", "rounds-exhausted")
+    else:
+        _py_bin(hub, *advance, "build")
+
+
 def drive_job(
     hub: Path, project: str, job_id: str, override: dict[str, Any] | None = None
 ) -> str:
@@ -688,6 +907,9 @@ def drive_job(
 
             elif stage == "build":
                 out = job_dir / "build.md"
+                _guard_records(hub, project, job_id, job["round"])
+                spec = _role_spec(roles["build"], override, "build", job)
+                _cross_provider(load_global_config(hub), job, "build", spec)
                 _run_role(
                     hub,
                     project,
@@ -695,11 +917,12 @@ def drive_job(
                     job,
                     "build",
                     "builder.md",
-                    _role_spec(roles["build"], override, "build", job),
+                    spec,
                     "workspace-write",
                     out,
                     Path(job["worktree"]),
                 )
+                _guard_records(hub, project, job_id, job["round"])
                 status = first_line(out)
                 if status == "STATUS: READY":
                     res = _py_bin(
@@ -729,12 +952,18 @@ def drive_job(
                     )
 
             elif stage == "gate":
-                res = _py_bin(hub, "gate", "--project", project, job_id, check=False)
+                res = _py_bin(
+                    hub, "gate", "--project", project, job_id,
+                    check=False, env=_checks_env(hub, pcfg),
+                )  # fmt: skip
                 if res.returncode == 0:
                     _py_bin(
-                        hub, "job", "advance", "--project", project, job_id, "review"
+                        hub, "job", "advance", "--project", project, job_id, "verify"
                     )
-                elif res.returncode == 1:
+                # Python itself exits 1 on a crash: a failure counts only with its line.
+                elif res.returncode == 1 and re.search(
+                    r"^GATE: FAIL\b", res.stdout, re.M
+                ):
                     nxt = (
                         "needs-human" if job["round"] >= job["round_limit"] else "build"
                     )
@@ -747,6 +976,9 @@ def drive_job(
                     raise Paused(
                         "error", res.stderr.strip() or f"gate error ({res.returncode})"
                     )
+
+            elif stage == "verify":
+                _verify_stage(hub, project, pcfg, job, override)
 
             elif stage == "review":
                 rd = job_dir / f"round-{job['round']}"
@@ -1117,6 +1349,12 @@ def cmd_resume(
                     f"{project}/{job_id} paused in {stage}; --reviewer is for review"
                 )
             base = pcfg["roles"].get(stage) or pcfg["roles"]["build"]
+        elif stage == "verify" and not job.get("checks_commit"):
+            if reviewer:
+                raise FabrikmstaError(
+                    f"{project}/{job_id} paused in verify; --reviewer is for review"
+                )
+            base = pcfg["roles"].get("verifier") or {}
         else:
             raise FabrikmstaError(
                 f"{project}/{job_id} paused in {stage}, which runs no model; resume without --account"

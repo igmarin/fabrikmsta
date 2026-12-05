@@ -53,6 +53,34 @@ def _write_plan(job_dir: Path, ids: list[str] | None = None) -> None:
     (job_dir / "plan.md").write_text(f"# Plan\n\n{sections}")
 
 
+def _write_checks(job_dir: Path, body: str = "echo ok\n") -> Path:
+    """What a verifier leaves: one <ID>.sh per criterion in the default checks_dir."""
+    job = json.loads((job_dir / "job.json").read_text())
+    checks = Path(job["worktree"]) / ".fabrikmsta" / "checks"
+    checks.mkdir(parents=True, exist_ok=True)
+    for c in json.loads((job_dir / "criteria.json").read_text()):
+        (checks / f"{c['id']}.sh").write_text("#!/usr/bin/env bash\n" + body)
+    return checks
+
+
+def _verify(fx: HubFixture, job_dir: Path, body: str = "echo ok\n") -> int:
+    """The verify stage by hand: checks once per job, then bin/verify; its exit code."""
+    if not json.loads((job_dir / "job.json").read_text()).get("checks_commit"):
+        _write_checks(job_dir, body)
+        res = fx.run_bin("job", "record-checks", "--project", "demo", job_dir.name)
+        if res.returncode:
+            raise AssertionError(res.stderr)
+    return fx.run_bin("verify", "--project", "demo", job_dir.name).returncode
+
+
+def _verify_to_review(fx: HubFixture, job_dir: Path) -> None:
+    if _verify(fx, job_dir) != 0:
+        raise AssertionError("verify did not pass")
+    res = fx.run_bin("job", "advance", "--project", "demo", job_dir.name, "review")
+    if res.returncode:
+        raise AssertionError(res.stderr)
+
+
 def _plan_to_build(fx: HubFixture, job_dir: Path) -> None:
     """Do the plan stage by hand: write plan.md and advance the job to build."""
     _write_plan(job_dir)
@@ -164,10 +192,11 @@ class TestJobSpine(unittest.TestCase):
         )
         self.assertEqual(
             self.fx.run_bin(
-                "job", "advance", "--project", "demo", job_id, "review"
+                "job", "advance", "--project", "demo", job_id, "verify"
             ).returncode,
             0,
         )
+        _verify_to_review(self.fx, job_dir)
         self.assertEqual(self._job(job_id)["stage_commit"], self._head(wt))  # AC-6
 
         _reviews(job_dir, "PASS")
@@ -203,8 +232,9 @@ class TestJobSpine(unittest.TestCase):
         )
         self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
         self.assertEqual(
-            run("job", "advance", "--project", "demo", job_id, "review").returncode, 0
+            run("job", "advance", "--project", "demo", job_id, "verify").returncode, 0
         )
+        _verify_to_review(self.fx, job_dir)
         _reviews(job_dir, "CHANGES")
         res = run("job", "advance", "--project", "demo", job_id, "ready")
         self.assertEqual(res.returncode, 1)
@@ -362,11 +392,12 @@ class TestJobSpine(unittest.TestCase):
         self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
         (job_dir / "build.md").write_text("STATUS: READY\n")
         run = self.fx.run_bin
-        for step in ("gate", "review"):
-            if step == "review":
+        for step in ("gate", "verify"):
+            if step == "verify":
                 self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
             res = run("job", "advance", "--project", "demo", job_id, step)
             self.assertEqual(res.returncode, 0, res.stderr)
+        _verify_to_review(self.fx, job_dir)
         _reviews(job_dir, "CHANGES")
         res = run("job", "advance", "--project", "demo", job_id, "build")
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -399,11 +430,12 @@ class TestJobSpine(unittest.TestCase):
             run("job", "advance", "--project", "demo", job_id, "gate").returncode, 0
         )
         self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
-        res = run("job", "advance", "--project", "demo", job_id, "review")
+        res = run("job", "advance", "--project", "demo", job_id, "verify")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._job(job_id)["stop_reason"], "approval: build")
         res = run("job", "approve", "--project", "demo", job_id)
         self.assertEqual(res.returncode, 0, res.stderr)
+        _verify_to_review(self.fx, job_dir)
         _reviews(job_dir, "PASS")
         res = run("job", "advance", "--project", "demo", job_id, "merging")
         self.assertEqual(res.returncode, 1)
@@ -415,10 +447,11 @@ class TestJobSpine(unittest.TestCase):
         self.fx.add_pr(99, self._job(job_id)["branch"], draft=True)
         (job_dir / "build.md").write_text("STATUS: READY\n")
         run = self.fx.run_bin
-        for step in ("gate", "review", "ready"):
-            if step == "review":
+        for step in ("gate", "verify", "ready"):
+            if step == "verify":
                 self.assertEqual(run("gate", "--project", "demo", job_id).returncode, 0)
             if step == "ready":
+                _verify_to_review(self.fx, job_dir)
                 _reviews(job_dir, "PASS")
             res = run("job", "advance", "--project", "demo", job_id, step)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -796,6 +829,255 @@ class TestPlanStageAndDraftPr(unittest.TestCase):
         res = self._advance(job_dir, "gate")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._job(job_dir)["stage"], "gate")
+
+
+def _git(wt: Path, *args: str, check: bool = True) -> str:
+    return subprocess.run(
+        ["git", "-C", str(wt), *args], check=check, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class TestVerifyStage(unittest.TestCase):
+    """#28: gate -> verify -> review; the verifier's checks and how verify leaves."""
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo", concurrency=1)
+
+    def _job(self, job_dir: Path) -> dict:
+        return json.loads((job_dir / "job.json").read_text())
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess:
+        return self.fx.run_bin(*args)
+
+    def _advance(
+        self, job_dir: Path, stage: str, *extra: str
+    ) -> subprocess.CompletedProcess:
+        return self._run(
+            "job", "advance", "--project", "demo", job_dir.name, stage, *extra
+        )
+
+    def _record(self, job_dir: Path) -> subprocess.CompletedProcess:
+        return self._run("job", "record-checks", "--project", "demo", job_dir.name)
+
+    def _at_verify(self, num: int = 30, title: str = "Verify job") -> tuple[Path, Path]:
+        """A job whose gate passed: stage verify, round 1, worktree clean."""
+        self.fx.set_issue(num, title=title)
+        res = self._run("job", "create", "--project", "demo", str(num))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job_dir = self.fx.hub / "state" / "demo" / "jobs" / res.stdout.strip()
+        _plan_to_build(self.fx, job_dir)
+        wt = Path(self._job(job_dir)["worktree"])
+        (wt / "hello.txt").write_text("hello\n")
+        _git(wt, "add", "hello.txt")
+        _git(wt, "commit", "-m", "hello")
+        _git(wt, "push", "-u", "origin", "HEAD")
+        (job_dir / "build.md").write_text("STATUS: READY\n")
+        for step in ("gate", "verify"):
+            if step == "verify":
+                self.assertEqual(
+                    self._run("gate", "--project", "demo", job_dir.name).returncode, 0
+                )
+            res = self._advance(job_dir, step)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_dir)["stage"], "verify")
+        return job_dir, wt
+
+    def _assert_refused(self, job_dir: Path, wt: Path, *names: str) -> str:
+        head = _git(wt, "rev-parse", "HEAD")
+        res = self._record(job_dir)
+        self.assertEqual(res.returncode, 1, res.stdout)
+        for name in names:
+            self.assertIn(name, res.stderr)
+        self.assertIsNone(self._job(job_dir).get("checks_commit"))
+        self.assertEqual(_git(wt, "rev-parse", "HEAD"), head)  # nothing committed
+        return res.stderr
+
+    def test_record_checks_commits_only_checks_dir_and_records_the_commit(self) -> None:
+        job_dir, wt = self._at_verify()
+        _write_checks(job_dir)
+        res = self._record(job_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job = self._job(job_dir)
+        head = _git(wt, "rev-parse", "HEAD")
+        self.assertEqual(len(job["checks_commit"]), 40)
+        self.assertEqual((job["checks_commit"], job["stage_commit"]), (head, head))
+        self.assertEqual(
+            _git(wt, "show", "--name-only", "--format=%s", "HEAD").splitlines(),
+            [
+                "test: acceptance checks for #30",
+                "",
+                ".fabrikmsta/checks/AC-1.sh",
+                ".fabrikmsta/checks/AC-2.sh",
+            ],
+        )
+        self.assertEqual(
+            _git(wt, "rev-parse", f"origin/{job['branch']}"), head
+        )  # pushed
+        self.assertEqual(_git(wt, "status", "--porcelain"), "")
+        again = self._record(job_dir)  # once per job
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("already has checks_commit", again.stderr)
+
+    def test_a_verifier_that_touches_anything_outside_checks_dir_is_refused(
+        self,
+    ) -> None:
+        # AC-2 and its variants: an edit, a path with spaces, a rename, a deleted
+        # tracked file and a new untracked file, each named in the message.
+        cases = {
+            "edit": (
+                lambda wt: (wt / "README.md").write_text("# Hacked\n"),
+                ["README.md"],
+            ),
+            "spaces": (
+                lambda wt: (
+                    (wt / "notes dir").mkdir(),
+                    (wt / "notes dir" / "a b.txt").write_text("x"),
+                ),
+                ["notes dir/a b.txt"],
+            ),
+            "rename": (
+                lambda wt: (wt / "protected.txt").rename(wt / "moved.txt"),
+                ["protected.txt", "moved.txt"],
+            ),
+            "delete": (lambda wt: (wt / "hello.txt").unlink(), ["hello.txt"]),
+            "untracked": (
+                lambda wt: (wt / "extra.py").write_text("x = 1\n"),
+                ["extra.py"],
+            ),
+        }
+        for i, (case, (touch, names)) in enumerate(cases.items()):
+            with self.subTest(case=case):
+                job_dir, wt = self._at_verify(40 + i, f"Outside {case}")
+                _write_checks(job_dir)
+                touch(wt)
+                err = self._assert_refused(job_dir, wt, *names)
+                self.assertIn("outside .fabrikmsta/checks", err)
+                # The job leaves verify for the next one (concurrency 1).
+                res = self._run(
+                    "job", "pause", "--project", "demo", job_dir.name, "error"
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_a_verifier_that_commits_or_hides_an_edit_is_refused(self) -> None:
+        job_dir, wt = self._at_verify()
+        _write_checks(job_dir)
+        _git(wt, "add", "-A")
+        _git(wt, "commit", "-m", "checks by the verifier")
+        self._assert_refused(job_dir, wt, "HEAD moved", "must not commit")
+        _git(wt, "reset", "-q", "--hard", "HEAD~1")
+        _write_checks(job_dir)
+        _git(wt, "update-index", "--skip-worktree", "README.md")
+        (wt / "README.md").write_text("# Hidden edit\n")
+        self.assertEqual(_git(wt, "status", "--porcelain", "--", "README.md"), "")
+        self._assert_refused(job_dir, wt, "README.md", "skip-worktree")
+
+    def test_checks_the_build_wrote_first_are_refused_and_base_checks_are_not(
+        self,
+    ) -> None:
+        # Base already has an earlier job's check: it stays in the repo, not an error.
+        repo = self.fx.repo
+        (repo / ".fabrikmsta" / "checks").mkdir(parents=True)
+        (repo / ".fabrikmsta" / "checks" / "AC-9.sh").write_text("echo old\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "earlier job's check")
+        _git(repo, "push", "origin", "main")
+        job_dir, wt = self._at_verify(31, "Base checks")
+        _write_checks(job_dir)
+        self.assertEqual(self._record(job_dir).returncode, 0)
+        self._run("job", "pause", "--project", "demo", job_dir.name, "error")
+
+        job_dir, wt = self._at_verify(32, "Builder checks")
+        # The builder's commit already put a check in checks_dir before the verifier ran.
+        job = self._job(job_dir)
+        (wt / ".fabrikmsta" / "checks" / "AC-1.sh").write_text("exit 0\n")
+        _git(wt, "add", "-A")
+        _git(wt, "commit", "-m", "builder check")
+        job["stage_commit"] = _git(wt, "rev-parse", "HEAD")
+        (job_dir / "job.json").write_text(json.dumps(job))
+        _write_checks(job_dir)
+        self._assert_refused(
+            job_dir, wt, "already held files before the verifier ran",
+            ".fabrikmsta/checks/AC-1.sh",
+        )  # fmt: skip
+
+    def test_every_criterion_needs_a_check_even_without_steps(self) -> None:
+        # ISSUE_BODY has no steps to verify: AC-2 still needs its script.
+        job_dir, wt = self._at_verify()
+        (_write_checks(job_dir) / "AC-2.sh").unlink()
+        self._assert_refused(job_dir, wt, "no check for AC-2")
+
+    def test_verify_moves_only_with_evidence_that_matches_the_target(self) -> None:
+        job_dir, wt = self._at_verify()
+        res = self._advance(job_dir, "review")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("no checks_commit", res.stderr)
+        self.assertEqual(_verify(self.fx, job_dir, "echo nope\nexit 1\n"), 1)
+        res = self._advance(job_dir, "review")
+        self.assertIn("criteria failed: AC-1, AC-2", res.stderr)
+        res = self._advance(job_dir, "needs-human")
+        self.assertIn("needs --reason", res.stderr)
+        res = self._advance(job_dir, "needs-human", "--reason", "rounds-exhausted")
+        self.assertIn("rounds are left", res.stderr)
+        # A new commit after verify: its evidence no longer names HEAD.
+        (wt / "late.txt").write_text("x")
+        _git(wt, "add", "late.txt")
+        _git(wt, "commit", "-m", "late")
+        self.assertIn("commit mismatch", self._advance(job_dir, "build").stderr)
+        _git(wt, "reset", "-q", "--hard", "HEAD~1")
+        res = self._advance(job_dir, "build")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_dir)["round"], 2)
+
+    def test_no_progress_waits_at_needs_human_with_its_stop_reason(self) -> None:
+        job_dir, wt = self._at_verify()
+        self.assertEqual(_verify(self.fx, job_dir, "echo nope\nexit 1\n"), 1)
+        res = self._advance(job_dir, "needs-human", "--reason", "no-progress")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job = self._job(job_dir)
+        self.assertEqual(
+            (job["stage"], job["stop_reason"]), ("needs-human", "no-progress")
+        )
+        self.assertEqual(job["stage_commit"], _git(wt, "rev-parse", "HEAD"))
+        self.assertIn("no-progress in round 1", (job_dir / "decision.md").read_text())
+        status = [
+            c["body"]
+            for c in self.fx.issue_comments(30)
+            if c["body"].startswith(STATUS)
+        ]
+        self.assertIn("- Stage: needs-human", status[-1])
+        self.assertIn("- Stop reason: no-progress", status[-1])
+        self.assertIn("- Criteria passing: 0 of 2", status[-1])
+        # feedback leaves it as before, and the stop reason goes.
+        res = self.fx.run_bin(
+            "job", "feedback", "--project", "demo", job_dir.name, stdin_text="again"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_dir)["stop_reason"], None)
+
+    def test_the_status_comment_knows_verify_and_both_stop_reasons(self) -> None:
+        job = _load_job_module()
+        self.assertIn("verify", job.TRANSITIONS)
+        for reason in ("no-progress", "rounds-exhausted"):
+            body = job.status_body(
+                {"stage": "verify", "stop_reason": reason}, self.fx.tmp, {}
+            )
+            self.assertIn("- Stage: verify", body)
+            self.assertIn(f"- Stop reason: {reason}", body)
+
+    def test_a_record_paused_for_the_old_build_stop_still_returns_to_review(
+        self,
+    ) -> None:
+        # Before #28 the build stop held the job before review: paused_from review,
+        # no checks_commit, no evidence. Approve takes it to review as before.
+        job_dir, _wt = self._at_verify()
+        job = self._job(job_dir)
+        job.update(stage="paused", paused_from="review", stop_reason="approval: build")
+        (job_dir / "job.json").write_text(json.dumps(job))
+        res = self._run("job", "approve", "--project", "demo", job_dir.name)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._job(job_dir)["stage"], "review")
 
 
 class TestStatusComment(unittest.TestCase):
