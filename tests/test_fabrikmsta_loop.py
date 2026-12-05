@@ -1123,7 +1123,20 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
     def test_quota_or_other_error_does_not_fall_back(self) -> None:
         # AC-6: quota (exit 3) and any other error (exit 1) stop the stage.
         cases = (("FAKE-QUOTA: out of credit", "quota-paused"), ("broke", "error"))
+
+        def restore_fake_claude() -> None:
+            # Undo _fail_fable_with. Run before each sub-test and at cleanup, not
+            # at the end of a sub-test body: a failed assertion skips the end, and
+            # the next sub-test would then wrap the wrapper and wait forever.
+            real = self.fx.fake_bin / "claude-real"
+            if real.exists():
+                (self.fx.fake_bin / "claude").unlink()
+                real.rename(self.fx.fake_bin / "claude")
+            (self.fx.hub / "claude-calls.log").unlink(missing_ok=True)
+
+        self.addCleanup(restore_fake_claude)
         for i, (text, reason) in enumerate(cases, 1):
+            restore_fake_claude()
             with self.subTest(text=text):
                 calls = self._fail_fable_with(text)
                 self.fx.set_issue(16 + i, title=f"No fallback {i}")
@@ -1140,10 +1153,6 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
                     (job["stage"], job["paused_from"], job["stop_reason"]),
                     ("paused", "review", reason),
                 )
-                # reset for the next subtest
-                (self.fx.fake_bin / "claude").unlink()
-                (self.fx.fake_bin / "claude-real").rename(self.fx.fake_bin / "claude")
-                calls.unlink()
 
     def test_account_not_allowed_fails_before_any_model_call(self) -> None:
         # AC-2 / CUJ 4: claude-b is defined in config.json but not allowed here.

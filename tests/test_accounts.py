@@ -753,5 +753,72 @@ class TestReviewerProviderThroughTheLoader(unittest.TestCase):
         self.assertIn("'codex'", msg)
 
 
+class TestMalformedAccountsThroughTheCommands(unittest.TestCase):
+    """A non-object account (or `accounts`) is one clear line, never a traceback."""
+
+    CASES = (
+        ("number", {"claude-a": 5}),
+        ("null", {"claude-a": None}),
+        ("list", {"claude-a": ["provider"]}),
+        ("string", {"claude-a": "claude"}),
+        ("accounts-is-a-list", ["claude-a"]),
+        ("accounts-is-null", None),
+    )
+    COMMANDS = (
+        ("fabrikmsta", "status"),
+        ("fabrikmsta", "run", "--project", "demo"),
+        ("job", "queue", "--project", "demo"),
+    )
+
+    def setUp(self) -> None:
+        self.fx = HubFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.register_project("demo")
+        for name in ("fabrikmsta", "doctor", "run-agent"):
+            dest = self.fx.hub / "bin" / name
+            shutil.copy(REAL_HUB / "bin" / name, dest)
+            os.chmod(dest, 0o755)
+        self.cfg_path = self.fx.hub / "config.json"
+        self.good = json.loads(self.cfg_path.read_text())
+
+    def _write(self, accounts: object) -> None:
+        self.cfg_path.write_text(json.dumps({**self.good, "accounts": accounts}))
+
+    def test_each_command_fails_in_one_line_without_a_traceback(self) -> None:
+        for label, accounts in self.CASES:
+            self._write(accounts)
+            for cmd in self.COMMANDS:
+                with self.subTest(case=label, command=" ".join(cmd)):
+                    res = self.fx.run_bin(*cmd)
+                    err = res.stderr.strip()
+                    self.assertNotEqual(res.returncode, 0, res.stdout + err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertEqual(len(err.splitlines()), 1, err)
+                    self.assertIn("config.json", err)
+                    if label.startswith("accounts-"):
+                        self.assertIn('"accounts"', err)
+                    else:
+                        self.assertIn('"claude-a"', err)
+                    self.assertIn("JSON object", err)
+
+    def test_doctor_still_reports_the_same_cases_cleanly(self) -> None:
+        for label, accounts in self.CASES:
+            self._write(accounts)
+            with self.subTest(case=label):
+                res = self.fx.run_bin("doctor")
+                self.assertEqual(res.returncode, 2, res.stderr + res.stdout)
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertIn("[fail]", res.stdout)
+                self.assertIn("config.json", res.stdout)
+                self.assertIn("JSON object", res.stdout)
+
+    def test_doctor_and_the_runner_use_the_same_wording(self) -> None:
+        self._write({"claude-a": 5})
+        problem = _accounts.accounts_problem(json.loads(self.cfg_path.read_text()))
+        self.assertIsNotNone(problem)
+        self.assertIn(problem, self.fx.run_bin("doctor").stdout)
+        self.assertIn(problem, self.fx.run_bin("fabrikmsta", "status").stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

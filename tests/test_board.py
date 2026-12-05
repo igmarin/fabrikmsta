@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -652,6 +653,21 @@ class TestBoard(unittest.TestCase):
             "/state",
         ):
             self.assertFalse(_board.serve_path_allowed(bad), bad)
+
+
+class TestDashboardGrid(unittest.TestCase):
+    def test_the_board_grid_has_no_hard_coded_column_count(self) -> None:
+        # The page renders one <section class="col"> per stage column. A number in
+        # the CSS drifts when a stage is added or removed; auto flow follows the
+        # sections the script emits.
+        page = (REAL_HUB / "dashboard.html").read_text()
+        rule = re.search(r"\.board\s*\{([^}]*)\}", page)
+        self.assertIsNotNone(rule)
+        body = rule.group(1)
+        self.assertIsNone(re.search(r"repeat\(\s*\d", body), body)
+        self.assertIn("grid-auto-flow: column", body)
+        self.assertIn("grid-auto-columns", body)
+        self.assertNotIn("grid-template-columns", body)
 
 
 IDS = {"AC-1", "AC-2"}
