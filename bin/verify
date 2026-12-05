@@ -133,8 +133,8 @@ def check_script(
 
 
 @contextlib.contextmanager
-def fresh_checkout(wt: Path, job_dir: Path, commit: str) -> Iterator[Path]:
-    """Yield a clean detached checkout of commit in a new folder under job_dir.
+def fresh_checkout(wt: Path, parent: Path, prefix: str, commit: str) -> Iterator[Path]:
+    """Yield a clean detached checkout of commit in a new folder under parent.
 
     Ignored, excluded, skip-worktree and uncommitted files of the worktree are
     absent there, so the checks see what the evidence names. The checkout is
@@ -157,7 +157,10 @@ def fresh_checkout(wt: Path, job_dir: Path, commit: str) -> Iterator[Path]:
             f"HEAD of {wt} ({commit!r}) is not a commit to check out; repair the "
             "worktree or recreate the job"
         )
-    path = Path(tempfile.mkdtemp(prefix="fresh-checkout-", dir=job_dir))
+    # Not under state/: the records repository commits with `add -A`, so a
+    # checkout left by a killed verify would copy the project source into it.
+    parent.mkdir(parents=True, exist_ok=True)
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
     try:
         # Repository hooks are project code: none may run during the checkout.
         git(
@@ -411,7 +414,9 @@ def run_verify(project: str, job_id: str) -> int:
     commit = git(wt, "rev-parse", "HEAD").stdout.strip()
     rows = []
     with (
-        fresh_checkout(wt, job_dir, commit) if fresh else contextlib.nullcontext(wt)
+        fresh_checkout(wt, hub / "worktrees" / project, f"verify-{job_id}-", commit)
+        if fresh
+        else contextlib.nullcontext(wt)
     ) as cwd:
         for c in criteria:
             command = f"bash {checks_dir}/{c['id']}.sh"

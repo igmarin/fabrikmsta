@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -551,8 +553,11 @@ class TestFreshCheckout(unittest.TestCase):
     def _leftovers(self) -> tuple[list[str], list[str]]:
         """Fresh checkouts still registered with git, and still on disk."""
         listed = self._git("worktree", "list", "--porcelain")
-        registered = [x for x in listed.splitlines() if "fresh-checkout-" in x]
-        return registered, [p.name for p in self.job_dir.glob("fresh-checkout-*")]
+        prefix = f"verify-{self.job_id}-"
+        registered = [x for x in listed.splitlines() if prefix in x]
+        return registered, [
+            p.name for p in self.fx.hub.glob(f"worktrees/demo/{prefix}*")
+        ]
 
     # AC-1
     def test_git_ignored_file_is_absent(self) -> None:
@@ -622,7 +627,7 @@ class TestFreshCheckout(unittest.TestCase):
         code, rows = self._verify()
         self.assertEqual(code, want, self.last.stderr)
         ran_in = Path(rows[0]["observed"].splitlines()[0])
-        self.assertTrue(ran_in.name.startswith("fresh-checkout-"), ran_in)
+        self.assertTrue(ran_in.name.startswith(f"verify-{self.job_id}-"), ran_in)
         self.assertNotEqual(ran_in.resolve(), self.wt.resolve())
         self.assertFalse(ran_in.exists())
         self.assertEqual(self._leftovers(), ([], []))
@@ -674,10 +679,41 @@ class TestFreshCheckout(unittest.TestCase):
             with (
                 self.subTest(value=value),
                 self.assertRaises(mod.FabrikmstaError),
-                mod.fresh_checkout(self.wt, self.job_dir, value),
+                mod.fresh_checkout(self.wt, self.fx.tmp, "verify-", value),
             ):
                 self.fail("no checkout may be made")
-        self.assertEqual(self._leftovers(), ([], []))
+        self.assertEqual(list(self.fx.tmp.glob("verify-*")), [])
+
+    def test_checkout_left_by_a_killed_verify_stays_out_of_the_records_repo(
+        self,
+    ) -> None:
+        # state/<project> is the records repository, committed with `add -A`.
+        records = self.fx.hub / "state" / "demo"
+        git = ["git", "-C", str(records), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        (records / ".gitignore").write_text(".lock\nrunning.json\n*.tmp\n")
+        self._criteria("AC-1")
+        self._check("AC-1", "exit 0")
+        self._commit("checks")
+        self._fresh(True)
+        subprocess.run([*git, "add", "-A", "."], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "records"], check=True)
+        mod = load_verify_mod()
+        during: list[str] = []
+
+        def killed_here(script: Path, cwd: Path, timeout: int) -> tuple[int, str]:
+            # What a SIGKILL at this moment would leave for the next record commit.
+            status = [*git, "status", "--porcelain", "--untracked-files=all"]
+            during.append(subprocess.run(status, capture_output=True, text=True).stdout)
+            return 0, ""
+
+        with (
+            mock.patch.dict(os.environ, self.fx.env, clear=True),
+            mock.patch.object(mod, "run_check", killed_here),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            mod.run_verify("demo", self.job_id)
+        self.assertEqual(during, [""])
 
     # AC-4
     def test_evidence_names_the_checked_out_commit(self) -> None:
