@@ -887,7 +887,8 @@ def _cap_line(hub: Path, project: str, cap: int) -> str | None:
         for p in list_projects(hub)
         for j in _read_jobs(hub, p)[0]
         if j.get("stage") == "ready"
-        and j.get("stop_reason") in {"pr-draft", "pr-ready"}
+        # A tuple compares with ==, so a malformed stop_reason (list, number) never counts.
+        and j.get("stop_reason") in ("pr-draft", "pr-ready")
     ]
     if len(waiting) < cap:
         return None
@@ -1301,21 +1302,31 @@ def _waiting_table(hub: Path, projects: list[str]) -> list[str]:
         jobs, bad = _read_jobs(hub, p)
         errors += [f"{p}: ERROR: {e}" for e in bad]
         for j in jobs:
-            if j.get("stage") not in WAITING:
+            # One bad record is an error line; it must not hide the other waiting jobs.
+            try:
+                if j.get("stage") not in WAITING:
+                    continue
+                secs, waited = _waited(j, now)
+                attempts = j.get("attempts") or [{}]
+                row = (
+                    p,
+                    f"#{j.get('issue')}",
+                    str(j.get("stage")),
+                    j.get("stop_reason") or str(j.get("stage")),
+                    waited,
+                    _criteria_passing(hub, p, j),
+                    str(j.get("round")),
+                    attempts[-1].get("account") or "-",
+                    _moves_on(p, j),
+                )
+                if not all(isinstance(c, str) for c in row):
+                    raise TypeError("a column is not text")
+            except (AttributeError, TypeError, KeyError, ValueError) as exc:
+                errors.append(
+                    f"{p}: ERROR: {j.get('id')}: unreadable record "
+                    f"({type(exc).__name__})"
+                )
                 continue
-            secs, waited = _waited(j, now)
-            attempts = j.get("attempts") or [{}]
-            row = (
-                p,
-                f"#{j.get('issue')}",
-                str(j.get("stage")),
-                j.get("stop_reason") or str(j.get("stage")),
-                waited,
-                _criteria_passing(hub, p, j),
-                str(j.get("round")),
-                attempts[-1].get("account") or "-",
-                _moves_on(p, j),
-            )
             found.append((-secs, row))
     if not found:
         return ["Nothing is waiting on you.", *errors]

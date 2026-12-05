@@ -195,6 +195,33 @@ class TestWaitingStatus(unittest.TestCase):
             out, r"(?m)^demo: ERROR: invalid JSON in .*033-corrupt/job\.json"
         )
 
+    def _assert_bad_record_is_one_error_line(self, **fields) -> None:
+        self._job("demo", "061-ok")
+        self._job("other", "062-bad", **fields)
+        res = self.fx.run_bin("fabrikmsta", "status")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertNotIn("Traceback", res.stderr + res.stdout)
+        rows, out = self._status()
+        self.assertEqual([r[1] for r in rows], ["#61"])
+        self.assertRegex(
+            out, r"(?m)^other: ERROR: 062-bad: unreadable record \(\w+Error\)$"
+        )
+
+    def test_attempts_entry_not_an_object_is_an_error_line(self) -> None:
+        self._assert_bad_record_is_one_error_line(attempts=[5])
+
+    def test_attempts_entry_null_is_an_error_line(self) -> None:
+        self._assert_bad_record_is_one_error_line(attempts=[None])
+
+    def test_stop_reason_number_is_an_error_line(self) -> None:
+        self._assert_bad_record_is_one_error_line(stop_reason=5)
+
+    def test_stop_reason_list_is_an_error_line(self) -> None:
+        self._assert_bad_record_is_one_error_line(stop_reason=["x"])
+
+    def test_account_not_text_is_an_error_line(self) -> None:
+        self._assert_bad_record_is_one_error_line(attempts=[{"account": 7}])
+
     def test_nothing_waiting(self) -> None:
         self._job("demo", "041-running", stage="build", stop_reason=None, ended=None)
         res = self.fx.run_bin("fabrikmsta", "status")

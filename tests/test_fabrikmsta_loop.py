@@ -1254,6 +1254,16 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         (line,) = self._cap_lines(res.stdout)
         self.assertIn(waiting, line)
 
+    def test_cap_skips_a_record_whose_stop_reason_is_not_a_string(self) -> None:
+        self._set_cap(1)
+        self._jobs_elsewhere(("ready", ["pr-ready"]), ("ready", 5))
+        self.fx.set_issue(60, title="Not held by a bad record")
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertNotIn("Traceback", res.stderr + res.stdout)
+        self.assertEqual(self._demo_jobs(), ["001-not-held-by-a"])
+        self.assertEqual(self._cap_lines(res.stdout), [])
+
     def test_cap_missing_from_config_is_three(self) -> None:
         self._set_cap(None)
         self._jobs_elsewhere(*[("ready", "pr-draft")] * 3)
