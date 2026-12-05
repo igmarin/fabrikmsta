@@ -117,7 +117,8 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
     The file's own name is the project name, so a file cannot claim another
     project's accounts. Profile names are expanded by `_accounts.expand_profiles`,
     then every role, reviewer and fallback account is checked by
-    `_accounts.validate_project` here, so no caller can skip it.
+    `_accounts.validate_project` here, so no caller can skip it. A project
+    without at least one reviewer does not load.
     """
     from _accounts import (  # _accounts imports this module
         expand_profiles,
@@ -144,6 +145,14 @@ def load_project_config(hub: Path, project: str) -> dict[str, Any]:
             f'own file name, so set "name" to "{project}" or remove it'
         )
     _check_stops(where, cfg)
+    reviewers = cfg.get("reviewers")
+    if not isinstance(reviewers, dict) or not reviewers:
+        # Owner decision O1 on #25: an empty review stage would pass every PR unreviewed.
+        raise FabrikmstaError(
+            f'{where} has no reviewers; add a "reviewers" map with at least one '
+            'entry, e.g. "reviewers": {"code": "reviewer-cross"}; see '
+            "projects/_template.json"
+        )
     cfg.setdefault("env_allow", [])
     repo = cfg.get("repo_path")
     if not repo:

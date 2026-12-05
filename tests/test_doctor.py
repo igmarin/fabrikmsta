@@ -36,7 +36,7 @@ class TestDoctor(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(detail, "exit 1")
 
-    def test_used_providers_walks_roles_routing_and_fallbacks(self) -> None:
+    def test_used_providers_walks_roles_reviewers_and_fallbacks(self) -> None:
         accounts = {
             "claude-a": {"provider": "claude"},
             "codex-a": {"provider": "codex"},
@@ -45,16 +45,16 @@ class TestDoctor(unittest.TestCase):
         }
         pcfg = {
             "roles": {
-                "intake": {
+                "verifier": {
                     "account": "claude-a",
                     "model": "fable",
                     "fallback": [{"account": "gw", "model": "opus"}],
                 },
                 "build": {"account": "codex-a", "model": "gpt-6.1-terra"},
             },
-            "routing": {"low": {"code": {"account": "mlx-local", "model": "q"}}},
-            "surface_reviewers": {
-                "ui": {"ux": {"account": "claude-a", "model": "sonnet"}}
+            "reviewers": {
+                "code": {"account": "mlx-local", "model": "q"},
+                "ux": {"account": "claude-a", "model": "sonnet"},
             },
         }
         self.assertEqual(
@@ -63,7 +63,7 @@ class TestDoctor(unittest.TestCase):
         )
         self.assertEqual(
             self.mod.used_providers(
-                [{"roles": {"intake": {"account": "claude-a", "model": "fable"}}}],
+                [{"roles": {"verifier": {"account": "claude-a", "model": "fable"}}}],
                 accounts,
             ),
             {"claude"},
@@ -160,9 +160,9 @@ class DoctorHub:
         self.edit_config(
             lambda c: c["accounts"]["codex-a"].update(env={"CODEX_HOME": "~/.codex-a"})
         )
-        # Routing and surface reviewers use the local mlx model server, which the
-        # machine running the tests may or may not have.
-        self.edit_project(lambda p: p.update(routing={}, surface_reviewers={}))
+        # Only claude and codex: the machine running the tests may not have a
+        # local mlx model server.
+        self.edit_project(lambda p: p.update(reviewers={"code": "reviewer-cross"}))
 
     def edit_config(self, fn) -> None:
         path = self.fx.hub / "config.json"
@@ -300,7 +300,7 @@ class TestDoctorGateway(DoctorHubCase):
         def use_it(p) -> None:
             if "gw" not in p["allowed_accounts"]:
                 p["allowed_accounts"].append("gw")
-            p["roles"]["spec"]["account"] = "gw"
+            p["roles"]["verifier"]["account"] = "gw"
 
         self.hub.edit_config(add_account)
         self.hub.edit_project(use_it)
@@ -388,7 +388,7 @@ class TestDoctorEffort(DoctorHubCase):
         for effort in ("low", "medium", "high", "xhigh", "max"):
             with self.subTest(effort=effort):
                 self.hub.edit_project(
-                    lambda p, e=effort: p["roles"]["spec"].update(effort=e)
+                    lambda p, e=effort: p["roles"]["verifier"].update(effort=e)
                 )
                 self.assertEqual(self.hub.run().returncode, 0)
 
@@ -409,23 +409,25 @@ class TestDoctorEffort(DoctorHubCase):
             self.assertIn(effort, res.stderr)
 
     def test_typo_in_a_role_fails_with_its_path(self) -> None:  # AC-5
-        self.hub.edit_project(lambda p: p["roles"]["spec"].update(effort="hgih"))
+        self.hub.edit_project(lambda p: p["roles"]["verifier"].update(effort="hgih"))
         res = self.hub.run()
         self.assertEqual(res.returncode, 2)
-        line = self.hub.lines(res, "roles.spec")[0]
+        line = self.hub.lines(res, "roles.verifier")[0]
         self.assertTrue(line.startswith("[fail]"))
         self.assertIn("'hgih'", line)
 
-    def test_typo_in_a_fallback_and_routing_entry_fails(self) -> None:  # AC-5
+    def test_typo_in_a_fallback_and_reviewer_entry_fails(self) -> None:  # AC-5
         def typos(p) -> None:
-            p["roles"]["intake"]["fallback"][0]["effort"] = "hgih"
-            p["routing"] = {"low": {"code": {"profile": "builder", "effort": 3}}}
+            p["roles"]["verifier"]["fallback"] = [
+                {"profile": "builder", "effort": "hgih"}
+            ]
+            p["reviewers"] = {"code": {"profile": "builder", "effort": 3}}
 
         self.hub.edit_project(typos)
         res = self.hub.run()
         self.assertEqual(res.returncode, 2)
-        self.assertTrue(self.hub.lines(res, "roles.intake.fallback[0]"))
-        self.assertTrue(self.hub.lines(res, "routing.low.code"))
+        self.assertTrue(self.hub.lines(res, "roles.verifier.fallback[0]"))
+        self.assertTrue(self.hub.lines(res, "reviewers.code"))
 
     def test_typo_in_a_profile_fails(self) -> None:  # AC-5
         self.hub.edit_config(
@@ -553,7 +555,7 @@ class TestDoctorMalformed(DoctorHubCase):
                 lambda p: p["roles"]["build"].update(fallback="x")
             ),
             "effort a dict": project(
-                lambda p: p["roles"]["spec"].update(effort={"a": 1})
+                lambda p: p["roles"]["verifier"].update(effort={"a": 1})
             ),
             "records_remote a list": project(lambda p: p.update(records_remote=[])),
         }

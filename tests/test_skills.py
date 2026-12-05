@@ -83,7 +83,7 @@ class TestSkills(unittest.TestCase):
     def test_missing_skills_walks_nested_fallbacks(self) -> None:
         pcfg = {
             "roles": {
-                "intake": {
+                "verifier": {
                     "provider": "claude",
                     "model": "fable",
                     "fallback": [

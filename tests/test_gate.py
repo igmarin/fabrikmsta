@@ -21,13 +21,6 @@ class TestGate(unittest.TestCase):
             "job", "create", "--project", "demo", "1"
         ).stdout.strip()
         self.job_dir = self.fx.hub / "state" / "demo" / "jobs" / self.job_id
-        (self.job_dir / "intake.md").write_text(
-            "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n"
-        )
-        self.fx.run_bin("route", "--project", "demo", self.job_id)
-        self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "spec")
-        (self.job_dir / "spec.md").write_text("# Spec\n")
-        self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "build")
         self.job = json.loads((self.job_dir / "job.json").read_text())
         self.wt = Path(self.job["worktree"])
 
@@ -91,13 +84,6 @@ class TestGateChecksAndSecurity(unittest.TestCase):
             "job", "create", "--project", "demo", "1"
         ).stdout.strip()
         self.job_dir = self.fx.hub / "state" / "demo" / "jobs" / self.job_id
-        (self.job_dir / "intake.md").write_text(
-            "DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- Ok.\n"
-        )
-        self.fx.run_bin("route", "--project", "demo", self.job_id)
-        self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "spec")
-        (self.job_dir / "spec.md").write_text("# Spec\n")
-        self.fx.run_bin("job", "advance", "--project", "demo", self.job_id, "build")
         self.wt = Path(self._job()["worktree"])
         self.checks = self.wt / ".fabrikmsta" / "checks"
 

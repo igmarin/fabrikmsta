@@ -24,10 +24,7 @@ from _common import (
 )
 
 STAGE_ROLE = {
-    "intake": "intake",
-    "spec": "spec",
     "build": "build",
-    "approve": "approver",
 }
 WAITING = {"needs-info", "needs-human"}
 # Stages where the job waits for the owner (bin/job WAITING minus nothing: it stops there).
@@ -149,8 +146,8 @@ def _last_error(
 
 
 def _waiting_reason(job_dir: Path, stage: str) -> str | None:
-    if stage == "needs-info":
-        return _first_line_of_section(job_dir / "intake.md", "Questions")
+    if stage == "needs-info":  # bin/job writes the parse error there
+        return _first_line_of_section(job_dir / "needs-info.md", "Why")
     if stage == "needs-human":
         decision = job_dir / "decision.md"
         reason = _first_line_of_section(
@@ -166,9 +163,11 @@ def _waiting_reason(job_dir: Path, stage: str) -> str | None:
     return None
 
 
-def _review_status(job_dir: Path, job: dict[str, Any]) -> dict[str, str]:
+def _review_status(
+    job_dir: Path, job: dict[str, Any], reviewers: Any
+) -> dict[str, str]:
     status: dict[str, str] = {}
-    for reviewer in (job.get("agents") or {}).get("reviewers", {}):
+    for reviewer in reviewers if isinstance(reviewers, dict) else {}:
         head = (
             first_line(job_dir / f"round-{job['round']}" / f"review-{reviewer}.md")
             or ""
@@ -256,11 +255,9 @@ def job_view(
             "%Y-%m-%dT%H:%M:%SZ"
         )
 
+    reviewers = pcfg.get("reviewers") or {}
     if stage == "review":
-        engine: Any = {
-            r: _engine(s, accounts)
-            for r, s in ((job.get("agents") or {}).get("reviewers") or {}).items()
-        }
+        engine: Any = {r: _engine(s, accounts) for r, s in reviewers.items()}
     elif running and running_file and running_file.get("engine"):
         engine = _engine(running_file["engine"], accounts)
     elif stage in STAGE_ROLE:
@@ -283,7 +280,7 @@ def job_view(
         "account": _last_account(job),
         "criteria_passing": _criteria_passing(job_dir),
         "waiting_since": _waiting_since(job),
-        "review_status": _review_status(job_dir, job),
+        "review_status": _review_status(job_dir, job, reviewers),
     }
 
 
@@ -312,7 +309,7 @@ def _role_row(
 def roles_summary(
     pcfg: dict[str, Any], accounts: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """One row per role, per routing risk, and per surface reviewer, for the roles panel.
+    """One row per role and per reviewer, for the roles panel.
 
     `accounts` is config.json "accounts", used to show each account's provider.
     Entries are already expanded by the loader; `pcfg["profiles_used"]` says
@@ -321,29 +318,14 @@ def roles_summary(
     used = pcfg.get("profiles_used") or {}
     rows = [
         _role_row(r, spec, accounts, used.get(f"roles.{r}"))
-        for r in ("intake", "spec", "build", "approver")
+        for r in ("plan", "build", "verifier")
         if isinstance(spec := (pcfg.get("roles") or {}).get(r), dict)
     ]
-    for risk, reviewers in (pcfg.get("routing") or {}).items():
-        for name, spec in (reviewers or {}).items():
-            rows.append(
-                _role_row(
-                    f"review:{risk}" if name == "code" else f"review:{risk}:{name}",
-                    spec,
-                    accounts,
-                    used.get(f"routing.{risk}.{name}"),
-                )
-            )
-    for surface, reviewers in (pcfg.get("surface_reviewers") or {}).items():
-        for name, spec in (reviewers or {}).items():
-            rows.append(
-                _role_row(
-                    f"{surface}→{name}",
-                    spec,
-                    accounts,
-                    used.get(f"surface_reviewers.{surface}.{name}"),
-                )
-            )
+    rows += [
+        _role_row(f"review:{name}", spec, accounts, used.get(f"reviewers.{name}"))
+        for name, spec in (pcfg.get("reviewers") or {}).items()
+        if isinstance(spec, dict)
+    ]
     return rows
 
 

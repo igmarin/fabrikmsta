@@ -36,7 +36,6 @@ from _common import (
     load_global_config,
     load_json,
     load_project_config,
-    parse_header,
     project_state_dir,
     run_cmd,
     utc_now,
@@ -441,6 +440,11 @@ def _render_prompt(
     proj_prompt = hub / "projects" / project / "prompts" / template_name
     base_prompt = hub / "prompts" / template_name
     src = proj_prompt if proj_prompt.exists() else base_prompt
+    if not src.exists():
+        raise FabrikmstaError(
+            f"no prompt {template_name} in prompts/ or projects/{project}/prompts/; "
+            "add it, or rename the role or reviewer to one that has a prompt"
+        )
     text = src.read_text()
     for k, v in vars_map.items():
         text = text.replace(f"{{{{{k}}}}}", str(v))
@@ -448,6 +452,33 @@ def _render_prompt(
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text)
     return dest
+
+
+def _earlier_rounds(job_dir: Path, rnd: int) -> str:
+    """A list of every earlier round's result files, not only the last round's."""
+    keep = ("checks.md", "checks.log", "evidence.json")
+    lines = [
+        f"- `{p}`"
+        for n in range(1, rnd)
+        if (job_dir / f"round-{n}").is_dir()
+        for p in sorted((job_dir / f"round-{n}").iterdir())
+        if p.name in keep or (p.name.startswith("review-") and p.suffix == ".md")
+    ]
+    return "\n".join(lines) or "- none: no earlier round left results"
+
+
+def _criteria_text(job_dir: Path) -> str:
+    """The ticket's criteria from criteria.json, each text exactly as the ticket has it."""
+    try:
+        criteria = load_json(job_dir / "criteria.json")
+        blocks = [
+            f"### {c['id']}\n\n{c['text']}"
+            + "".join(f"\n- Step to verify: {s}" for s in c.get("steps") or [])
+            for c in criteria
+        ]
+    except (FabrikmstaError, TypeError, KeyError, AttributeError):
+        return "(criteria.json is missing or unreadable: report STATUS: BLOCKED)"
+    return "\n\n".join(blocks)
 
 
 def _stage_vars(
@@ -464,6 +495,11 @@ def _stage_vars(
         "PREV_ROUND": max(job["round"] - 1, 0),
         "PR": job.get("pr") or "-",
         "OUTPUT_FILE": str(output_file),
+        "CHECKS_DIR": (pcfg.get("checks_dir") or ".fabrikmsta/checks").strip("/"),
+        "EARLIER_ROUNDS": _earlier_rounds(job_dir, job["round"]),
+        # Last: the ticket's text is put in after every other variable, so a
+        # `{{...}}` inside a criterion stays as the ticket wrote it.
+        "CRITERIA": _criteria_text(job_dir),
     }
 
 
@@ -493,8 +529,8 @@ def _run_role(
     for spec in attempts:  # fail on a missing skill or account before any model call
         if not isinstance(spec.get("account"), str):
             raise FabrikmstaError(
-                f"{job['id']} {stage}: an entry has no account ({spec!r}); a job "
-                f"routed before accounts existed needs `bin/route` run again"
+                f"{job['id']} {stage}: an entry has no account ({spec!r}); name "
+                f"one from allowed_accounts in projects/{project}.json"
             )
         for entry in attempt_skills(spec, role_spec):
             load_skill(entry, hub)
@@ -580,12 +616,25 @@ def drive_job(
     """
     pcfg = load_project_config(hub, project)
     roles = pcfg["roles"]
-    repo = Path(pcfg["repo_path"])
 
     while True:
         job_dir = jobs_dir(hub, project) / job_id
         job = load_json(job_dir / "job.json")
         stage = job["stage"]
+        if stage == "needs-info":
+            # The owner answers by editing the ticket; bin/job parses it again.
+            res = _py_bin(
+                hub, "job", "advance", "--project", project, job_id, "build",
+                check=False,
+            )  # fmt: skip
+            if res.returncode == 0:
+                _commit_stage(hub, project, job_id, f"{job_id} needs-info r0 -> build")
+                continue
+            print(
+                f"[{project}/{job_id}] still waits for info: "
+                f"{res.stderr.strip().removeprefix('job: ')}",
+                flush=True,
+            )
         if stage in TERMINAL_OR_WAIT:
             reason = job.get("stop_reason") or ""
             if reason.startswith("approval: "):
@@ -618,64 +667,7 @@ def drive_job(
         )
         keep_running = False
         try:
-            if stage == "needs-info":
-                _py_bin(hub, "job", "advance", "--project", project, job_id, "intake")
-                continue
-
-            if stage == "intake":
-                out = job_dir / "intake.md"
-                _run_role(
-                    hub,
-                    project,
-                    pcfg,
-                    job,
-                    "intake",
-                    "intake.md",
-                    roles["intake"],
-                    "read-only",
-                    out,
-                    repo,
-                )
-                decision = parse_header(out).get("DECISION")
-                if decision == "ACCEPT":
-                    _py_bin(hub, "route", "--project", project, job_id)
-                    _py_bin(hub, "job", "advance", "--project", project, job_id, "spec")
-                elif decision == "NEEDS-INFO":
-                    _py_bin(
-                        hub,
-                        "job",
-                        "advance",
-                        "--project",
-                        project,
-                        job_id,
-                        "needs-info",
-                    )
-                elif decision == "REJECT":
-                    _py_bin(
-                        hub, "job", "advance", "--project", project, job_id, "rejected"
-                    )
-                else:
-                    raise FabrikmstaError(
-                        f"{job_id}: invalid intake DECISION {decision!r}"
-                    )
-
-            elif stage == "spec":
-                out = job_dir / "spec.md"
-                _run_role(
-                    hub,
-                    project,
-                    pcfg,
-                    job,
-                    "spec",
-                    "spec-writer.md",
-                    roles["spec"],
-                    "read-only",
-                    out,
-                    Path(job["worktree"]),
-                )
-                _py_bin(hub, "job", "advance", "--project", project, job_id, "build")
-
-            elif stage == "build":
+            if stage == "build":
                 out = job_dir / "build.md"
                 _run_role(
                     hub,
@@ -729,9 +721,7 @@ def drive_job(
 
             elif stage == "review":
                 rd = job_dir / f"round-{job['round']}"
-                reviewers: dict[str, dict[str, str]] = (job.get("agents") or {}).get(
-                    "reviewers", {}
-                )
+                reviewers: dict[str, dict[str, Any]] = pcfg["reviewers"]
                 pending = {
                     r: spec
                     for r, spec in reviewers.items()
@@ -762,10 +752,9 @@ def drive_job(
                 _py_bin(hub, "job", "sync", "--project", project, job_id)
                 synced = load_json(job_dir / "job.json")
                 changes = [r for r, v in synced["reviews"].items() if v == "CHANGES"]
-                if not changes:
-                    _py_bin(
-                        hub, "job", "advance", "--project", project, job_id, "approve"
-                    )
+                if not changes:  # on to the job's end; no approver (#25)
+                    end = "merging" if end_in_force(job, pcfg) == "merge" else "ready"
+                    _py_bin(hub, "job", "advance", "--project", project, job_id, end)
                 else:
                     nxt = (
                         "needs-human"
@@ -774,48 +763,14 @@ def drive_job(
                     )
                     _py_bin(hub, "job", "advance", "--project", project, job_id, nxt)
 
-            elif stage == "approve":
-                out = job_dir / "decision.md"
-                _run_role(
-                    hub,
-                    project,
-                    pcfg,
-                    job,
-                    "approve",
-                    "approver.md",
-                    roles["approver"],
-                    "read-only",
-                    out,
-                    Path(job["worktree"]),
-                )
-                dec = first_line(out)
-                if dec == "APPROVE":
-                    if end_in_force(job, pcfg) == "merge":
-                        _py_bin(hub, "job", "merge", "--project", project, job_id)
-                    else:
-                        _py_bin(
-                            hub, "job", "advance", "--project", project, job_id, "ready"
-                        )
-                elif dec == "ESCALATE":
-                    _py_bin(
-                        hub,
-                        "job",
-                        "advance",
-                        "--project",
-                        project,
-                        job_id,
-                        "needs-human",
-                    )
-                else:
-                    raise FabrikmstaError(
-                        f"{job_id}: invalid decision.md header {dec!r}"
-                    )
-
             elif stage == "merging":
                 _py_bin(hub, "job", "merge", "--project", project, job_id)
 
             else:
-                raise FabrikmstaError(f"{job_id}: unhandled stage {stage}")
+                raise FabrikmstaError(
+                    f"{job_id}: stage {stage} no longer exists (the runner removed "
+                    f"it); `fabrikmsta status --project {project}` lists the job"
+                )
         except BaseException as exc:
             if isinstance(exc, Paused) and stage in PAUSABLE:
                 try:
@@ -900,6 +855,16 @@ def _cap_line(hub: Path, project: str, cap: int) -> str | None:
     )
 
 
+def _create(hub: Path, project: str, issue: int | str) -> str:
+    """Create a job for `issue` and commit its record (it may wait at needs-info)."""
+    job_id = _py_bin(
+        hub, "job", "create", "--project", project, str(issue)
+    ).stdout.strip()
+    stage = load_json(jobs_dir(hub, project) / job_id / "job.json")["stage"]
+    _commit_stage(hub, project, job_id, f"{job_id} create r0 -> {stage}")
+    return job_id
+
+
 def cmd_run(hub: Path, project: str, issue: int | None) -> int:
     pcfg = load_project_config(hub, project)
     concurrency = int(pcfg["concurrency"])
@@ -920,12 +885,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
         if line:
             print(line, flush=True)
             return 1
-        job_id = (
-            existing_id
-            or _py_bin(
-                hub, "job", "create", "--project", project, str(issue)
-            ).stdout.strip()
-        )
+        job_id = existing_id or _create(hub, project, issue)
         if job_id in held:
             print(f"{project}/{job_id}: left alone, see above", file=sys.stderr)
             return 1
@@ -966,9 +926,7 @@ def cmd_run(hub: Path, project: str, issue: int | None) -> int:
                             print(line, flush=True)
                         capped = True
                         continue
-                    new_id = _py_bin(
-                        hub, "job", "create", "--project", project, num
-                    ).stdout.strip()
+                    new_id = _create(hub, project, num)
                     touched.append(new_id)
                     active[pool.submit(drive_job, hub, project, new_id)] = new_id
             if not active:
@@ -1117,7 +1075,7 @@ def cmd_resume(
     if account:
         resolve_account(gcfg, pcfg, account)  # names the account and the project
         if stage == "review":
-            reviewers = (job.get("agents") or {}).get("reviewers", {})
+            reviewers = pcfg["reviewers"]
             if reviewer not in reviewers:
                 raise FabrikmstaError(
                     f"{project}/{job_id} paused in review: name the reviewer whose account "
@@ -1137,7 +1095,7 @@ def cmd_resume(
         if not isinstance(base.get("account"), str):
             raise FabrikmstaError(
                 f"{project}/{job_id} {stage}: the role has no account ({base!r}); "
-                "a job routed before accounts existed needs `bin/route` run again"
+                f"name one from allowed_accounts in projects/{project}.json"
             )
         was = gcfg["accounts"].get(base["account"], {}).get("provider")
         now = gcfg["accounts"][account].get("provider")

@@ -224,10 +224,13 @@ class TestBoard(unittest.TestCase):
 
     def test_waiting_reasons(self) -> None:
         d = self._job(stage="needs-info")
-        (d / "intake.md").write_text(
-            "DECISION: NEEDS-INFO\n\n## Questions\n- Which DB?\n"
+        (d / "needs-info.md").write_text(
+            "# Needs info\n\n## Why\nno 'Acceptance criteria' heading in the issue body\n"
         )
-        self.assertEqual(self._view()["waiting_reason"], "Which DB?")
+        self.assertEqual(
+            self._view()["waiting_reason"],
+            "no 'Acceptance criteria' heading in the issue body",
+        )
         d = self._job(stage="needs-human")
         (d / "decision.md").write_text(
             "ESCALATE\n\n## Why\nRisky.\n\n## For the Human\nApprove the CI change.\n"
@@ -262,21 +265,26 @@ class TestBoard(unittest.TestCase):
         )
 
     def test_roles_summary_lists_fallback_and_skill_names(self) -> None:
+        self.pcfg["roles"]["verifier"]["fallback"] = [
+            {"account": "claude-a", "model": "sonnet"}
+        ]
         rows = _board.roles_summary(self.pcfg, {"claude-a": {"provider": "claude"}})
-        intake = next(r for r in rows if r["role"] == "intake")
+        verifier = next(r for r in rows if r["role"] == "verifier")
         self.assertEqual(
-            (intake["account"], intake["provider"]), ("claude-a", "claude")
+            (verifier["account"], verifier["provider"]), ("claude-a", "claude")
         )
         self.assertEqual(
-            (intake["model"], intake["effort"], intake["fallback"]),
-            ("fable", "medium", ["opus"]),
+            (verifier["model"], verifier["profile"], verifier["fallback"]),
+            ("opus", "reviewer-cross", ["sonnet"]),
         )
         build = next(r for r in rows if r["role"] == "build")
         self.assertEqual(build["skills"], ["rust-best-practices"])
-        roles = [r["role"] for r in rows]
-        self.assertIn("review:low", roles)
-        self.assertIn("ui→ux", roles)
-        self.assertIn("security→security", roles)
+        reviewers = {r["role"]: r for r in rows if r["role"].startswith("review:")}
+        self.assertEqual(list(reviewers), ["review:code", "review:security"])
+        self.assertEqual(
+            (reviewers["review:code"]["model"], reviewers["review:code"]["profile"]),
+            ("opus", "reviewer-cross"),
+        )
 
     def test_state_roles_carry_resolved_values_and_profile_name(self) -> None:
         # AC-8: through the loader, as /api/state does.
@@ -287,8 +295,8 @@ class TestBoard(unittest.TestCase):
             (build["account"], build["model"], build["effort"], build["profile"]),
             ("codex-a", "gpt-6.1-terra", "medium", "builder"),
         )
-        self.assertEqual(rows["spec"]["profile"], None)  # spelled out, no profile
-        self.assertEqual(rows["spec"]["model"], "sonnet")
+        self.assertEqual(rows["review:code"]["profile"], "reviewer-cross")
+        self.assertEqual(rows["review:code"]["model"], "opus")
 
     def test_build_state_skips_unreadable_jobs(self) -> None:
         self._job("001-ok")
@@ -605,7 +613,7 @@ class TestBoard(unittest.TestCase):
             "/",
             "/dashboard.html",
             "/api/state",
-            "/state/demo/jobs/001/intake.md",
+            "/state/demo/jobs/001/criteria.json",
         ):
             self.assertTrue(_board.serve_path_allowed(ok), ok)
         for bad in (

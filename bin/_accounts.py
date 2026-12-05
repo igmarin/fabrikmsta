@@ -19,9 +19,7 @@ Shapes this module reads (all plain dicts from JSON):
     pcfg["allowed_accounts"] = ["<account name>", ...]   # missing means none allowed
     pcfg["env_allow"] = ["VAR_NAME", ...]                # optional
     pcfg["roles"][<role>] = {"account": "<name>", ..., "fallback": [{"account": ...}]}
-    pcfg["reviewers"][<reviewer>] = {"account": "<name>", ...}   # optional map
-    pcfg["routing"][<risk>][<reviewer>], pcfg["surface_reviewers"][<surface>][<reviewer>]
-        = {"account": "<name>", ...}   # old maps, validated the same way
+    pcfg["reviewers"][<reviewer>] = {"account": "<name>", ...}
     gcfg["profiles"] = {
         "<profile name>": {"account": "<name>", "model": "<model>", "effort": "<optional>"},
     }
@@ -168,40 +166,29 @@ def classify(provider: str, error_text: str, gcfg: dict[str, Any]) -> str:
 def _slots(
     pcfg: dict[str, Any],
 ) -> tuple[list[tuple[str, Any, Any]], list[str]]:
-    """Return ((path, holder, key) for every role, reviewer, routing and surface
-    reviewer entry, where `holder[key]` is the entry; problems).
+    """Return ((path, holder, key) for every role and reviewer entry, where
+    `holder[key]` is the entry; problems).
 
     The one walk over the sections, shared by profile expansion and validation.
-    A section or group of the wrong JSON type goes into problems with its path
-    instead of crashing the walk.
+    A section of the wrong JSON type goes into problems with its path instead
+    of crashing the walk.
     """
     slots: list[tuple[str, Any, Any]] = []
     problems = []
-    for section in ("roles", "reviewers", "routing", "surface_reviewers"):
+    for section in ("roles", "reviewers"):
         entries = pcfg.get(section, {})
         if not isinstance(entries, dict):
             problems.append(f"{section}: must be a JSON object, got {entries!r}")
             continue
-        if section in ("roles", "reviewers"):
-            slots += [(f"{section}.{key}", entries, key) for key in entries]
-            continue
-        # routing.<risk>.<reviewer> and surface_reviewers.<surface>.<reviewer>:
-        # bin/route copies these into job.json, so they name accounts too.
-        for group, members in entries.items():
-            if not isinstance(members, dict):
-                problems.append(
-                    f"{section}.{group}: must be a JSON object, got {members!r}"
-                )
-                continue
-            slots += [(f"{section}.{group}.{k}", members, k) for k in members]
+        slots += [(f"{section}.{key}", entries, key) for key in entries]
     return slots, problems
 
 
 def _account_entries(
     pcfg: dict[str, Any],
 ) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
-    """Return ((path, entry) for every role, reviewer, routing and surface
-    reviewer, and each of their fallbacks; problems).
+    """Return ((path, entry) for every role and reviewer, and each of their
+    fallbacks; problems).
 
     Malformed parts (a section, entry or fallback of the wrong JSON type) go
     into problems with their path instead of crashing the walk.
@@ -277,8 +264,7 @@ def _profile(profiles: dict[str, Any], name: Any, where: str) -> dict[str, Any]:
 def expand_profiles(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of `pcfg` with every profile reference replaced by its entry.
 
-    Wherever a role, reviewer, routing or surface reviewer entry, or a
-    `fallback` item, is allowed, a JSON string is the name of a profile in
+    Wherever a role or reviewer entry, or a `fallback` item, is allowed, a JSON string is the name of a profile in
     `gcfg["profiles"]` and becomes a copy of that profile. A JSON object
     without a `"profile"` key is kept as written. An object with
     `"profile": "<name>"` starts from that profile and its other keys override
@@ -368,10 +354,8 @@ def _foreign_secrets(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> list[str]:
 def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
     """Check the accounts and variables project `pcfg` asks for.
 
-    Walks every entry under `pcfg["roles"]` and `pcfg["reviewers"]`, and every
-    `pcfg["routing"][<risk>][<reviewer>]` and
-    `pcfg["surface_reviewers"][<surface>][<reviewer>]` (until #25 removes
-    them), including each `fallback` entry, and calls `resolve` on its `account`. An entry
+    Walks every entry under `pcfg["roles"]` and `pcfg["reviewers"]`,
+    including each `fallback` entry, and calls `resolve` on its `account`. An entry
     without an `account` key is bad too, so an old `provider`-only file cannot
     run on a default; so is an entry of the wrong JSON type, and an account
     `env` value that is not a string. Also refuses an `env_allow` name that is
