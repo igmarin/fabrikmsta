@@ -50,6 +50,7 @@
       "model-unavailable": ["model .*not (found|available|supported)", "overloaded"]
     }
   },
+  "max_waiting_prs": 3,
   "ports": { "base": 5100, "step": 10 },
   "providers": {
     "claude": { "cmd": "claude" },
