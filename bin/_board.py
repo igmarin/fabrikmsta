@@ -24,6 +24,7 @@ from _common import (
 )
 
 STAGE_ROLE = {
+    "plan": "plan",
     "build": "build",
 }
 WAITING = {"needs-info", "needs-human"}

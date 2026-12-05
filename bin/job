@@ -41,7 +41,9 @@ MARKER = "<!-- fabrikmsta -->"
 STATUS_MARKER = "<!-- fabrikmsta:status -->"
 
 TRANSITIONS: dict[str, set[str]] = {
-    "needs-info": {"build", "rejected"},
+    "needs-info": {"plan", "rejected"},
+    # plan -> build needs plan.md; a record already in build never comes back here.
+    "plan": {"build", "paused"},
     "build": {"gate", "needs-human", "paused"},
     "gate": {"review", "build", "needs-human", "paused"},
     # After review the job goes to its end: ready (draft-pr, ready-pr) or merging.
@@ -50,11 +52,13 @@ TRANSITIONS: dict[str, set[str]] = {
     "merging": {"merged", "needs-human"},
     "needs-human": {"build", "rejected"},
     # Only back to the stage it left (`paused_from`); `advance` enforces that.
-    "paused": {"build", "gate", "review", "ready", "merging"},
+    "paused": {"plan", "build", "gate", "review", "ready", "merging"},
 }
 # (from, to) -> the stop it passes. The job waits paused at the start of `to`
-# until `job approve`: after a gate PASS for build, after every review round for review.
+# until `job approve`: after plan.md for plan, after a gate PASS for build, after
+# every review round for review.
 APPROVAL_STOPS = {
+    ("plan", "build"): "plan",
     ("gate", "review"): "build",
     ("review", "ready"): "review",
     ("review", "merging"): "review",
@@ -119,6 +123,10 @@ def status_body(job: dict[str, Any], job_dir: Path, accounts: Any) -> str:
             f"- Account: {_known(_last_account(job), accounts)}",
         ]
     )
+
+
+class PrNotOpened(FabrikmstaError):
+    """`gh pr create` failed; `main` exits 2 so the driver pauses the job."""
 
 
 class JobContext:
@@ -402,7 +410,7 @@ class JobContext:
         job["stage"], job["ended"] = "needs-info", utc_now()
 
     def _start(self, job: dict[str, Any]) -> None:
-        """Create the job's worktree from origin/<base> and enter round 1 of build."""
+        """Create the job's worktree from origin/<base> and enter round 1 at plan."""
         run_cmd(["git", "fetch", "origin", self.base], cwd=self.repo)
         wt = Path(job["worktree"])
         wt.parent.mkdir(parents=True, exist_ok=True)
@@ -420,7 +428,7 @@ class JobContext:
         )
         # save_wip needs a commit to reset to even in round 1's build.
         job["stage_commit"] = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
-        job["stage"] = "build"
+        job["stage"] = "plan"
         self._next_round(job)
 
     def _next_round(self, job: dict[str, Any]) -> None:
@@ -428,6 +436,65 @@ class JobContext:
         self.round_dir(job).mkdir(parents=True, exist_ok=True)
         job["gate"] = None
         job["reviews"] = {}
+
+    def _check_plan(self, d: Path) -> None:
+        """plan.md has exactly one `## <ID>` section per criterion in criteria.json."""
+        plan = d / "plan.md"
+        require(
+            plan.exists(),
+            f"plan.md is missing in {d}; the plan stage writes it before any build",
+        )
+        require(
+            (d / "criteria.json").exists(),
+            f"criteria.json is missing in {d}; reject the job and label the issue again",
+        )
+        ids = [c["id"] for c in json.loads((d / "criteria.json").read_text())]
+        found = re.findall(r"^##[ \t]+([^\s:]+)", plan.read_text(), re.MULTILINE)
+        problems = [
+            f"{label}: {', '.join(names)}"
+            for label, names in (
+                ("missing", [i for i in ids if i not in found]),
+                ("not in criteria.json", [f for f in found if f not in ids]),
+            )
+            if names
+        ]
+        require(
+            not problems,
+            "plan.md needs one `## <ID>` section per criterion in criteria.json "
+            f"({'; '.join(problems)}); run the plan stage again",
+        )
+
+    def _open_pr(self, job: dict[str, Any]) -> tuple[int, str]:
+        """The one open PR from the job's branch, opened as a draft when there is none."""
+
+        def listed() -> list[dict[str, Any]]:
+            return self.gh_json(
+                "pr", "list", "--head", job["branch"], "--state", "open",
+                "--json", "number,url",
+            )  # fmt: skip
+
+        prs = listed()
+        if not prs:  # a builder or an earlier run may have opened one already
+            body = (
+                f"Closes #{job['issue']}\n\nOpened by fabrikmsta for job {job['id']}."
+            )
+            try:
+                self.gh(
+                    "pr", "create", "--draft", "--base", self.base,
+                    "--head", job["branch"], "--title", job["title"], "--body", body,
+                )  # fmt: skip
+            except FabrikmstaError as exc:
+                raise PrNotOpened(
+                    f"could not open the draft PR for {job['branch']} ({exc}); check "
+                    "`gh auth status` and that the branch is on GitHub, then "
+                    f"`fabrikmsta resume {self.project}/{job['id']}`"
+                ) from exc
+            prs = listed()
+        require(
+            len(prs) == 1,
+            f"expected 1 open PR from {job['branch']}, found {len(prs)}",
+        )
+        return prs[0]["number"], prs[0]["url"]
 
     def _check_reviews_done(self, job: dict[str, Any]) -> None:
         rd = self.round_dir(job)
@@ -517,7 +584,7 @@ class JobContext:
             if stage not in WAITING:  # leaving a review stop for `ready` takes no slot
                 self.require_slot(job["id"])
 
-        elif old == "needs-info":  # -> build: the owner edited the ticket
+        elif old == "needs-info":  # -> plan: the owner edited the ticket
             self.require_slot(job["id"])
             try:
                 self._criteria(job, self.write_issue_md(job))
@@ -527,6 +594,9 @@ class JobContext:
                 ) from exc
             self._start(job)
             self.label("issue", job["issue"], remove=self.labels["needs_info"])
+
+        elif old == "plan" and stage == "build":
+            self._check_plan(d)
 
         elif old == "build" and stage == "gate":
             status = first_line(d / "build.md")
@@ -554,22 +624,8 @@ class JobContext:
                 head == remote_sha,
                 f"{job['branch']} not pushed: local {head[:7]} != origin {remote_sha[:7] or 'missing'}",
             )
-            if not job["pr"]:
-                prs = self.gh_json(
-                    "pr",
-                    "list",
-                    "--head",
-                    job["branch"],
-                    "--state",
-                    "open",
-                    "--json",
-                    "number,url",
-                )
-                require(
-                    len(prs) == 1,
-                    f"expected 1 open PR from {job['branch']}, found {len(prs)}",
-                )
-                job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
+            if not job["pr"]:  # the first build; later rounds keep this PR
+                job["pr"], job["pr_url"] = self._open_pr(job)
 
         elif old == "build":  # -> needs-human
             status = first_line(d / "build.md")
@@ -1117,6 +1173,9 @@ def main(argv: list[str] | None = None) -> None:
             )
         elif args.cmd == "summary":
             ctx.cmd_summary(args.jobs)
+    except PrNotOpened as exc:
+        print(f"job: {exc}", file=sys.stderr)
+        sys.exit(2)
     except FabrikmstaError as exc:
         die(str(exc))
     finally:

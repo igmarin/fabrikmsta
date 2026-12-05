@@ -34,6 +34,14 @@ GIT_ID = {
 }
 
 
+def planner_to(real: Path) -> str:
+    """Lines for a wrapping fake codex: hand the planner call to the real fake."""
+    return (
+        'if "**planner**" in sys.argv[-1].splitlines()[0]:\n'
+        f"    os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])\n"
+    )
+
+
 def git(cwd: Path, *args: str, check: bool = True) -> str:
     return subprocess.run(
         ["git", "-C", str(cwd), *args], check=check, capture_output=True, text=True
@@ -67,7 +75,9 @@ print(json.dumps({{"result": "VERDICT: PASS\\n\\n## Summary\\n- Review ok.\\n", 
 """)
         os.chmod(claude_bin, 0o755)
 
-        # Fake codex handles builder: commits, pushes branch, creates draft PR in gh_state, writes build.md
+        # Fake codex is the planner (read-only: its plan is its last message, which
+        # run-agent saves) and the builder (commits, pushes, writes build.md). The
+        # runner, not the builder, opens the PR (#26).
         codex_bin = self.fx.fake_bin / "codex"
         codex_bin.write_text(f"""#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -75,9 +85,15 @@ from pathlib import Path
 
 args = sys.argv[1:]
 with open({str(self.calls)!r}, "a") as f:
-    f.write(json.dumps({{"bin": "codex", "model": args[args.index("-m") + 1], "first": args[-1].splitlines()[0], "env": dict(os.environ)}}) + "\\n")
+    f.write(json.dumps({{"bin": "codex", "model": args[args.index("-m") + 1], "sandbox": args[args.index("-s") + 1], "first": args[-1].splitlines()[0], "env": dict(os.environ)}}) + "\\n")
 wt = Path(args[args.index("-C") + 1])
 prompt = args[-1]
+if "**planner**" in prompt.splitlines()[0]:
+    criteria = json.loads((Path(args[args.index("--add-dir") + 1]) / "criteria.json").read_text())
+    plan = "# Plan\\n\\n" + "".join(f"## {{c['id']}}\\n\\n- Do it.\\n\\n" for c in criteria)
+    Path(args[args.index("-o") + 1]).write_text(plan)
+    print(json.dumps({{"usage": {{"input_tokens": 5, "output_tokens": 5}}}}))
+    sys.exit(0)
 out_file = prompt.split("Write your final build report to `", 1)[1].split("`", 1)[0]
 branch = subprocess.run(["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
 with (wt / "hello.txt").open("a") as f:  # a new commit in every round
@@ -85,12 +101,6 @@ with (wt / "hello.txt").open("a") as f:  # a new commit in every round
 subprocess.run(["git", "-C", str(wt), "add", "hello.txt"], check=True)
 subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat: add hello"], check=True, capture_output=True)
 subprocess.run(["git", "-C", str(wt), "push", "-u", "origin", branch], check=True, capture_output=True)
-
-gh_state_path = Path({str(self.fx.gh_state)!r})
-gh_state = json.loads(gh_state_path.read_text())
-if not any(p["head"] == branch for p in gh_state["prs"]):
-    gh_state["prs"].append({{"number": 42, "url": "https://github.com/igmarin/demo/pull/42", "head": branch, "isDraft": True, "state": "OPEN"}})
-gh_state_path.write_text(json.dumps(gh_state))
 
 Path(out_file).write_text("STATUS: READY\\n\\n# Build: Round 1\\n\\n## Summary\\n- Added hello.txt.\\n")
 print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
@@ -143,19 +153,20 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
                 f"{jid} review r1 -> ready",
                 f"{jid} gate r1 -> review",
                 f"{jid} build r1 -> gate",
-                f"{jid} create r0 -> build",
+                f"{jid} plan r1 -> build",
+                f"{jid} create r0 -> plan",
             ],
         )
         for line in log:
             self.assertRegex(line, rf"^{jid} \S+ r\d+ -> \S+$")
         self.assertEqual(
             [(a["role"], a["outcome"]) for a in job["attempts"]],
-            [("build", "ok"), ("review-code", "ok")],
+            [("plan", "ok"), ("build", "ok"), ("review-code", "ok")],
         )
-        # AC-7: the providers saw only the builder and the reviewer, no other role.
+        # AC-7: the providers saw only the planner, the builder and the reviewer.
         self.assertEqual(
             [(c["bin"], c["first"].split("**")[1]) for c in self._calls()],
-            [("codex", "builder"), ("claude", "code reviewer")],
+            [("codex", "planner"), ("codex", "builder"), ("claude", "code reviewer")],
         )
         self.assertEqual(
             (job_dir / "decision.md").read_text().splitlines()[0], "READY"
@@ -184,7 +195,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
         self.assertEqual(
             log[-2:],
-            [f"{jid} needs-info r0 -> build", f"{jid} create r0 -> needs-info"],
+            [f"{jid} needs-info r0 -> plan", f"{jid} create r0 -> needs-info"],
         )
 
     def test_builder_prompt_holds_every_criterion_unchanged(self) -> None:
@@ -333,7 +344,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             ("paused", "approval: review", "ready"),
         )
         self.assertEqual(job["stops_in_force"], ["review"])
-        self.assertEqual(self._roles_run(job), ["build", "review-code"])
+        self.assertEqual(self._roles_run(job), ["plan", "build", "review-code"])
         self.assertTrue(self._pr()["isDraft"])  # not marked ready before he approves
         self.assertFalse(any(c[:2] == ["pr", "comment"] for c in self._gh_calls()))
         log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
@@ -426,6 +437,89 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             (self.fx.hub / "state/demo/jobs" / job_id / "job.json").read_text()
         )
 
+    # ---- plan stage and the runner's draft PR (#26) -------------------------
+
+    def _roles_called(self) -> list[str]:
+        return [c["first"].split("**")[1] for c in self._calls() if "first" in c]
+
+    def _pr_creates(self) -> list[list[str]]:
+        return [c for c in self._gh_calls() if c[:2] == ["pr", "create"]]
+
+    def test_plan_stop_waits_with_plan_md_then_approve_builds(self) -> None:
+        # AC-1 (CUJ 1, first half) and AC-2.
+        self._set_project(stops=["plan"])
+        job = self._run_one(60, "Plan stop")
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"]),
+            ("paused", "approval: plan", "build"),
+        )
+        job_dir = self.fx.hub / "state/demo/jobs" / job["id"]
+        plan = (job_dir / "plan.md").read_text()
+        self.assertIn("## AC-1", plan)
+        self.assertEqual(self._roles_called(), ["planner"])  # no build call
+        # AC-2: the plan role ran read-only, in the telemetry and in the provider call.
+        tel = json.loads((job_dir / "logs" / "plan-r1.json").read_text())
+        self.assertEqual((tel["stage"], tel["mode"]), ("plan", "read-only"))
+        self.assertEqual(self._calls()[0]["sandbox"], "read-only")
+        self.assertIn("Write no code", (job_dir / "logs/plan-r1.prompt.md").read_text())
+
+        res = self._approve(job["id"])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        job = self._job_by_id(job["id"])
+        self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
+        self.assertEqual(self._roles_called(), ["planner", "builder", "code reviewer"])
+        self.assertIn(
+            f"`{job_dir.resolve()}/plan.md`",
+            (job_dir / "logs/build-r1.prompt.md").read_text(),
+        )
+        log = git(self.fx.hub / "state" / "demo", "log", "--format=%s").splitlines()
+        self.assertIn(f"{job['id']} plan r1 -> paused", log)
+        self.assertIn(f"{job['id']} paused r1 -> build", log)
+
+    def test_runner_opens_one_draft_pr_across_rounds(self) -> None:
+        # AC-3: the checks fail in round 1, so the builder pushes twice.
+        marker = self.fx.tmp / "gate-runs"
+        (self.fx.hub / "projects" / "demo.checks.sh").write_text(
+            f"#!/usr/bin/env bash\necho x >> {marker}\n"
+            f'[ "$(wc -l < {marker})" -ge 2 ] || {{ echo "not yet"; exit 1; }}\n'
+        )
+        job = self._run_one(61, "One draft PR")
+        self.assertEqual((job["stage"], job["round"], job["pr"]), ("ready", 2, 42))
+        (create,) = self._pr_creates()
+        self.assertIn("--draft", create)
+        self.assertTrue(create[create.index("--body") + 1].startswith("Closes #61"))
+        self.assertEqual(create[create.index("--head") + 1], job["branch"])
+
+    def test_failed_pr_create_pauses_the_job_and_never_loops(self) -> None:
+        self.fx.set_gh("fail_pr_create", True)
+        job = self._run_one(62, "No PR")
+        self.assertEqual(
+            (job["stage"], job["stop_reason"], job["paused_from"], job["pr"]),
+            ("paused", "error", "build", None),
+        )
+        # A second run does not build again or retry the PR: the owner resumes it.
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._roles_called(), ["planner", "builder"])
+        self.assertEqual(len(self._pr_creates()), 1)
+        q = self.fx.run_bin("job", "queue", "--project", "demo").stdout
+        self.assertIn(f"error: fabrikmsta resume demo/{job['id']}", q)
+
+    def test_record_in_build_from_before_the_plan_stage_runs_to_ready(self) -> None:
+        # A job.json made before #26: stage build, no plan.md. It is not sent to plan.
+        self.fx.set_issue(63, title="Old build record")
+        res = self.fx.run_bin("job", "create", "--project", "demo", "63")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        job_dir = self.fx.hub / "state/demo/jobs" / res.stdout.strip()
+        job = json.loads((job_dir / "job.json").read_text())
+        job["stage"] = "build"
+        (job_dir / "job.json").write_text(json.dumps(job))
+        res = self.fx.run_bin("fabrikmsta", "run", "--project", "demo")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(self._job_by_id(job_dir.name)["stage"], "ready")
+        self.assertFalse((job_dir / "plan.md").exists())
+        self.assertEqual(self._roles_called(), ["builder", "code reviewer"])
+
     def test_approve_continues_a_review_stop_to_pr_ready(self) -> None:
         # AC-2
         self._set_project(stops=["review"])
@@ -434,7 +528,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         job = self._job_by_id(job["id"])
         self.assertEqual((job["stage"], job["stop_reason"]), ("ready", "pr-ready"))
-        self.assertEqual(self._roles_run(job), ["build", "review-code"])
+        self.assertEqual(self._roles_run(job), ["plan", "build", "review-code"])
         self.assertEqual(
             [c for c in self._gh_calls() if c[:2] == ["pr", "ready"]],
             [["pr", "ready", "42"]],
@@ -457,7 +551,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         job = self._job_by_id(job["id"])
         self.assertEqual(job["stop_reason"], "approval: review")
-        self.assertEqual(self._roles_run(job), ["build", "review-code"])
+        self.assertEqual(self._roles_run(job), ["plan", "build", "review-code"])
         res = self._approve(job["id"])
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertEqual(self._job_by_id(job["id"])["stop_reason"], "pr-ready")
@@ -483,9 +577,7 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         ).stdout.strip()
         res = self._approve(job_id)
         self.assertEqual(res.returncode, 1)
-        self.assertIn(
-            f"demo/{job_id} is in build, not waiting for approval", res.stderr
-        )
+        self.assertIn(f"demo/{job_id} is in plan, not waiting for approval", res.stderr)
         self.assertEqual(self._calls(), [])
         res = self._approve("no-such-job")
         self.assertEqual(res.returncode, 1)
@@ -681,7 +773,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         (self.fx.fake_bin / "codex").write_text(f"""#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
-args = sys.argv[1:]
+{planner_to(real)}args = sys.argv[1:]
 with open({str(seen)!r}, "a") as f:
     for rf in Path({str(jobs)!r}).glob("*/running.json"):
         f.write(rf.read_text().strip() + "\\n")
@@ -727,9 +819,12 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
 
     def _builder_writes_a_bad_status(self) -> None:
         """Fake codex writes build.md with no valid STATUS line: a stage error, not a pause."""
+        real = self.fx.fake_bin / "codex-real"
+        (self.fx.fake_bin / "codex").rename(real)
         (self.fx.fake_bin / "codex").write_text(
-            "#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path\n"
-            "prompt = sys.argv[-1]\n"
+            "#!/usr/bin/env python3\nimport json, os, sys\nfrom pathlib import Path\n"
+            + planner_to(real)
+            + "prompt = sys.argv[-1]\n"
             "out = prompt.split('Write your final build report to `', 1)[1].split('`', 1)[0]\n"
             "Path(out).write_text('STATUS: MAYBE\\n')\n"
             "print(json.dumps({'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n"
@@ -836,7 +931,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         (self.fx.fake_bin / "codex").write_text(f"""#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
-args = sys.argv[1:]
+{planner_to(real)}args = sys.argv[1:]
 flag = Path({str(flag)!r})
 if flag.exists():
     os.execv({str(real)!r}, [{str(real)!r}, *args])
@@ -1135,7 +1230,7 @@ sys.exit(1)
         (self.fx.fake_bin / "codex").write_text(f"""#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
-flag = Path({str(flag)!r})
+{planner_to(real)}flag = Path({str(flag)!r})
 if not flag.exists():
     flag.write_text("x")
     os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
