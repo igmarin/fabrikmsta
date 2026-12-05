@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import time
 import unittest
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import REAL_HUB, HubFixture
 
@@ -522,6 +525,208 @@ class TestVerify(unittest.TestCase):
         body = self.pr_body.read_bytes().decode("utf-8")
         self.assertIn("caf\u00e9", body)
         self.assertIn("\u2192", body)
+
+
+def load_verify_mod():
+    loader = SourceFileLoader("verify_mod", str(REAL_HUB / "bin" / "verify"))
+    spec = importlib.util.spec_from_loader("verify_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TestFreshCheckout(unittest.TestCase):
+    """#65: checks_fresh_checkout runs every check in a clean checkout of HEAD."""
+
+    def _fresh(self, on: bool) -> None:
+        self._set_cfg(checks_fresh_checkout=on)
+
+    def _both(self) -> tuple[int, int]:
+        """Exit status of verify with the field off, then on."""
+        self._fresh(False)
+        off = self._verify()[0]
+        self._fresh(True)
+        return off, self._verify()[0]
+
+    def _leftovers(self) -> tuple[list[str], list[str]]:
+        """Fresh checkouts still registered with git, and still on disk."""
+        listed = self._git("worktree", "list", "--porcelain")
+        registered = [x for x in listed.splitlines() if "fresh-checkout-" in x]
+        return registered, [p.name for p in self.job_dir.glob("fresh-checkout-*")]
+
+    # AC-1
+    def test_git_ignored_file_is_absent(self) -> None:
+        self._criteria("AC-1")
+        (self.wt / ".gitignore").write_text("built.txt\n")
+        self._check("AC-1", "test -f built.txt")
+        self._commit("checks")
+        (self.wt / "built.txt").write_text("from the builder\n")
+        self.assertEqual(self._both(), (0, 1), self.last.stderr)
+
+    # AC-2
+    def test_file_hidden_by_info_exclude_is_absent(self) -> None:
+        self._criteria("AC-1")
+        self._check("AC-1", "test -f hidden.txt")
+        self._commit("checks")
+        exclude = Path(self._git("rev-parse", "--git-path", "info/exclude"))
+        if not exclude.is_absolute():
+            exclude = self.wt / exclude
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("hidden.txt\n")
+        (self.wt / "hidden.txt").write_text("x\n")
+        self.assertEqual(self._git("status", "--porcelain"), "")
+        self.assertEqual(self._both(), (0, 1), self.last.stderr)
+
+    def test_skip_worktree_edit_is_not_seen(self) -> None:
+        self._criteria("AC-1")
+        (self.wt / "flag.txt").write_text("no\n")
+        self._check("AC-1", "grep -qx yes flag.txt")
+        self._commit("checks")
+        self._git("update-index", "--skip-worktree", "flag.txt")
+        (self.wt / "flag.txt").write_text("yes\n")
+        self.assertEqual(self._git("status", "--porcelain"), "")
+        self.assertEqual(self._both(), (0, 1), self.last.stderr)
+
+    def test_uncommitted_edit_is_not_seen(self) -> None:
+        self._criteria("AC-1")
+        (self.wt / "flag.txt").write_text("no\n")
+        self._check("AC-1", "grep -qx yes flag.txt")
+        self._commit("checks")
+        (self.wt / "flag.txt").write_text("yes\n")
+        self.assertEqual(self._both(), (0, 1), self.last.stderr)
+
+    def test_uncommitted_check_script_is_not_run(self) -> None:
+        self._criteria("AC-1")
+        self._check("AC-1", "exit 1")
+        self._commit("checks")
+        self._check("AC-1", "exit 0")
+        self.assertEqual(self._both(), (0, 1), self.last.stderr)
+
+    def test_check_writing_in_cwd_leaves_the_work_folder_unchanged(self) -> None:
+        self._criteria("AC-1")
+        self._check("AC-1", "echo x > written.txt\ntouch .gitignore")
+        self._commit("checks")
+        self._fresh(True)
+        before = self._git("status", "--porcelain", "--ignored")
+        self.assertEqual(self._verify()[0], 0, self.last.stderr)
+        self.assertFalse((self.wt / "written.txt").exists())
+        self.assertEqual(self._git("status", "--porcelain", "--ignored"), before)
+
+    # AC-3
+    def _assert_removed_after(self, body: str, want: int) -> None:
+        self._set_cfg(checks_timeout=2)
+        self._criteria("AC-1")
+        self._check("AC-1", f"pwd\n{body}")
+        self._commit("checks")
+        self._fresh(True)
+        code, rows = self._verify()
+        self.assertEqual(code, want, self.last.stderr)
+        ran_in = Path(rows[0]["observed"].splitlines()[0])
+        self.assertTrue(ran_in.name.startswith("fresh-checkout-"), ran_in)
+        self.assertNotEqual(ran_in.resolve(), self.wt.resolve())
+        self.assertFalse(ran_in.exists())
+        self.assertEqual(self._leftovers(), ([], []))
+
+    def test_checkout_is_removed_after_a_pass(self) -> None:
+        self._assert_removed_after("exit 0", 0)
+
+    def test_checkout_is_removed_after_a_fail(self) -> None:
+        self._assert_removed_after("exit 1", 1)
+
+    def test_checkout_is_removed_after_a_timeout(self) -> None:
+        self._assert_removed_after("sleep 30", 1)
+
+    def _in_process(self, error: BaseException) -> None:
+        """Run run_verify in this process with run_check raising `error`."""
+        self._criteria("AC-1")
+        self._check("AC-1", "exit 0")
+        self._commit("checks")
+        self._fresh(True)
+        mod = load_verify_mod()
+        seen: list[Path] = []
+
+        def boom(script: Path, cwd: Path, timeout: int) -> tuple[int, str]:
+            seen.append(cwd)
+            self.assertTrue((cwd / ".fabrikmsta" / "checks" / "AC-1.sh").is_file())
+            raise error
+
+        with (
+            mock.patch.dict(os.environ, self.fx.env, clear=True),
+            mock.patch.object(mod, "run_check", boom),
+            self.assertRaises(type(error)),
+        ):
+            mod.run_verify("demo", self.job_id)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(seen[0].exists())
+        self.assertEqual(self._leftovers(), ([], []))
+
+    def test_checkout_is_removed_after_an_unexpected_exception(self) -> None:
+        self._in_process(RuntimeError("unexpected"))
+
+    def test_checkout_is_removed_after_keyboard_interrupt(self) -> None:
+        self._in_process(KeyboardInterrupt())
+
+    def test_value_that_is_not_a_commit_is_refused(self) -> None:
+        sha = self._commit("base")
+        tree = self._git("rev-parse", f"{sha}^{{tree}}")
+        mod = load_verify_mod()
+        for value in ("0" * 40, tree, sha[:12], "HEAD"):
+            with (
+                self.subTest(value=value),
+                self.assertRaises(mod.FabrikmstaError),
+                mod.fresh_checkout(self.wt, self.job_dir, value),
+            ):
+                self.fail("no checkout may be made")
+        self.assertEqual(self._leftovers(), ([], []))
+
+    # AC-4
+    def test_evidence_names_the_checked_out_commit(self) -> None:
+        self._criteria("AC-1")
+        self._check("AC-1", "true")
+        sha = self._commit("checks")
+        self._fresh(True)
+        code, rows = self._verify()
+        self.assertEqual(code, 0, self.last.stderr)
+        self.assertEqual(rows[0]["commit"], sha)
+        self.assertIn(f"in a fresh checkout of {sha}", rows[0]["command"])
+        body = self.pr_body.read_text()
+        self.assertIn(f"in a fresh checkout of commit `{sha}`", body)
+        self.assertNotIn("the worktree", body)
+
+    def test_evidence_with_checks_commit_names_the_checked_out_commit(self) -> None:
+        sha = self._verifier_commit()
+        self._fresh(True)
+        rows = self._verify()[1]
+        self.assertTrue(all(sha in r["command"] for r in rows))
+        self.assertIn(
+            f"in a fresh checkout of commit `{sha}`", self.pr_body.read_text()
+        )
+
+    def test_field_off_keeps_the_worktree_wording(self) -> None:
+        self._criteria("AC-1")
+        self._check("AC-1", "true")
+        self._commit("checks")
+        self._fresh(False)
+        rows = self._verify()[1]
+        self.assertEqual(rows[0]["command"], "bash .fabrikmsta/checks/AC-1.sh")
+        self.assertIn("checks from the worktree", self.pr_body.read_text())
+
+    # AC-5
+    def test_non_boolean_field_is_an_error_naming_the_field(self) -> None:
+        self._check("AC-1", "true")
+        self._check("AC-2", "true")
+        self._commit("checks")
+        for value in ("yes", None, 1, 0, "false"):
+            with self.subTest(value=value):
+                self._set_cfg(checks_fresh_checkout=value)
+                self._assert_environment_error("checks_fresh_checkout", "demo.json")
+                self.assertEqual(self._leftovers(), ([], []))
+
+
+# TestVerify's fixture and helpers, without running its tests a second time.
+for _name, _value in vars(TestVerify).items():
+    if not _name.startswith(("test_", "__")) and _name not in vars(TestFreshCheckout):
+        setattr(TestFreshCheckout, _name, _value)
 
 
 if __name__ == "__main__":
