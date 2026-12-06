@@ -20,6 +20,7 @@ The state machine and safety model are a clean-room adaptation of [zazencodes/so
 
 | Document | What it holds |
 | :--- | :--- |
+| [docs/how-to.md](docs/how-to.md) | How to use the runner: register, queue, drive and act on jobs |
 | [docs/plan.md](docs/plan.md) | Architecture and contracts of the runner as it works today |
 | [docs/decisions.md](docs/decisions.md) | Decision log (ADRs) |
 | [docs/designs/](docs/designs/) | Designs: [durable agent jobs RFC](docs/designs/durable_agent_jobs.md) and [design](docs/designs/durable_agent_jobs_design.md); [kanban board and roles](docs/designs/kanban_dashboard_and_roles.md) (built) |
@@ -106,23 +107,59 @@ fabrikmsta run --project <name>
 Each job moves through fixed stages. A failed check or a failed criterion sends the job back to `build`, and so does a blocking review finding when `review_mode` is `blocking`. The waiting states (`needs-info`, `needs-human`, `paused`, `ready`) stop it until you act.
 
 ```mermaid
-flowchart TD
-    issue(["GitHub issue<br/>`a-chambear`"]) --> create{"create<br/>read the criteria"}
-    create -->|no usable criteria| needsinfo["needs-info<br/>edit the issue body"]
-    needsinfo -->|next run reads it again| create
-    create -->|criteria.json| plan["plan<br/>write plan.md"]
+stateDiagram-v2
+    state "needs-info" as needs_info
+    state "needs-human" as needs_human
+    [*] --> needs_info : criteria missing or unreadable
+    [*] --> plan : criteria.json read
+    needs_info --> plan : owner edits the issue body
+    plan --> build : plan.md written
+    build --> gate : builder pushed, draft PR opened
+    gate --> verify : GATE: PASS
+    gate --> build : GATE: FAIL
+    gate --> needs_human : last round failed
+    verify --> review : every criterion passes
+    verify --> build : a criterion fails
+    verify --> needs_human : no progress or rounds exhausted
+    review --> ready : advice mode, or no blocking finding
+    review --> merging : end is merge, blocking mode, no blocking finding
+    review --> build : a blocking finding
+    review --> needs_human : last round failed (blocking finding)
+    review --> paused : a reviewer unreadable twice (non-advice)
+    ready --> merged : you merge on GitHub
+    merging --> merged : the runner merges
+    ready --> build : you give feedback
+    ready --> rejected : you reject the job
+    merging --> needs_human : the merge failed
+    needs_human --> build : you send it back
+    needs_human --> rejected : you reject the job
+    needs_info --> rejected : you reject the job
+    plan --> paused : quota / auth / error / kill
+    build --> paused : quota / auth / error / kill
+    gate --> paused : quota / auth / error / kill
+    verify --> paused : quota / auth / error / kill
+    review --> paused : quota / auth / error / kill
+    paused --> plan : resume (stage it left)
+    paused --> build : resume
+    paused --> gate : resume
+    paused --> verify : resume
+    paused --> review : resume
+    paused --> ready : resume
+    paused --> merging : resume
+```
 
-    plan --> build["build<br/>implement, commit, push, draft PR"]
-    build --> gate{"gate<br/>checks.sh + protected paths"}
-    gate -->|FAIL| build
-    gate -->|PASS| verify{"verify<br/>replay criterion scripts"}
-    verify -->|criterion fails| build
-    verify -->|all pass| review{"review<br/>parallel reviewers"}
-    review -->|"blocking finding (blocking mode)"| build
-    review -->|"advice mode, or no blocking finding"| ending{"end"}
-    ending -->|"draft-pr or ready-pr"| ready["ready<br/>`a-chambear:ready`"]
-    ending -->|merge| merging["merging<br/>the runner merges"]
-    ready -->|"you merge on GitHub"| merged(["merged"])
+The approval stops are the one exception to the paused-at-end rule: a job stops `paused` with stop reason `approval: <stage>` after plan, after the gate passes, or after a review round, and waits for your `fabrikmsta approve`. See [Stops and ends](#stops-and-ends).
+
+The end values (`draft-pr`, `ready-pr`, `merge`) decide where a `ready` job ends:
+
+```mermaid
+flowchart LR
+    review["review stage<br/>blocking or advice"] --> pick{"the end<br/>(most cautious wins)"}
+    pick -->|draft-pr| ready["ready<br/>PR stays a draft"]
+    pick -->|ready-pr| ready2["ready<br/>PR marked ready"]
+    pick -->|merge| merging["merging<br/>the runner merges"]
+    ready -->|you merge| merged(["merged"])
+    ready2 -->|you merge| merged
     merging --> merged
 ```
 
@@ -180,6 +217,107 @@ Each stage is one role. Prompts live in `prompts/`; engines come from `roles` an
 | `reviewer` | Reviews the diff in parallel: every reviewer in the `reviewers` map runs each round (unless `when_paths` skips it), in a read-only mode, on a provider other than the builder's | `round-<n>/review-<name>.md` | The findings block (see [Review](#review-advice-or-blocking)) |
 
 The board's roles panel shows the same table for each project as it is configured, including fallbacks and skills.
+
+---
+
+## Architecture
+
+One CLI (`fabrikmsta`) drives a fixed pipeline; a small set of helper modules owns every piece of it. The only code that writes `job.json` is `bin/job`, and the only code that writes the records repo is `bin/fabrikmsta` — that split is what makes a crash resumable.
+
+```mermaid
+flowchart TD
+    issue(["issue labeled<br/>`a-chambear`"]) --> cli["fabrikmsta<br/>(bin/fabrikmsta)<br/>the CLI and driver"]
+    cli --> job["job<br/>(bin/job)<br/>the state machine<br/>only writer of job.json"]
+    cli --> gate["gate<br/>(bin/gate)<br/>checks + protected paths"]
+    cli --> verify["verify<br/>(bin/verify)<br/>replays check scripts"]
+    cli --> runagent["run-agent<br/>(bin/run-agent)<br/>provider calls"]
+    cli --> doctor["doctor<br/>(bin/doctor)<br/>config checks"]
+
+    cli --> accts["_accounts<br/>profiles, env, secrets"]
+    cli --> board["_board<br/>the board's state"]
+    cli --> common["_common<br/>config, lock, worktree"]
+    cli --> criteria["_criteria<br/>criteria.json parsing"]
+    cli --> record["_record<br/>records repo, wip branches"]
+    cli --> skills["_skills<br/>SKILL.md loading"]
+
+    runagent --> providers["claude / codex /<br/>rapid-mlx / gateways"]
+    gate --> checks["projects/<name>.checks.sh"]
+    verify --> scripts["checks_dir/<criterion>.sh"]
+    record --> records["state/<name>/<br/>git records repo"]
+    job --> records
+    board --> api["/api/state<br/>(dashboard.html)"]
+```
+
+### The state machine
+
+```mermaid
+stateDiagram-v2
+    state "needs-info" as needs_info
+    state "needs-human" as needs_human
+    [*] --> needs_info
+    [*] --> plan
+    needs_info --> plan : body edited
+    plan --> build
+    build --> gate
+    gate --> verify
+    gate --> build
+    verify --> review
+    verify --> build
+    review --> ready
+    review --> merging
+    review --> build
+    ready --> merged
+    merging --> merged
+    needs_human --> build
+    paused --> plan
+    paused --> build
+    paused --> gate
+    paused --> verify
+    paused --> review
+    paused --> ready
+    paused --> merging
+    note right of plan
+        Any of plan, build, gate, verify, review
+        can pause on quota / auth / error / kill
+    end note
+```
+
+### The board's data flow
+
+The dashboard is read-only: it renders `/api/state` and nothing else. Every number on a card comes from a small set of files in `state/<name>/jobs/<job-id>/`.
+
+```mermaid
+flowchart LR
+    jobjson["job.json<br/>stage, round, attempts"] --> view["job_view()<br/>bin/_board.py"]
+    runjson["running.json<br/>pid, engine, groups"] --> view
+    events["events.jsonl<br/>stage_start, error, paused"] --> view
+    evidence["round-*/evidence.json<br/>exit codes"] --> view
+    review["round-*/review-*.md<br/>findings"] --> view
+    view --> state["build_state()<br/>/api/state"]
+    state --> dash["dashboard.html<br/>the kanban board"]
+```
+
+### Job records
+
+Every project keeps a git repository under `state/<name>/`. The runner commits the job folders at the end of every stage, so a crash leaves the records exactly at the last stage boundary.
+
+```mermaid
+flowchart TD
+    subgraph hub["hub"]
+        jobs["state/<name>/jobs/<job-id>/<br/>job.json, build.md,<br/>round-*/evidence.json"]
+        logs["logs/<stage>-r<round>.json<br/>+ .log"]
+        handoff["handoff-<n>.md<br/>on a pause"]
+    end
+    subgraph remote["records_remote"]
+        repo["git records repo<br/>one branch per project"]
+    end
+    jobs --> repo
+    logs --> repo
+    handoff --> repo
+    repo -->|pushed by _commit_stage| remote
+```
+
+The wip branch (`fabrikmsta/<job-id>-wip-<n>`) holds the worktree when a stage pauses; `save_wip` resets the worktree to `stage_commit` after verifying the wip commit holds the whole worktree.
 
 ---
 
