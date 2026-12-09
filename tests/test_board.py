@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import REAL_HUB
+from tests.helpers import REAL_HUB, pinned_config, pinned_template
 
 sys.path.insert(0, str(REAL_HUB / "bin"))
 import _accounts
@@ -40,9 +40,9 @@ class TestBoard(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
         self.hub = Path(self._td.name)
-        shutil.copy(REAL_HUB / "config.json", self.hub / "config.json")
+        (self.hub / "config.json").write_text(json.dumps(pinned_config()))
         (self.hub / "projects").mkdir()
-        self.pcfg = json.loads((REAL_HUB / "projects" / "_template.json").read_text())
+        self.pcfg = pinned_template()
         self.pcfg.update({"name": "demo", "repo_path": str(self.hub), "concurrency": 3})
         self.pcfg["roles"]["build"]["skills"] = ["~/.agents/skills/rust-best-practices"]
         (self.hub / "projects" / "demo.json").write_text(json.dumps(self.pcfg))
