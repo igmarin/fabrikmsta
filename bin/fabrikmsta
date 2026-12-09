@@ -667,14 +667,21 @@ def _guard_records(hub: Path, project: str, job_id: str, rnd: int) -> None:
 
 
 def _cross_provider(
-    gcfg: dict[str, Any], job: dict[str, Any], role: str, spec: dict[str, Any]
+    gcfg: dict[str, Any],
+    job: dict[str, Any],
+    role: str,
+    spec: dict[str, Any],
+    pcfg: dict[str, Any] | None = None,
 ) -> None:
     """Run-time half of the verifier/builder rule: compare with the providers that ran.
 
     The load-time check in `_accounts.validate_project` sees the project file
     only; a builder that ran on another provider (a file edited between rounds)
-    is seen here, before the other role spends a call.
+    is seen here, before the other role spends a call. A project with
+    `cross_provider: false` has opted out of the rule, here as at load time.
     """
+    if pcfg is not None and pcfg.get("cross_provider") is False:
+        return
     other = "build" if role == "verify" else "verify"
     ran = {
         a.get("provider")
@@ -847,7 +854,7 @@ def _verify_stage(
                 "provider other than roles.build's"
             )
         spec = _role_spec(pcfg["roles"]["verifier"], override, "verify", job)
-        _cross_provider(load_global_config(hub), job, "verify", spec)
+        _cross_provider(load_global_config(hub), job, "verify", spec, pcfg)
         _run_role(
             hub, project, pcfg, job, "verify", "verifier.md", spec,
             "workspace-write", job_dir / f"round-{rnd}" / "verifier.md", wt,
@@ -974,7 +981,7 @@ def drive_job(
                 out = job_dir / "build.md"
                 _guard_records(hub, project, job_id, job["round"])
                 spec = _role_spec(roles["build"], override, "build", job)
-                _cross_provider(load_global_config(hub), job, "build", spec)
+                _cross_provider(load_global_config(hub), job, "build", spec, pcfg)
                 _run_role(
                     hub,
                     project,

@@ -724,6 +724,72 @@ class TestReviewerProvider(unittest.TestCase):
         self.assertIn("roles.build: must be a JSON object", str(cm.exception))
 
 
+class TestCrossProviderOptOut(unittest.TestCase):
+    """#79: cross_provider false turns G5 and G6 off for one project."""
+
+    def _gcfg(self) -> dict:
+        gcfg = _gcfg()
+        gcfg["accounts"]["claude-b"] = {"provider": "claude"}
+        return gcfg
+
+    def _pcfg(self, **extra) -> dict:
+        b = {"account": "claude-b"}
+        return {
+            "name": "client-x",
+            "allowed_accounts": ["claude-a", "claude-b"],
+            "roles": {"build": {"account": "claude-a"}, "verifier": dict(b)},
+            "reviewers": {"code": dict(b), "security": dict(b)},
+            **extra,
+        }
+
+    def test_claude_only_project_loads_with_cross_provider_false(self) -> None:
+        # AC-1
+        pcfg = self._pcfg(cross_provider=False)
+        self.assertIsNone(_accounts.validate_project(self._gcfg(), pcfg))
+
+    def test_claude_only_project_is_refused_when_the_field_is_absent_or_true(
+        self,
+    ) -> None:
+        # AC-1: the current G5 and G6 messages, unchanged.
+        for extra in ({}, {"cross_provider": True}):
+            with self.subTest(extra=extra):
+                with self.assertRaises(FabrikmstaError) as cm:
+                    _accounts.validate_project(self._gcfg(), self._pcfg(**extra))
+                msg = str(cm.exception)
+                for reviewer in ("code", "security"):
+                    self.assertIn(
+                        f"reviewers.{reviewer}: account 'claude-b' runs on provider "
+                        "'claude', the same as roles.build",
+                        msg,
+                    )
+                self.assertIn(
+                    "roles.verifier: account 'claude-b' and roles.build account "
+                    "'claude-a' are both on provider claude",
+                    msg,
+                )
+
+    def test_a_non_bool_value_is_refused_naming_the_field_and_values(self) -> None:
+        # AC-2: and the provider rules still apply, so "no" cannot turn them off.
+        for bad in ("no", 0, None, "false"):
+            with self.subTest(value=bad):
+                pcfg = self._pcfg(cross_provider=bad)
+                with self.assertRaises(FabrikmstaError) as cm:
+                    _accounts.validate_project(self._gcfg(), pcfg)
+                msg = str(cm.exception)
+                self.assertIn("cross_provider: must be true or false", msg)
+                self.assertIn("roles.verifier", msg)
+
+    def test_the_opt_out_keeps_every_other_check(self) -> None:
+        pcfg = self._pcfg(cross_provider=False)
+        pcfg["allowed_accounts"].remove("claude-b")
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(self._gcfg(), pcfg)
+        self.assertIn(
+            "reviewers.code: account 'claude-b' is not in allowed_accounts",
+            str(cm.exception),
+        )
+
+
 class TestReviewerProviderThroughTheLoader(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()

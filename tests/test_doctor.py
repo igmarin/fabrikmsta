@@ -333,6 +333,22 @@ class TestDoctorGateway(DoctorHubCase):
         self.assertTrue(self.hub.lines(res, "[fail]  proj:demo"), res.stdout)
         self.assertIn("reviewers.code", res.stdout)
 
+    def test_cross_provider_false_loads_with_one_warn_line(self) -> None:
+        # #79 AC-3: the same-provider reviewer above, opted out, is a warning.
+        self.hub.edit_project(
+            lambda p: p.update(cross_provider=False, reviewers={"code": "builder"})
+        )
+        res = self.hub.run()
+        self.assertEqual(res.returncode, 0, res.stdout)
+        warns = [x for x in self.hub.lines(res, "[warn]") if "cross_provider" in x]
+        self.assertEqual(len(warns), 1, res.stdout)
+        self.assertIn("proj:demo", warns[0])
+        self.assertIn("builder's provider", warns[0])
+
+    def test_no_cross_provider_warn_line_by_default(self) -> None:
+        res = self.hub.run()
+        self.assertFalse(self.hub.lines(res, "cross_provider"), res.stdout)
+
     def test_no_warn_line_for_claude_reviewers(self) -> None:
         res = self.hub.run()
         self.assertFalse([x for x in self.hub.lines(res, "[warn]") if "reviewers" in x])

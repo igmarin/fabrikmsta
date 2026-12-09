@@ -18,6 +18,7 @@ Shapes this module reads (all plain dicts from JSON):
     pcfg["name"] = "<project name>"
     pcfg["allowed_accounts"] = ["<account name>", ...]   # missing means none allowed
     pcfg["env_allow"] = ["VAR_NAME", ...]                # optional
+    pcfg["cross_provider"] = true | false                # optional, default true
     pcfg["roles"][<role>] = {"account": "<name>", ..., "fallback": [{"account": ...}]}
     pcfg["reviewers"][<reviewer>] = {"account": "<name>", ...}
     gcfg["profiles"] = {
@@ -489,6 +490,8 @@ def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
     `env_allow` name starting with one of PROVIDER_PREFIXES, a reviewer (or
     reviewer fallback) on the provider of `roles.build` or of a build fallback,
     and a `verifier` role that shares a provider with `build` (fallbacks included).
+    `pcfg["cross_provider"]` (bool, default true) set to false skips those last
+    two provider rules; any other non-bool value is itself a problem.
 
     Returns None if all is well; otherwise raises one FabrikmstaError listing
     every problem as `- <path>: <reason>`, e.g. `roles.build.fallback[0]: ...`.
@@ -503,8 +506,17 @@ def validate_project(gcfg: dict[str, Any], pcfg: dict[str, Any]) -> None:
             _account_env(account, f"account '{entry['account']}'")
         except FabrikmstaError as exc:
             problems.append(f"{path}: {exc}")
-    problems += _same_provider_problems(gcfg, pcfg)
-    problems += _verifier_build_clash(gcfg, pcfg)
+    cross = pcfg.get("cross_provider", True)
+    if not isinstance(cross, bool):
+        problems.append(
+            f"cross_provider: must be true or false (JSON bool), got {_short(cross)}; "
+            "write true, or false to let reviews and verification run on the "
+            "builder's provider"
+        )
+    # Only an explicit false turns G5/G6 off; a bad value keeps them on.
+    if cross is not False:
+        problems += _same_provider_problems(gcfg, pcfg)
+        problems += _verifier_build_clash(gcfg, pcfg)
     problems += _foreign_secrets(gcfg, pcfg)
     env_allow = pcfg.get("env_allow", [])
     for var in env_allow if isinstance(env_allow, list) else []:
