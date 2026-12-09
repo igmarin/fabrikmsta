@@ -10,6 +10,8 @@
   "review_mode": "advice",
   "concurrency": 2,
   "max_rounds": 3,
+  "_checks_timeout_note": "checks_timeout is the seconds the checks script, the security_checks script or one acceptance check may run before it is killed and fails; a positive integer.",
+  "checks_timeout": 1800,
   "worktree_mode": "hub",
   "protected_paths": [
     ".github/**"
@@ -24,6 +26,7 @@
   "_profiles_note": "profiles are named account, model and effort sets in config.json \"profiles\". An entry is a profile name (\"reviewer-security\"), a full object (\"account\" and \"model\", as written), or an object with \"profile\" plus keys that override it ({\"profile\": \"builder\", \"effort\": \"low\"}). The account of a profile must still be listed in allowed_accounts.",
   "records_remote": "",
   "checks_dir": ".fabrikmsta/checks",
+  "_security_checks_note": "security_checks is optional and absent by default: the file name of a second script under projects/ (\"<name>.security.sh\") that bin/gate runs after the checks script, with the same checks_timeout. A non-zero exit fails the gate. A name outside projects/ or a missing file stops the gate with an error.",
   "_checks_fresh_checkout_note": "checks_fresh_checkout true runs every acceptance check in a fresh checkout of the job's commit, so ignored, excluded or uncommitted files in the work folder cannot make a check pass. Dependencies installed in the work folder and ignored by git are absent there, so the check scripts must install what they need. bin/doctor warns on a client project without it.",
   "checks_fresh_checkout": false,
   "ticket_sections": {
@@ -41,7 +44,7 @@
       "profile": "reviewer-cross"
     }
   },
-  "_reviewers_note": "reviewers run on every review round, in parallel, each with prompts/reviewer-<name>.md and its VERDICT: line. An entry is written like a role (account, model, effort, skills, or a profile). At least one is required: a project without reviewers does not load. An entry may add when_paths, a list of globs (\"docs/**\"; * and ** both cross /): the reviewer then runs only when the branch changes a matching file, and is recorded as skipped otherwise. Leave when_paths off the security reviewer (or give it a catch-all glob such as \"**\"): a diff that matches none of its globs is not security-reviewed at all. review_mode advice posts the findings as one PR comment and goes on to the end (security findings as a count only); blocking sends the job to the next round on a blocking finding. state/<project>/review_stats.json lists the PRs reviewed in advice mode with at least one readable review.",
+  "_reviewers_note": "reviewers run on every review round, in parallel, each with prompts/reviewer-<name>.md. A review ends with exactly one fenced json block: a list of findings, each {\"class\", \"ac\", \"steps\", \"text\"} with class criterion, regression, security or note. A criterion finding blocks only if its ac is an ID in criteria.json, a regression or security finding only with steps to reproduce; any other is kept as a note. A review without exactly one readable block is unreadable, never a pass. An entry is written like a role (account, model, effort, skills, fallback, or a profile); skills lists SKILL.md files or skill directories appended to that reviewer's prompt. At least one is required: a project without reviewers does not load. An entry may add when_paths, a list of globs (\"docs/**\"; * and ** both cross /): the reviewer then runs only when the branch changes a matching file, and is recorded as skipped otherwise. Leave when_paths off the security reviewer (or give it a catch-all glob such as \"**\"): a diff that matches none of its globs is not security-reviewed at all. review_mode advice posts the findings as one PR comment and goes on to the end (security findings as a count only); blocking sends the job to the next round on a blocking finding. state/<project>/review_stats.json lists the PRs reviewed in advice mode with at least one readable review.",
   "reviewers": {
     "code": {
       "profile": "reviewer-cross"
