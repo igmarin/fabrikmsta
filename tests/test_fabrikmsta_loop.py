@@ -2347,15 +2347,11 @@ class TestCrossProvider(unittest.TestCase):
         with self.assertRaises(mod.Paused):
             mod._cross_provider(gcfg, job, "verify", {"account": "claude-a"})
         # #79: a project that opted out runs the verifier on the builder's provider.
-        for pcfg, opted_out in (({"cross_provider": False}, True), ({}, False)):
-            with self.subTest(pcfg=pcfg):
-                if opted_out:
-                    mod._cross_provider(gcfg, job, "verify", {"account": "claude-a"}, pcfg)
-                else:
-                    with self.assertRaises(mod.Paused):
-                        mod._cross_provider(
-                            gcfg, job, "verify", {"account": "claude-a"}, pcfg
-                        )
+        spec = {"account": "claude-a"}
+        mod._cross_provider(gcfg, job, "verify", spec, {"cross_provider": False})
+        for pcfg in ({}, {"cross_provider": True}):
+            with self.subTest(pcfg=pcfg), self.assertRaises(mod.Paused):
+                mod._cross_provider(gcfg, job, "verify", spec, pcfg)
 
 
 class TestEarlierRounds(unittest.TestCase):
