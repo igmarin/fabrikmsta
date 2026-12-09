@@ -15,9 +15,10 @@
   ],
   "allowed_accounts": [
     "claude-a",
-    "codex-a",
+    "claude-b",
     "mlx-local"
   ],
+  "cross_provider": false,
   "env_allow": [],
   "records_remote": "",
   "checks_dir": ".fabrikmsta/checks",

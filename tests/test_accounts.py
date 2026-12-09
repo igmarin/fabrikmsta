@@ -535,7 +535,10 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
     def test_real_project_files_keep_the_verifier_off_the_builders_provider(
         self,
     ) -> None:
-        # #28: both registered projects load with the provider rule in force.
+        # #28: both registered projects load. #79: on the real Claude-only
+        # config they load only through cross_provider false, with the verifier
+        # still on another account than the builder.
+        shutil.copy(REAL_HUB / "config.json", self.cfg_path)
         for name in ("fabrikmsta", "rs-nightshift"):
             shutil.copy(
                 REAL_HUB / "projects" / f"{name}.json",
@@ -543,8 +546,16 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
             )
             with self.subTest(project=name):
                 cfg = self._load(name)
-                self.assertEqual(cfg["roles"]["verifier"]["account"], "claude-a")
-                self.assertEqual(cfg["roles"]["build"]["account"], "codex-a")
+                self.assertIs(cfg["cross_provider"], False)
+                self.assertEqual(cfg["roles"]["verifier"]["account"], "claude-b")
+                self.assertEqual(cfg["roles"]["build"]["account"], "claude-a")
+                self._edit(
+                    self.fx.hub / "projects" / f"{name}.json",
+                    lambda p: p.pop("cross_provider"),
+                )
+                with self.assertRaises(FabrikmstaError) as cm:
+                    self._load(name)
+                self.assertIn("roles.verifier", str(cm.exception))
 
     def test_two_projects_follow_one_profile_edit(self) -> None:
         # AC-2 through the loader, neither project file edited.
@@ -796,6 +807,7 @@ class TestReviewerProviderThroughTheLoader(unittest.TestCase):
         self.addCleanup(self.fx.cleanup)
 
     def test_both_real_projects_still_load_and_warn_about_nothing(self) -> None:
+        shutil.copy(REAL_HUB / "config.json", self.fx.hub / "config.json")
         for name in ("fabrikmsta", "rs-nightshift"):
             shutil.copy(
                 REAL_HUB / "projects" / f"{name}.json",
@@ -803,7 +815,7 @@ class TestReviewerProviderThroughTheLoader(unittest.TestCase):
             )
             cfg = load_project_config(self.fx.hub, name)
             gcfg = json.loads((self.fx.hub / "config.json").read_text())
-            self.assertEqual(cfg["roles"]["build"]["account"], "codex-a", name)
+            self.assertEqual(cfg["roles"]["build"]["account"], "claude-a", name)
             self.assertEqual(_accounts.reviewer_warnings(gcfg, cfg), [], name)
 
     def test_a_reviewer_named_by_a_codex_profile_is_refused(self) -> None:
