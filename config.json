@@ -8,6 +8,7 @@
     "stop_build": "a-chambear:stop-build",
     "stop_review": "a-chambear:stop-review"
   },
+  "_accounts_note": "An account needs provider (claude, codex, rapid-mlx or claude-compatible); env holds its login variables (CLAUDE_CONFIG_DIR, CODEX_HOME). Optional keys: secrets lists the NAMES of shell variables that hold the account's keys, never their values; a role on the account gets them, and a stage commit that would put one's value into the records is refused. base_url is the http(s) URL of a claude-compatible gateway, which also needs exactly one name in secrets, its key. only_projects, if present, limits the account to the projects it lists. In a project file, a role or reviewer entry may add fallback, a list of entries (account or profile) tried in order only when the previous one reports the model unavailable; a quota, auth or other failure pauses the job instead. A fallback inherits the primary's skills unless it sets its own.",
   "accounts": {
     "claude-a": {
       "provider": "claude",
