@@ -323,7 +323,7 @@ The wip branch (`fabrikmsta/<job-id>-wip-<n>`) holds the worktree when a stage p
 
 ## The board
 
-`fabrikmsta serve` starts a read-only board at `http://127.0.0.1:8080/`. It refreshes every 3 seconds. Each job is a card in the column for its stage; the card's left stripe has the stage color. A **Waiting on me** column first lists every job, across projects, that waits for an answer from you (`needs-info`, `needs-human`, `paused`), oldest first, with the command that moves it on. Those stages have no column of their own, so each waiting job shows once.
+`fabrikmsta serve` starts a read-only board at `http://127.0.0.1:8080/`. It refreshes every 3 seconds. Each job is a card in the column for its stage; the column header's dot has the stage color. A **Waiting on me** column first lists every job, across projects, that waits for an answer from you (`needs-info`, `needs-human`, `paused`), oldest first, with the command that moves it on. Those stages have no column of their own, so each waiting job shows once.
 
 | Column | Stages | Color |
 | :--- | :--- | :--- |
