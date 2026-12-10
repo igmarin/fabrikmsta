@@ -75,8 +75,7 @@
     .idle { color: var(--muted); }
     .wait { color: var(--err-text); overflow-wrap: anywhere; }
     /* One click selects the whole command, ready to copy into a terminal. */
-    .next code { font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-2);
-                 font-variant-ligatures: none; /* keep "--project" as two hyphens */
+    .next code { font-size: var(--fs-label); color: var(--text-2);
                  overflow-wrap: anywhere; user-select: all; cursor: text; }
     .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--run); flex: none;
              animation: pulse 1.4s ease-in-out infinite; }
