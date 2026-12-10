@@ -82,7 +82,9 @@
     .running { color: var(--run); }
     .stopped { color: var(--err); }
     .err { color: var(--err-text); font-size: var(--fs-label); overflow-wrap: anywhere; }
-    .card .err { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* Three lines on the card; the job popup prints the whole error. */
+    .card .err { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .idle { color: var(--muted); }
     .wait { color: var(--err-text); overflow-wrap: anywhere; }
     /* One click selects the whole command, ready to copy into a terminal. */
@@ -106,14 +108,16 @@
     /* Commands, file names and artifacts share one monospace; no ligatures, so "--flag" reads as typed. */
     pre, code { font-family: var(--mono); font-variant-ligatures: none; }
     code { font-size: .92em; }
-    dialog h4 { margin: 16px 0 6px; font: 600 var(--fs-body)/1.3 var(--mono); color: var(--text-2); }
+    dialog h2 { margin: 0; font-size: var(--fs-title); }
+    dialog h3 { margin: 16px 0 6px; font: 600 var(--fs-body)/1.3 var(--mono); color: var(--text-2); }
+    dialog h3.err { color: var(--err-text); }
   </style>
 </head>
 <body>
   <header>
     <div>
       <h1>fabrikmsta</h1>
-      <div class="muted" id="summary">Loading…</div>
+      <div class="muted" id="summary" role="status">Loading…</div>
     </div>
     <select id="projectFilter" aria-label="Filter by project"><option value="all">All projects</option></select>
   </header>
@@ -123,7 +127,7 @@
 
   <dialog id="modal" aria-labelledby="modalTitle">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-      <strong id="modalTitle"></strong>
+      <h2 id="modalTitle"></h2>
       <button id="modalClose">Close</button>
     </div>
     <div id="modalBody"></div>
@@ -232,7 +236,8 @@
       const key = `roles-open:${proj}`;
       return `<details class="roles" data-key="${esc(key)}" ${localStorage.getItem(key) === '1' ? 'open' : ''}>
         <summary><b>${esc(proj)}</b> roles · concurrency ${esc(p.concurrency)} · ${esc(p.running_count)} running</summary>
-        <table>${rows}</table></details>`;
+        <table><thead class="sr-only"><tr><th>Role</th><th>Engine</th><th>Fallback</th><th>Skills</th></tr></thead>
+        <tbody>${rows}</tbody></table></details>`;
     }
 
     // render() replaces the board's HTML, which drops keyboard focus. Note what had it
@@ -274,9 +279,9 @@
         }
       }
       const waiting = (STATE.waiting || []).filter(w => filter === 'all' || filter === w.project).map(waitCard);
-      document.getElementById('summary').innerHTML =
+      setSummary(
         `<b>${counts.running}</b> running · <b>${counts.working}</b> in progress · <b>${counts.waiting}</b> need you · ` +
-        `<b>${counts.ready}</b> ready · <b>${counts.done}</b> done · $${cost.toFixed(2)} tracked`;
+        `<b>${counts.ready}</b> ready · <b>${counts.done}</b> done · $${cost.toFixed(2)} tracked`);
       document.getElementById('roles').innerHTML = projects.map(([n, p]) => rolesPanel(n, p)).join('');
       document.getElementById('board').innerHTML = `<section class="col">
         <h2><span class="dot" style="background:${WAITING_COLOR}"></span>Waiting on me<span class="count">${waiting.length}</span></h2>
@@ -284,6 +289,15 @@
         <h2><span class="dot" style="background:${c.color}"></span>${esc(c.name)}<span class="count">${buckets[i].length}</span></h2>
         ${buckets[i].join('') || '<div class="empty">nothing here</div>'}</section>`).join('');
       restoreFocus(focused);
+    }
+
+    // #summary is a live region: write it only when the text changes, so a failing
+    // poll every 3s announces the outage once, not on every retry.
+    let summaryHTML = '';
+    function setSummary(html) {
+      if (html === summaryHTML) return;
+      summaryHTML = html;
+      document.getElementById('summary').innerHTML = html;
     }
 
     let lastJSON = '';
@@ -294,8 +308,7 @@
         STATE = await res.json();
       } catch (e) {
         lastJSON = '';  // the summary now holds this message, so the next good poll must redraw
-        document.getElementById('summary').textContent =
-          `Cannot load /api/state (${e.message}). Is fabrikmsta serve running? Retrying every 3s; the board below may be stale.`;
+        setSummary(esc(`Cannot load /api/state (${e.message}). Is fabrikmsta serve running? Retrying every 3s; the board below may be stale.`));
         return;
       }
       // Skip the redraw when nothing changed: it would wipe text selection and hover for no gain.
@@ -339,14 +352,16 @@
         try {
           const resp = await fetch(base + f);
           if (resp.status === 404) return '';
-          if (!resp.ok) return `<h4>${esc(f)}</h4><p class="err">Could not load (HTTP ${resp.status}). Close and reopen the card to retry.</p>`;
-          return `<h4>${esc(f)}</h4><pre>${esc(await resp.text())}</pre>`;
+          if (!resp.ok) return `<h3>${esc(f)}</h3><p class="err">Could not load (HTTP ${resp.status}). Close and reopen the card to retry.</p>`;
+          return `<h3>${esc(f)}</h3><pre>${esc(await resp.text())}</pre>`;
         } catch (e) {
-          return `<h4>${esc(f)}</h4><p class="err">Could not load (${esc(e.message)}). Check that fabrikmsta serve is running, then reopen the card.</p>`;
+          return `<h3>${esc(f)}</h3><p class="err">Could not load (${esc(e.message)}). Check that fabrikmsta serve is running, then reopen the card.</p>`;
         }
       }));
       if (token !== openToken) return;
-      body.innerHTML = chunks.join('') || '<p class="muted">No artifacts yet. Files appear here as each stage writes them.</p>';
+      // The card clamps the error to three lines; here it is shown whole, above the files.
+      const err = j.last_error ? `<h3 class="err">${esc(j.last_error.stage)} failed</h3><pre>${esc(j.last_error.error)}</pre>` : '';
+      body.innerHTML = (err + chunks.join('')) || '<p class="muted">No artifacts yet. Files appear here as each stage writes them.</p>';
     }
 
     document.getElementById('board').addEventListener('click', e => {
