@@ -608,10 +608,14 @@ class TestBoard(unittest.TestCase):
             job, id="002-b", stop_reason=None, account=None, criteria_passing=None
         )
         bare["waiting_since"] = None
+        # Waiting jobs only render in "Waiting on me"; a stage-column card shows the meta line.
+        building = dict(bare, id="003-c", stage="build", stop_reason=evil)
+        # Only 001-a has a PR, so "PR #7" can come only from its waiting card.
+        job["pr"] = 7
         state = {
             "projects": {
                 evil: {
-                    "jobs": [job, bare],
+                    "jobs": [job, bare, building],
                     "roles": [],
                     "concurrency": 1,
                     "running_count": 0,
@@ -642,11 +646,16 @@ class TestBoard(unittest.TestCase):
         self.assertNotIn("<script>alert", out)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;&quot;x", out)
         self.assertIn("criteria: 2/3", out)
-        self.assertIn("stop: - · account: - · criteria: -", out)
+        # Empty fields are left out, never printed as "label: -".
+        for empty in ("stop: -", "account: -", "criteria: -"):
+            self.assertNotIn(empty, out)
+        self.assertIn("stop: &lt;script&gt;", out)
         self.assertIn('Waiting on me<span class="count">2</span>', out)
-        # The same job appears in the waiting column and in its stage column.
-        self.assertEqual(out.count('data-job="001-a"'), 2)
-        self.assertIn("waiting -", out)
+        # A waiting job is drawn once, in the waiting column, with its round line.
+        self.assertEqual(out.count('data-job="001-a"'), 1)
+        self.assertEqual(out.count("round 1/3 · PR #7 · $0.00"), 1)
+        self.assertNotIn("waiting -", out)
+        self.assertEqual(out.count("waiting "), 1)  # only 001-a has waiting_since
         # The command line shows once, escaped; a row without one shows none.
         self.assertEqual(out.count('class="line next"'), 1)
         self.assertIn("<code>&lt;script&gt;alert(1)", out)

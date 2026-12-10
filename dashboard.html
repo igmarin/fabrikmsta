@@ -10,6 +10,9 @@
       --bg: #0d1117; --card: #161b22; --border: #30363d; --chip: #21262d;
       --text: #e6edf3; --muted: #8b949e; --run: #3fb950; --err: #f85149;
       --col: #10151c; --text-2: #c9d1d9; --err-text: #ffa198;
+      /* One hue per stage column; the script names these tokens, it never holds a hex. */
+      --stage-plan: #a371f7; --stage-build: #f0883e; --stage-gate: #d29922; --stage-verify: #58a6ff;
+      --stage-review: #39c5cf; --stage-merging: #db61a2; --stage-ready: var(--run); --stage-done: var(--muted);
       /* Type roles: label for metadata, body for what a card says, title for what a card is. */
       --fs-label: 12px; --fs-body: 13px; --fs-title: 14px;
       --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -18,7 +21,7 @@
     body { margin: 0; padding: 20px 24px; background: var(--bg); color: var(--text);
            font: 14px/1.4 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
            font-variant-numeric: tabular-nums; /* ticking timers and costs keep their width */ }
-    ::selection { background: #58a6ff55; }
+    ::selection { background: color-mix(in srgb, var(--stage-verify) 33%, transparent); }
     :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
     .board, pre { scrollbar-color: var(--border) transparent; }
     header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
@@ -31,7 +34,8 @@
 
     details.roles { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; }
     details.roles summary { cursor: pointer; font-size: var(--fs-body); }
-    .roles table { border-collapse: collapse; margin-top: 8px; font-size: var(--fs-label); width: 100%; }
+    /* Content width: stretched to 100%, four short columns drift a screen apart on desktop. */
+    .roles table { border-collapse: collapse; margin-top: 8px; font-size: var(--fs-label); }
     .roles td { padding: 3px 14px 3px 0; vertical-align: top; white-space: nowrap; }
     .roles td.role { color: var(--muted); }
     .roles td.skills { white-space: normal; }
@@ -54,11 +58,23 @@
       .col:not(:has(.card)) { min-height: 0; }
       .col:not(:has(.card)) h2 { margin-bottom: 0; }
       .col:not(:has(.card)) .empty { display: none; }
+      /* Four nowrap cells cannot fit 390px; each role becomes a short block: name, then engine, fallback, skills. */
+      .roles tr, .roles td { display: block; white-space: normal; overflow-wrap: anywhere; }
+      .roles td { padding: 0; }
+      .roles tr + tr { margin-top: 8px; }
+      .roles td:empty { display: none; }
     }
-    .card { min-width: 140px; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--c);
+    /* Touch: the summary line is the whole tap target, so give it finger height. */
+    @media (pointer: coarse) {
+      details.roles { padding-block: 0; }
+      details.roles summary { padding-block: 12px; }
+      details.roles[open] { padding-bottom: 8px; }
+    }
+    /* No stage stripe: the column header's dot already names the stage; --c only tints the .tag. */
+    .card { min-width: 140px; background: var(--card); border: 1px solid var(--border);
             border-radius: 6px; padding: 8px 9px; margin-bottom: 8px; cursor: pointer;
             font-size: var(--fs-body); line-height: 1.45; text-wrap: pretty; }
-    .card:hover { border-color: var(--muted); border-left-color: var(--c); }
+    .card:hover { border-color: var(--muted); }
     /* The title is the card's keyboard control; the ring goes on the whole card. */
     .card:has(.title:focus-visible) { outline: 2px solid var(--text); outline-offset: 2px; }
     .card .title { all: unset; display: block; cursor: pointer;
@@ -71,15 +87,19 @@
     .running { color: var(--run); }
     .stopped { color: var(--err); }
     .err { color: var(--err-text); font-size: var(--fs-label); overflow-wrap: anywhere; }
-    .card .err { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* Three lines on the card; the job popup prints the whole error. */
+    .card .err { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .idle { color: var(--muted); }
-    .wait { color: var(--err-text); overflow-wrap: anywhere; }
+    /* A waiting reason is a question for the owner, not a failure: neutral text, red stays for "stopped". */
+    .wait { color: var(--text-2); overflow-wrap: anywhere; }
     /* One click selects the whole command, ready to copy into a terminal. */
     .next code { font-size: var(--fs-label); color: var(--text-2);
                  overflow-wrap: anywhere; user-select: all; cursor: text; }
     .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--run); flex: none;
              animation: pulse 1.4s ease-in-out infinite; }
-    @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(63,185,80,.7); } 50% { box-shadow: 0 0 0 5px rgba(63,185,80,0); } }
+    @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--run) 70%, transparent); }
+                       50% { box-shadow: 0 0 0 5px transparent; } }
     /* The dot stays and "running" still reads; only the movement goes. */
     @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
     .meta { color: var(--muted); font-size: var(--fs-label); overflow-wrap: anywhere; }
@@ -90,19 +110,22 @@
 
     dialog { width: min(880px, 92vw); max-height: 85vh; background: var(--card); color: var(--text);
              border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
-    dialog::backdrop { background: rgba(0,0,0,.6); }
+    dialog::backdrop { background: color-mix(in srgb, var(--bg) 75%, transparent); }
+    .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
     pre { background: var(--bg); padding: 10px; border-radius: 6px; white-space: pre-wrap; font-size: var(--fs-label); }
     /* Commands, file names and artifacts share one monospace; no ligatures, so "--flag" reads as typed. */
     pre, code { font-family: var(--mono); font-variant-ligatures: none; }
     code { font-size: .92em; }
-    dialog h4 { margin: 16px 0 6px; font: 600 var(--fs-body)/1.3 var(--mono); color: var(--text-2); }
+    dialog h2 { margin: 0; font-size: var(--fs-title); }
+    dialog h3 { margin: 16px 0 6px; font: 600 var(--fs-body)/1.3 var(--mono); color: var(--text-2); }
+    dialog h3.err { color: var(--err-text); }
   </style>
 </head>
 <body>
   <header>
     <div>
       <h1>fabrikmsta</h1>
-      <div class="muted" id="summary">Loading…</div>
+      <div class="muted" id="summary" role="status">Loading…</div>
     </div>
     <select id="projectFilter" aria-label="Filter by project"><option value="all">All projects</option></select>
   </header>
@@ -111,8 +134,8 @@
   <main class="board" id="board"></main>
 
   <dialog id="modal" aria-labelledby="modalTitle">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-      <strong id="modalTitle"></strong>
+    <div class="modal-head">
+      <h2 id="modalTitle"></h2>
       <button id="modalClose">Close</button>
     </div>
     <div id="modalBody"></div>
@@ -120,19 +143,18 @@
 
   <script>
     const COLUMNS = [
-      { name: 'Plan',           stages: ['plan'],                     color: '#a371f7' },
-      { name: 'Build',          stages: ['build'],                    color: '#f0883e' },
-      { name: 'Gate',           stages: ['gate'],                     color: '#d29922' },
-      { name: 'Verify',         stages: ['verify'],                   color: '#58a6ff' },
-      { name: 'Review',         stages: ['review'],                   color: '#39c5cf' },
-      { name: 'Merging',        stages: ['merging'],                  color: '#db61a2' },
-      { name: 'Needs you',      stages: ['needs-info', 'needs-human', 'paused'], color: '#f85149' },
-      { name: 'Ready to merge', stages: ['ready'],                    color: '#3fb950' },
-      { name: 'Done',           stages: ['merged', 'rejected'],       color: '#8b949e' },
+      { name: 'Plan',           stages: ['plan'],                     color: 'var(--stage-plan)' },
+      { name: 'Build',          stages: ['build'],                    color: 'var(--stage-build)' },
+      { name: 'Gate',           stages: ['gate'],                     color: 'var(--stage-gate)' },
+      { name: 'Verify',         stages: ['verify'],                   color: 'var(--stage-verify)' },
+      { name: 'Review',         stages: ['review'],                   color: 'var(--stage-review)' },
+      { name: 'Merging',        stages: ['merging'],                  color: 'var(--stage-merging)' },
+      { name: 'Ready to merge', stages: ['ready'],                    color: 'var(--stage-ready)' },
+      { name: 'Done',           stages: ['merged', 'rejected'],       color: 'var(--stage-done)' },
     ];
     const WORKING = ['plan', 'build', 'gate', 'verify', 'review', 'merging'];
     const WAITING = ['needs-info', 'needs-human', 'paused'];
-    const WAITING_COLOR = '#f85149';
+    const WAITING_COLOR = 'var(--err)';
     let STATE = { projects: {}, waiting: [] };
 
     function esc(v) {
@@ -152,6 +174,13 @@
     // null or empty shows as "-" so a missing field never reads as a value.
     const dash = v => (v == null || v === '' ? '-' : esc(v));
 
+    // "label: value" pairs joined on one meta line; a field with no value is left out
+    // rather than shown as "label: -", and a line with nothing left is not drawn.
+    function metaFields(...pairs) {
+      const shown = pairs.filter(([, v]) => v != null && v !== '').map(([k, v]) => `${k}: ${esc(v)}`);
+      return shown.length ? `<div class="line meta">${shown.join(' · ')}</div>` : '';
+    }
+
     const parts = (...xs) => xs.filter(Boolean).join(' · ');
 
     function engineText(e) {
@@ -162,8 +191,6 @@
       if (j.running) return `<div class="line state running"><span class="pulse"></span>running ${timer(j.stage_started)}</div>`;
       if (j.last_error) return `<div class="line stopped">stopped: ${esc(j.last_error.stage)} failed</div>
                                 <div class="err" title="${esc(j.last_error.error)}">${esc(j.last_error.error)}</div>`;
-      if (WAITING.includes(j.stage)) return `<div class="line wait">${esc(j.waiting_reason || j.stop_reason || j.stage)}</div>
-                                <div class="muted">waiting ${j.waiting_since || j.stage_started ? timer(j.waiting_since || j.stage_started) : '-'}</div>`;
       if (WORKING.includes(j.stage)) return `<div class="line idle">idle · run <code>fabrikmsta run</code> to continue</div>`;
       return '';
     }
@@ -182,23 +209,30 @@
     }
 
     function metaLine(j) {
-      return `<div class="line meta">stop: ${dash(j.stop_reason)} · account: ${dash(j.account)} · criteria: ${dash(j.criteria_passing)}</div>`;
+      return metaFields(['stop', j.stop_reason], ['account', j.account], ['criteria', j.criteria_passing]);
     }
 
-    // One row of the cross-project "waiting on me" column, from STATE.waiting.
+    function foot(j) {
+      const pr = j.pr ? `PR #${esc(j.pr)}` : 'no PR yet';
+      return `<div class="foot">round ${esc(j.round)}/${esc(j.round_limit)} · ${pr} · $${Number(j.cost_usd || 0).toFixed(2)}</div>`;
+    }
+
+    // One row of the cross-project "waiting on me" column, from STATE.waiting. Waiting
+    // jobs have no stage column of their own, so the card also carries round, PR and cost.
     function waitCard(w) {
+      const j = (STATE.projects[w.project]?.jobs || []).find(x => x.id === w.id);
       return `<div class="card" style="--c:${WAITING_COLOR}" data-proj="${esc(w.project)}" data-job="${esc(w.id)}">
         <button type="button" class="title">#${esc(w.issue)} ${esc(w.title)}</button>
         <div class="proj">${esc(w.project)} · ${esc(w.stage)}</div>
         <div class="line wait">${dash(w.stop_reason || w.waiting_reason)}</div>
         ${w.next_step ? `<div class="line next"><span class="muted">next:</span> <code>${esc(w.next_step)}</code></div>` : ''}
-        <div class="line meta">account: ${dash(w.account)} · criteria: ${dash(w.criteria_passing)}</div>
-        <div class="muted">waiting ${w.waiting_since ? timer(w.waiting_since) : '-'}</div>
+        ${metaFields(['account', w.account], ['criteria', w.criteria_passing])}
+        ${w.waiting_since ? `<div class="muted">waiting ${timer(w.waiting_since)}</div>` : ''}
+        ${j ? foot(j) : ''}
       </div>`;
     }
 
     function card(proj, j, col, showProj) {
-      const pr = j.pr ? `PR #${esc(j.pr)}` : 'no PR yet';
       const tag = col.stages.length > 1 ? `<div class="tag">${esc(j.stage)}</div>` : '';
       return `<div class="card" style="--c:${col.color}" data-proj="${esc(proj)}" data-job="${esc(j.id)}">
         ${tag}
@@ -207,7 +241,7 @@
         ${stateLine(j)}
         ${metaLine(j)}
         ${engineLine(j)}
-        <div class="foot">round ${esc(j.round)}/${esc(j.round_limit)} · ${pr} · $${Number(j.cost_usd || 0).toFixed(2)}</div>
+        ${foot(j)}
       </div>`;
     }
 
@@ -221,7 +255,8 @@
       const key = `roles-open:${proj}`;
       return `<details class="roles" data-key="${esc(key)}" ${localStorage.getItem(key) === '1' ? 'open' : ''}>
         <summary><b>${esc(proj)}</b> roles · concurrency ${esc(p.concurrency)} · ${esc(p.running_count)} running</summary>
-        <table>${rows}</table></details>`;
+        <table><thead class="sr-only"><tr><th>Role</th><th>Engine</th><th>Fallback</th><th>Skills</th></tr></thead>
+        <tbody>${rows}</tbody></table></details>`;
     }
 
     // render() replaces the board's HTML, which drops keyboard focus. Note what had it
@@ -249,11 +284,16 @@
       const buckets = COLUMNS.map(() => []);
       const counts = { running: 0, working: 0, waiting: 0, ready: 0, done: 0 };
       let cost = 0;
+      // STATE.waiting leaves out a job whose worker is still alive; with no stage column
+      // for waiting jobs, it shows here as a full card so it never disappears.
+      const runningWaits = [];
       for (const [proj, p] of projects) {
         for (const j of p.jobs || []) {
           const i = COLUMNS.findIndex(c => c.stages.includes(j.stage));
-          if (i < 0) continue;
-          buckets[i].push(card(proj, j, COLUMNS[i], filter === 'all' && projects.length > 1));
+          const waits = WAITING.includes(j.stage);
+          if (i < 0 && !waits) continue;
+          if (i >= 0) buckets[i].push(card(proj, j, COLUMNS[i], filter === 'all' && projects.length > 1));
+          else if (j.running) runningWaits.push(card(proj, j, { stages: WAITING, color: WAITING_COLOR }, true));
           cost += Number(j.cost_usd || 0);
           if (j.running) counts.running++;
           if (WORKING.includes(j.stage)) counts.working++;
@@ -262,10 +302,12 @@
           else counts.done++;
         }
       }
-      const waiting = (STATE.waiting || []).filter(w => filter === 'all' || filter === w.project).map(waitCard);
-      document.getElementById('summary').innerHTML =
+      // Ready jobs have their own column; this one is only what needs an answer from you.
+      const waiting = (STATE.waiting || []).filter(w => WAITING.includes(w.stage) && (filter === 'all' || filter === w.project))
+        .map(waitCard).concat(runningWaits);
+      setSummary(
         `<b>${counts.running}</b> running · <b>${counts.working}</b> in progress · <b>${counts.waiting}</b> need you · ` +
-        `<b>${counts.ready}</b> ready · <b>${counts.done}</b> done · $${cost.toFixed(2)} tracked`;
+        `<b>${counts.ready}</b> ready · <b>${counts.done}</b> done · $${cost.toFixed(2)} tracked`);
       document.getElementById('roles').innerHTML = projects.map(([n, p]) => rolesPanel(n, p)).join('');
       document.getElementById('board').innerHTML = `<section class="col">
         <h2><span class="dot" style="background:${WAITING_COLOR}"></span>Waiting on me<span class="count">${waiting.length}</span></h2>
@@ -273,6 +315,15 @@
         <h2><span class="dot" style="background:${c.color}"></span>${esc(c.name)}<span class="count">${buckets[i].length}</span></h2>
         ${buckets[i].join('') || '<div class="empty">nothing here</div>'}</section>`).join('');
       restoreFocus(focused);
+    }
+
+    // #summary is a live region: write it only when the text changes, so a failing
+    // poll every 3s announces the outage once, not on every retry.
+    let summaryHTML = '';
+    function setSummary(html) {
+      if (html === summaryHTML) return;
+      summaryHTML = html;
+      document.getElementById('summary').innerHTML = html;
     }
 
     let lastJSON = '';
@@ -283,8 +334,7 @@
         STATE = await res.json();
       } catch (e) {
         lastJSON = '';  // the summary now holds this message, so the next good poll must redraw
-        document.getElementById('summary').textContent =
-          `Cannot load /api/state (${e.message}). Is fabrikmsta serve running? Retrying every 3s; the board below may be stale.`;
+        setSummary(esc(`Cannot load /api/state (${e.message}). Is fabrikmsta serve running? Retrying every 3s; the board below may be stale.`));
         return;
       }
       // Skip the redraw when nothing changed: it would wipe text selection and hover for no gain.
@@ -328,14 +378,16 @@
         try {
           const resp = await fetch(base + f);
           if (resp.status === 404) return '';
-          if (!resp.ok) return `<h4>${esc(f)}</h4><p class="err">Could not load (HTTP ${resp.status}). Close and reopen the card to retry.</p>`;
-          return `<h4>${esc(f)}</h4><pre>${esc(await resp.text())}</pre>`;
+          if (!resp.ok) return `<h3>${esc(f)}</h3><p class="err">Could not load (HTTP ${resp.status}). Close and reopen the card to retry.</p>`;
+          return `<h3>${esc(f)}</h3><pre>${esc(await resp.text())}</pre>`;
         } catch (e) {
-          return `<h4>${esc(f)}</h4><p class="err">Could not load (${esc(e.message)}). Check that fabrikmsta serve is running, then reopen the card.</p>`;
+          return `<h3>${esc(f)}</h3><p class="err">Could not load (${esc(e.message)}). Check that fabrikmsta serve is running, then reopen the card.</p>`;
         }
       }));
       if (token !== openToken) return;
-      body.innerHTML = chunks.join('') || '<p class="muted">No artifacts yet. Files appear here as each stage writes them.</p>';
+      // The card clamps the error to three lines; here it is shown whole, above the files.
+      const err = j.last_error ? `<h3 class="err">${esc(j.last_error.stage)} failed</h3><pre>${esc(j.last_error.error)}</pre>` : '';
+      body.innerHTML = (err + chunks.join('')) || '<p class="muted">No artifacts yet. Files appear here as each stage writes them.</p>';
     }
 
     document.getElementById('board').addEventListener('click', e => {
