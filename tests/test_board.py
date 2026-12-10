@@ -606,7 +606,7 @@ class TestBoard(unittest.TestCase):
             "global.document = { getElementById: el, querySelectorAll: () => [] };\n"
             "global.localStorage = { getItem: () => null, setItem() {} };\n"
             "global.setInterval = () => 0;\n"
-            "global.fetch = async () => ({ json: async () => STATE_IN });\n"
+            "global.fetch = async () => ({ ok: true, json: async () => STATE_IN });\n"
             "const STATE_IN = "
             + json.dumps(state)
             + ";\n"
