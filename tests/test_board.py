@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import REAL_HUB, pinned_config, pinned_template
+from tests.helpers import REAL_HUB, HubFixture, pinned_config, pinned_template
 
 sys.path.insert(0, str(REAL_HUB / "bin"))
 import _accounts
@@ -606,7 +607,7 @@ class TestBoard(unittest.TestCase):
             "global.document = { getElementById: el, querySelectorAll: () => [] };\n"
             "global.localStorage = { getItem: () => null, setItem() {} };\n"
             "global.setInterval = () => 0;\n"
-            "global.fetch = async () => ({ json: async () => STATE_IN });\n"
+            "global.fetch = async () => ({ ok: true, json: async () => STATE_IN });\n"
             "const STATE_IN = "
             + json.dumps(state)
             + ";\n"
@@ -668,6 +669,30 @@ class TestDashboardGrid(unittest.TestCase):
         self.assertIn("grid-auto-flow: column", body)
         self.assertIn("grid-auto-columns", body)
         self.assertNotIn("grid-template-columns", body)
+
+
+class TestServePortInUse(unittest.TestCase):
+    def test_busy_port_is_a_clear_error_not_a_traceback(self) -> None:
+        fx = HubFixture()
+        self.addCleanup(fx.cleanup)
+        shutil.copy(REAL_HUB / "bin" / "fabrikmsta", fx.hub / "bin" / "fabrikmsta")
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            port = held.getsockname()[1]
+            fabrikmsta = str(fx.hub / "bin" / "fabrikmsta")
+            res = subprocess.run(
+                ["python3", fabrikmsta, "serve", "--port", str(port)],
+                env=fx.env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertIn(f"port {port} is already in use", res.stderr)
+        self.assertIn(f"http://127.0.0.1:{port}/", res.stderr)
+        self.assertIn("--port", res.stderr)
 
 
 IDS = {"AC-1", "AC-2"}

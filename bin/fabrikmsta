@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import errno
 import fcntl
 import http.server
 import json
@@ -1740,7 +1741,17 @@ def cmd_serve(hub: Path, port: int) -> int:
         def log_message(self, *args: Any) -> None:
             pass
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    try:
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        # Usually a board left running in another terminal.
+        raise FabrikmstaError(
+            f"port {port} is already in use. If a board is already running, open "
+            f"http://127.0.0.1:{port}/ instead; otherwise pick another port: "
+            f"fabrikmsta serve --port {port + 1}"
+        ) from exc
     print(f"fabrikmsta board: http://127.0.0.1:{port}/", flush=True)
     try:
         srv.serve_forever()

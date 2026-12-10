@@ -38,14 +38,18 @@
     .card { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--c);
             border-radius: 6px; padding: 8px 9px; margin-bottom: 8px; cursor: pointer; font-size: 12px; }
     .card:hover { border-color: #8b949e; border-left-color: var(--c); }
-    .card .title { font-size: 13px; font-weight: 600; margin-bottom: 4px; overflow-wrap: anywhere; }
+    /* The title is the card's keyboard control; the ring goes on the whole card. */
+    .card:has(.title:focus-visible) { outline: 2px solid var(--text); outline-offset: 2px; }
+    .card .title { all: unset; display: block; cursor: pointer;
+                   font-size: 13px; font-weight: 600; margin-bottom: 4px; overflow-wrap: anywhere; }
     .card .proj { color: var(--muted); font-size: 11px; }
     .tag { font-size: 10px; text-transform: uppercase; color: var(--c); letter-spacing: .4px; }
     .line { margin-top: 4px; }
     .state { display: flex; align-items: center; gap: 6px; }
     .running { color: var(--run); }
     .stopped { color: var(--err); }
-    .err { color: #ffa198; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .err { color: #ffa198; font-size: 11px; overflow-wrap: anywhere; }
+    .card .err { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .idle { color: var(--muted); }
     .wait { color: #ffa198; overflow-wrap: anywhere; }
     .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--run); flex: none;
@@ -69,13 +73,13 @@
       <h1>fabrikmsta</h1>
       <div class="muted" id="summary">Loading…</div>
     </div>
-    <select id="projectFilter"><option value="all">All projects</option></select>
+    <select id="projectFilter" aria-label="Filter by project"><option value="all">All projects</option></select>
   </header>
 
   <div id="roles"></div>
   <main class="board" id="board"></main>
 
-  <dialog id="modal">
+  <dialog id="modal" aria-labelledby="modalTitle">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
       <strong id="modalTitle"></strong>
       <button id="modalClose">Close</button>
@@ -105,8 +109,9 @@
     }
 
     function since(ts) {
-      if (!ts) return '';
-      const s = Math.max(0, Math.floor((Date.now() - Date.parse(ts)) / 1000));
+      const t = Date.parse(ts);
+      if (!ts || Number.isNaN(t)) return '';
+      const s = Math.max(0, Math.floor((Date.now() - t) / 1000));
       if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
       if (s < 86400) return `${Math.floor(s / 3600)}h${String(Math.floor(s / 60) % 60).padStart(2, '0')}m`;
       return `${Math.floor(s / 86400)}d${Math.floor(s / 3600) % 24}h`;
@@ -152,7 +157,7 @@
     // One row of the cross-project "waiting on me" column, from STATE.waiting.
     function waitCard(w) {
       return `<div class="card" style="--c:${WAITING_COLOR}" data-proj="${esc(w.project)}" data-job="${esc(w.id)}">
-        <div class="title">#${esc(w.issue)} ${esc(w.title)}</div>
+        <button type="button" class="title">#${esc(w.issue)} ${esc(w.title)}</button>
         <div class="proj">${esc(w.project)} · ${esc(w.stage)}</div>
         <div class="line wait">${dash(w.stop_reason || w.waiting_reason)}</div>
         <div class="line meta">account: ${dash(w.account)} · criteria: ${dash(w.criteria_passing)}</div>
@@ -165,7 +170,7 @@
       const tag = col.stages.length > 1 ? `<div class="tag">${esc(j.stage)}</div>` : '';
       return `<div class="card" style="--c:${col.color}" data-proj="${esc(proj)}" data-job="${esc(j.id)}">
         ${tag}
-        <div class="title">#${esc(j.issue)} ${esc(j.title)}</div>
+        <button type="button" class="title">#${esc(j.issue)} ${esc(j.title)}</button>
         ${showProj ? `<div class="proj">${esc(proj)}</div>` : ''}
         ${stateLine(j)}
         ${metaLine(j)}
@@ -187,7 +192,26 @@
         <table>${rows}</table></details>`;
     }
 
+    // render() replaces the board's HTML, which drops keyboard focus. Note what had it
+    // (a card in a column, or a roles summary) so the same control gets it back.
+    function focusKey() {
+      const a = document.activeElement;
+      const c = a?.closest?.('.card');
+      if (c) return { col: [...document.querySelectorAll('.col')].indexOf(c.closest('.col')), proj: c.dataset.proj, job: c.dataset.job };
+      const d = a?.closest?.('details.roles');
+      return d ? { key: d.dataset.key } : null;
+    }
+
+    function restoreFocus(k) {
+      if (!k) return;
+      if (k.key) return [...document.querySelectorAll('details.roles')].find(d => d.dataset.key === k.key)?.querySelector('summary')?.focus();
+      const col = document.querySelectorAll('.col')[k.col];
+      const c = col && [...col.querySelectorAll('.card')].find(x => x.dataset.proj === k.proj && x.dataset.job === k.job);
+      c?.querySelector('.title')?.focus();
+    }
+
     function render() {
+      const focused = focusKey();
       const filter = document.getElementById('projectFilter').value;
       const projects = Object.entries(STATE.projects).filter(([n]) => filter === 'all' || filter === n);
       const buckets = COLUMNS.map(() => []);
@@ -216,16 +240,25 @@
         ${waiting.join('') || '<div class="empty">nothing here</div>'}</section>` + COLUMNS.map((c, i) => `<section class="col">
         <h2><span class="dot" style="background:${c.color}"></span>${esc(c.name)}<span class="count">${buckets[i].length}</span></h2>
         ${buckets[i].join('') || '<div class="empty">nothing here</div>'}</section>`).join('');
+      restoreFocus(focused);
     }
 
+    let lastJSON = '';
     async function loadState() {
       try {
         const res = await fetch('/api/state', { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         STATE = await res.json();
       } catch (e) {
-        document.getElementById('summary').textContent = 'Cannot reach fabrikmsta serve. Retrying…';
+        lastJSON = '';  // the summary now holds this message, so the next good poll must redraw
+        document.getElementById('summary').textContent =
+          `Cannot load /api/state (${e.message}). Is fabrikmsta serve running? Retrying every 3s; the board below may be stale.`;
         return;
       }
+      // Skip the redraw when nothing changed: it would wipe text selection and hover for no gain.
+      const json = JSON.stringify(STATE);
+      if (json === lastJSON) return;
+      lastJSON = json;
       const sel = document.getElementById('projectFilter');
       const names = Object.keys(STATE.projects).sort();
       const have = [...sel.options].slice(1).map(o => o.value);
@@ -237,23 +270,40 @@
       render();
     }
 
+    let openToken = 0;  // a slower load for an earlier card must not overwrite the current one
     async function openJob(proj, id) {
+      const token = ++openToken;
+      const modal = document.getElementById('modal');
+      const body = document.getElementById('modalBody');
       const j = (STATE.projects[proj]?.jobs || []).find(x => x.id === id);
-      if (!j) return;
+      if (!j) {
+        document.getElementById('modalTitle').textContent = `${proj} / ${id}`;
+        body.innerHTML = '<p class="muted">This job is no longer on the board. It may have been archived since the last refresh.</p>';
+        if (!modal.open) modal.showModal();
+        return;
+      }
       document.getElementById('modalTitle').textContent = `${proj} / ${j.id} (#${j.issue})`;
+      body.innerHTML = '<p class="muted" role="status">Loading artifacts…</p>';
+      if (!modal.open) modal.showModal();
       const files = ['criteria.json', 'needs-info.md', 'plan.md', 'build.md', 'decision.md'];
       if (j.round > 0) {
         files.push(`round-${j.round}/checks.md`);
         for (const r of Object.keys(j.review_status || {})) files.push(`round-${j.round}/review-${r}.md`);
       }
       const base = `/state/${encodeURIComponent(proj)}/jobs/${encodeURIComponent(j.id)}/`;
-      const chunks = [];
-      for (const f of files) {
-        const resp = await fetch(base + f);
-        if (resp.ok) chunks.push(`<h4>${esc(f)}</h4><pre>${esc(await resp.text())}</pre>`);
-      }
-      document.getElementById('modalBody').innerHTML = chunks.join('') || '<p class="muted">No artifacts yet.</p>';
-      document.getElementById('modal').showModal();
+      // A 404 means the stage has not written that file yet; anything else is a real failure.
+      const chunks = await Promise.all(files.map(async f => {
+        try {
+          const resp = await fetch(base + f);
+          if (resp.status === 404) return '';
+          if (!resp.ok) return `<h4>${esc(f)}</h4><p class="err">Could not load (HTTP ${resp.status}). Close and reopen the card to retry.</p>`;
+          return `<h4>${esc(f)}</h4><pre>${esc(await resp.text())}</pre>`;
+        } catch (e) {
+          return `<h4>${esc(f)}</h4><p class="err">Could not load (${esc(e.message)}). Check that fabrikmsta serve is running, then reopen the card.</p>`;
+        }
+      }));
+      if (token !== openToken) return;
+      body.innerHTML = chunks.join('') || '<p class="muted">No artifacts yet. Files appear here as each stage writes them.</p>';
     }
 
     document.getElementById('board').addEventListener('click', e => {
