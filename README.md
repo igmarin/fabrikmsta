@@ -323,7 +323,7 @@ The wip branch (`fabrikmsta/<job-id>-wip-<n>`) holds the worktree when a stage p
 
 ## The board
 
-`fabrikmsta serve` starts a read-only board at `http://127.0.0.1:8080/`. It refreshes every 3 seconds. Each job is a card in the column for its stage; the card's left stripe has the stage color. A **Waiting on me** column first lists every job, across projects, that waits for you, oldest first.
+`fabrikmsta serve` starts a read-only board at `http://127.0.0.1:8080/`. It refreshes every 3 seconds. Each job is a card in the column for its stage; the card's left stripe has the stage color. A **Waiting on me** column first lists every job, across projects, that waits for an answer from you (`needs-info`, `needs-human`, `paused`), oldest first, with the command that moves it on. Those stages have no column of their own, so each waiting job shows once.
 
 | Column | Stages | Color |
 | :--- | :--- | :--- |
@@ -333,7 +333,6 @@ The wip branch (`fabrikmsta/<job-id>-wip-<n>`) holds the worktree when a stage p
 | Verify | `verify` | blue |
 | Review | `review` | teal |
 | Merging | `merging` | pink |
-| Needs you | `needs-info`, `needs-human`, `paused` | red |
 | Ready to merge | `ready` | green |
 | Done | `merged`, `rejected` | grey |
 
@@ -342,7 +341,7 @@ Each card's status line tells you whether work is happening:
 - **● running 4m12s** (pulsing green): a worker process is alive for this job. The timer is the time in the current stage.
 - **stopped: build failed** (red), plus the provider's error: the last run failed. Fix the cause, then run `fabrikmsta run` again to resume.
 - **idle · run fabrikmsta run to continue** (grey): nothing is running and nothing failed, for example after you pressed Ctrl-C.
-- In **Needs you**: why the job is waiting (the missing criteria, the escalation reason, or the stop reason) and for how long.
+- In **Waiting on me**: why the job is waiting (the missing criteria, the escalation reason, or the stop reason) and for how long.
 
 Under it, a line shows the stop reason, the last account and how many criteria pass. The engine line shows the engine of the current role; in Review, one chip per reviewer with its counts (`1 blocking, 2 notes`), `skipped`, `unreadable`, `…` while reviewing, or `–` when there is nothing yet. The board never shows the findings' text. Click a card to read the job's files. The roles panel above the board lists each role's account, engine, fallbacks and skills, and the project's `concurrency` with how many jobs are running.
 

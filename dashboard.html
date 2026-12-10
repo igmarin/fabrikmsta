@@ -141,7 +141,6 @@
       { name: 'Verify',         stages: ['verify'],                   color: '#58a6ff' },
       { name: 'Review',         stages: ['review'],                   color: '#39c5cf' },
       { name: 'Merging',        stages: ['merging'],                  color: '#db61a2' },
-      { name: 'Needs you',      stages: ['needs-info', 'needs-human', 'paused'], color: '#f85149' },
       { name: 'Ready to merge', stages: ['ready'],                    color: '#3fb950' },
       { name: 'Done',           stages: ['merged', 'rejected'],       color: '#8b949e' },
     ];
@@ -177,8 +176,6 @@
       if (j.running) return `<div class="line state running"><span class="pulse"></span>running ${timer(j.stage_started)}</div>`;
       if (j.last_error) return `<div class="line stopped">stopped: ${esc(j.last_error.stage)} failed</div>
                                 <div class="err" title="${esc(j.last_error.error)}">${esc(j.last_error.error)}</div>`;
-      if (WAITING.includes(j.stage)) return `<div class="line wait">${esc(j.waiting_reason || j.stop_reason || j.stage)}</div>
-                                <div class="muted">waiting ${j.waiting_since || j.stage_started ? timer(j.waiting_since || j.stage_started) : '-'}</div>`;
       if (WORKING.includes(j.stage)) return `<div class="line idle">idle · run <code>fabrikmsta run</code> to continue</div>`;
       return '';
     }
@@ -200,8 +197,15 @@
       return `<div class="line meta">stop: ${dash(j.stop_reason)} · account: ${dash(j.account)} · criteria: ${dash(j.criteria_passing)}</div>`;
     }
 
-    // One row of the cross-project "waiting on me" column, from STATE.waiting.
+    function foot(j) {
+      const pr = j.pr ? `PR #${esc(j.pr)}` : 'no PR yet';
+      return `<div class="foot">round ${esc(j.round)}/${esc(j.round_limit)} · ${pr} · $${Number(j.cost_usd || 0).toFixed(2)}</div>`;
+    }
+
+    // One row of the cross-project "waiting on me" column, from STATE.waiting. Waiting
+    // jobs have no stage column of their own, so the card also carries round, PR and cost.
     function waitCard(w) {
+      const j = (STATE.projects[w.project]?.jobs || []).find(x => x.id === w.id);
       return `<div class="card" style="--c:${WAITING_COLOR}" data-proj="${esc(w.project)}" data-job="${esc(w.id)}">
         <button type="button" class="title">#${esc(w.issue)} ${esc(w.title)}</button>
         <div class="proj">${esc(w.project)} · ${esc(w.stage)}</div>
@@ -209,11 +213,11 @@
         ${w.next_step ? `<div class="line next"><span class="muted">next:</span> <code>${esc(w.next_step)}</code></div>` : ''}
         <div class="line meta">account: ${dash(w.account)} · criteria: ${dash(w.criteria_passing)}</div>
         <div class="muted">waiting ${w.waiting_since ? timer(w.waiting_since) : '-'}</div>
+        ${j ? foot(j) : ''}
       </div>`;
     }
 
     function card(proj, j, col, showProj) {
-      const pr = j.pr ? `PR #${esc(j.pr)}` : 'no PR yet';
       const tag = col.stages.length > 1 ? `<div class="tag">${esc(j.stage)}</div>` : '';
       return `<div class="card" style="--c:${col.color}" data-proj="${esc(proj)}" data-job="${esc(j.id)}">
         ${tag}
@@ -222,7 +226,7 @@
         ${stateLine(j)}
         ${metaLine(j)}
         ${engineLine(j)}
-        <div class="foot">round ${esc(j.round)}/${esc(j.round_limit)} · ${pr} · $${Number(j.cost_usd || 0).toFixed(2)}</div>
+        ${foot(j)}
       </div>`;
     }
 
@@ -265,11 +269,16 @@
       const buckets = COLUMNS.map(() => []);
       const counts = { running: 0, working: 0, waiting: 0, ready: 0, done: 0 };
       let cost = 0;
+      // STATE.waiting leaves out a job whose worker is still alive; with no stage column
+      // for waiting jobs, it shows here as a full card so it never disappears.
+      const runningWaits = [];
       for (const [proj, p] of projects) {
         for (const j of p.jobs || []) {
           const i = COLUMNS.findIndex(c => c.stages.includes(j.stage));
-          if (i < 0) continue;
-          buckets[i].push(card(proj, j, COLUMNS[i], filter === 'all' && projects.length > 1));
+          const waits = WAITING.includes(j.stage);
+          if (i < 0 && !waits) continue;
+          if (i >= 0) buckets[i].push(card(proj, j, COLUMNS[i], filter === 'all' && projects.length > 1));
+          else if (j.running) runningWaits.push(card(proj, j, { stages: WAITING, color: WAITING_COLOR }, true));
           cost += Number(j.cost_usd || 0);
           if (j.running) counts.running++;
           if (WORKING.includes(j.stage)) counts.working++;
@@ -278,7 +287,9 @@
           else counts.done++;
         }
       }
-      const waiting = (STATE.waiting || []).filter(w => filter === 'all' || filter === w.project).map(waitCard);
+      // Ready jobs have their own column; this one is only what needs an answer from you.
+      const waiting = (STATE.waiting || []).filter(w => WAITING.includes(w.stage) && (filter === 'all' || filter === w.project))
+        .map(waitCard).concat(runningWaits);
       setSummary(
         `<b>${counts.running}</b> running · <b>${counts.working}</b> in progress · <b>${counts.waiting}</b> need you · ` +
         `<b>${counts.ready}</b> ready · <b>${counts.done}</b> done · $${cost.toFixed(2)} tracked`);
