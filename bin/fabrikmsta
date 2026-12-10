@@ -1609,22 +1609,6 @@ def _criteria_passing(hub: Path, project: str, job: dict[str, Any]) -> str:
     return f"{passed}/{len(rows)}"
 
 
-def _moves_on(project: str, job: dict[str, Any]) -> str:
-    """The command that moves a waiting job on: the design's stop-reason table."""
-    jid, stage = job.get("id"), job.get("stage")
-    if stage == "paused":
-        approval = (job.get("stop_reason") or "").startswith("approval: ")
-        return f"fabrikmsta {'approve' if approval else 'resume'} {project}/{jid}"
-    feedback = f'fabrikmsta feedback --project {project} {jid} "<what to change>"'
-    if stage == "ready":
-        return f"merge PR #{job['pr']}, or {feedback}" if job.get("pr") else feedback
-    if stage == "needs-human":
-        return f'{feedback}, or fabrikmsta reject --project {project} {jid} "<why>"'
-    return (
-        f"answer on issue #{job.get('issue')}, then fabrikmsta run --project {project}"
-    )
-
-
 def _waiting_table(hub: Path, projects: list[str]) -> list[str]:
     """One table of every waiting job across projects, oldest wait first."""
     now = datetime.now(timezone.utc)
@@ -1653,7 +1637,7 @@ def _waiting_table(hub: Path, projects: list[str]) -> list[str]:
                     _criteria_passing(hub, p, j),
                     str(j.get("round")),
                     attempts[-1].get("account") or "-",
-                    _moves_on(p, j),
+                    _board.moves_on(p, j),
                 )
                 if not all(isinstance(c, str) for c in row):
                     raise TypeError("a column is not text")
