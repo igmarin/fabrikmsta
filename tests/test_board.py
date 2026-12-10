@@ -630,7 +630,8 @@ class TestBoard(unittest.TestCase):
             "const els = {};\n"
             "const el = id => els[id] || (els[id] = { value: 'all', innerHTML: '', textContent: '', options: [],"
             " addEventListener() {} });\n"
-            "global.document = { getElementById: el, querySelectorAll: () => [] };\n"
+            "global.document = { getElementById: el, querySelectorAll: () => [],"
+            " addEventListener() {} };\n"
             "global.localStorage = { getItem: () => null, setItem() {} };\n"
             "global.setInterval = () => 0;\n"
             "global.fetch = async () => ({ ok: true, json: async () => STATE_IN });\n"
@@ -659,6 +660,38 @@ class TestBoard(unittest.TestCase):
         # The command line shows once, escaped; a row without one shows none.
         self.assertEqual(out.count('class="line next"'), 1)
         self.assertIn("<code>&lt;script&gt;alert(1)", out)
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page script")
+    def test_hidden_tab_skips_polls_and_refreshes_on_return(self) -> None:
+        """A hidden tab must not poll /api/state; becoming visible polls at once."""
+        html = (REAL_HUB / "dashboard.html").read_text()
+        script = html.split("<script>")[1].split("</script>")[0]
+        harness = (
+            "const els = {};\n"
+            "const el = id => els[id] || (els[id] = { value: 'all', innerHTML: '', textContent: '', options: [],"
+            " addEventListener() {} });\n"
+            "const intervals = []; const onVisible = [];\n"
+            "global.document = { hidden: false, getElementById: el, querySelectorAll: () => [],"
+            " addEventListener: (ev, fn) => ev === 'visibilitychange' && onVisible.push(fn) };\n"
+            "global.localStorage = { getItem: () => null, setItem() {} };\n"
+            "global.setInterval = (fn, ms) => intervals.push([fn, ms]);\n"
+            "let polls = 0;\n"
+            "global.fetch = async () => { polls++; return { ok: true, json: async () => ({ projects: {}, waiting: [] }) }; };\n"
+            + script
+            + "\n(async () => {\n"
+            "  await new Promise(r => setTimeout(r, 0));\n"
+            "  const poll = intervals.find(([, ms]) => ms === 3000)[0];\n"
+            "  const start = polls;\n"
+            "  document.hidden = true; poll(); poll();\n"
+            "  const hidden = polls - start;\n"
+            "  document.hidden = false; onVisible.forEach(fn => fn());\n"
+            "  console.log(JSON.stringify({ hidden, onReturn: polls - start - hidden }));\n"
+            "})();\n"
+        )
+        out = subprocess.run(
+            ["node", "-e", harness], capture_output=True, text=True, check=True
+        ).stdout
+        self.assertEqual(json.loads(out), {"hidden": 0, "onReturn": 1})
 
     def test_serve_route_is_the_checked_path(self) -> None:
         self.assertEqual(_board.serve_route("/./"), "/")
