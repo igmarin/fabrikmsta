@@ -1,8 +1,56 @@
-# How to use fabrikmsta
+# Install and use fabrikmsta
 
-This guide is the operator's view: how to register a repository, queue work, and drive a job from a label to a pull request. It assumes the README's install step is done and `fabrikmsta doctor` is green.
+This guide takes you from a fresh checkout to your first pull request. For the full requirements list and configuration reference, see the [README](../README.md).
 
-The short version: you write the ticket, you set the `a-chambear` label, you run `fabrikmsta run`, and you review the PR when it reaches `ready`. Everything between is the runner's job.
+The short version: install the command, register a repository, write an issue with acceptance criteria, label it `a-chambear`, run it, then review the PR when it reaches `ready`.
+
+## 0. Install fabrikmsta
+
+1. **Install the prerequisites.** Use Python 3.10 or newer, Git, and GitHub CLI (`gh`). Authenticate `gh` with permission to read issues and create labels and pull requests in the repository you will register. Install the provider CLIs used by your project (`claude`, `codex`, and optionally `rapid-mlx`); the [README requirements](../README.md#requirements) explain what each one is for.
+
+   ```bash
+   python3 --version
+   git --version
+   gh auth status
+   ```
+
+2. **Get the hub checkout.** Skip this if you already have this repository on disk.
+
+   ```bash
+   git clone git@github.com:igmarin/fabrikmsta.git
+   cd fabrikmsta
+   ```
+
+3. **Put the command on your PATH.** Run these commands from the hub's root directory:
+
+   ```bash
+   mkdir -p "$HOME/.local/bin"
+   ln -sf "$PWD/bin/fabrikmsta" "$HOME/.local/bin/fabrikmsta"
+   export PATH="$HOME/.local/bin:$PATH"
+   fabrikmsta --help
+   ```
+
+   To keep the command available in new zsh terminals, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` if that directory is not already on your `PATH`.
+
+4. **Configure your accounts.** Edit `config.json` so account login folders, provider settings, and secret variable names match your machine. Export any required secret values in your shell; store only variable names in the config. After you register a project, run `fabrikmsta doctor` and resolve `[fail]` lines for its accounts and engines. The [Accounts section](../README.md#accounts) has the field details.
+
+The setup path is:
+
+```mermaid
+flowchart TD
+    prereqs["Install Python, Git, gh, and the provider CLIs you use"] --> checkout["Clone or open the fabrikmsta checkout"]
+    checkout --> link["Link bin/fabrikmsta into ~/.local/bin"]
+    link --> config["Configure accounts and export required secrets"]
+    config --> register["Register your repository"]
+    register --> doctor["Run fabrikmsta doctor"]
+    doctor -->|all required checks pass| first["Queue your first issue"]
+    doctor -->|a check fails| fix["Fix the named config, login, or PATH issue"]
+    fix --> doctor
+```
+
+## Use it
+
+After setup, register a repository and drive a job from a labeled issue to a reviewed pull request. The `fabrikmsta` command runs the pipeline; you provide the ticket, approve any configured stops, and make the merge decision.
 
 ---
 
@@ -62,6 +110,21 @@ fabrikmsta run --project <name>
 ```
 
 `run` prints one line per job and finishes at `ready`, `paused`, `needs-info`, `needs-human` or `merged`. While `max_waiting_prs` PRs wait for you (default 3), no new job starts — merge or reject one first.
+
+The normal path from issue to pull request looks like this. Missing criteria stop at `needs-info`; failed checks or criteria go back to `build`; errors and approval stops wait at `paused` for you to act.
+
+```mermaid
+flowchart LR
+    issue["Issue has acceptance criteria and a-chambear label"] --> run["fabrikmsta run"]
+    run --> plan["Plan"] --> build["Build and open draft PR"] --> gate["Run project checks"]
+    gate -->|pass| verify["Verify each criterion"]
+    gate -->|fail| build
+    verify -->|all pass| review["Cross-provider review"]
+    verify -->|criterion fails| build
+    review -->|ready| human["Review PR and merge on GitHub"]
+    issue -->|criteria missing| info["needs-info: edit issue body"]
+    run -->|error or approval stop| paused["paused: fix cause, resume or approve"]
+```
 
 ---
 
