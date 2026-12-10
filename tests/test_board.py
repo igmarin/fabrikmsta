@@ -535,6 +535,28 @@ class TestBoard(unittest.TestCase):
         ):
             self.assertIn(key, first)
 
+    def test_waiting_rows_carry_the_command_that_moves_them_on(self) -> None:
+        # Same table as `fabrikmsta status`: the board tells the owner what to run.
+        self._job("001-p", stage="paused", stop_reason="error", ended=T0)
+        self._job("002-a", stage="paused", stop_reason="approval: build", ended=T0)
+        self._job("003-i", stage="needs-info", issue=7, ended=T0)
+        self._job("004-r", stage="ready", pr=12, ended=T0)
+        self._job("005-h", stage="needs-human", ended=T0)
+        waiting = _board.build_state(self.hub)["waiting"]
+        steps = {w["id"]: w["next_step"] for w in waiting}
+        fb = 'fabrikmsta feedback --project demo {} "<what to change>"'
+        self.assertEqual(
+            steps,
+            {
+                "001-p": "fabrikmsta resume demo/001-p",
+                "002-a": "fabrikmsta approve demo/002-a",
+                "003-i": "answer on issue #7, then fabrikmsta run --project demo",
+                "004-r": "merge PR #12, or " + fb.format("004-r"),
+                "005-h": fb.format("005-h")
+                + ', or fabrikmsta reject --project demo 005-h "<why>"',
+            },
+        )
+
     def test_waiting_list_skips_a_project_that_fails_to_load(self) -> None:
         self._job("001-w", stage="paused", stop_reason="auth", ended=T0)
         (self.hub / "projects" / "broken.json").write_text("{not json")
@@ -596,7 +618,7 @@ class TestBoard(unittest.TestCase):
                 }
             },
             "waiting": [
-                {**job, "project": evil, "waiting_reason": None},
+                {**job, "project": evil, "waiting_reason": None, "next_step": evil},
                 {**bare, "project": evil, "waiting_reason": None},
             ],
         }
@@ -625,6 +647,9 @@ class TestBoard(unittest.TestCase):
         # The same job appears in the waiting column and in its stage column.
         self.assertEqual(out.count('data-job="001-a"'), 2)
         self.assertIn("waiting -", out)
+        # The command line shows once, escaped; a row without one shows none.
+        self.assertEqual(out.count('class="line next"'), 1)
+        self.assertIn("<code>&lt;script&gt;alert(1)", out)
 
     def test_serve_route_is_the_checked_path(self) -> None:
         self.assertEqual(_board.serve_route("/./"), "/")

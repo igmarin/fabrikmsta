@@ -459,6 +459,22 @@ def roles_summary(
     return rows
 
 
+def moves_on(project: str, job: dict[str, Any]) -> str:
+    """The command that moves a waiting job on: the design's stop-reason table."""
+    jid, stage = job.get("id"), job.get("stage")
+    if stage == "paused":
+        approval = (job.get("stop_reason") or "").startswith("approval: ")
+        return f"fabrikmsta {'approve' if approval else 'resume'} {project}/{jid}"
+    feedback = f'fabrikmsta feedback --project {project} {jid} "<what to change>"'
+    if stage == "ready":
+        return f"merge PR #{job['pr']}, or {feedback}" if job.get("pr") else feedback
+    if stage == "needs-human":
+        return f'{feedback}, or fabrikmsta reject --project {project} {jid} "<why>"'
+    return (
+        f"answer on issue #{job.get('issue')}, then fabrikmsta run --project {project}"
+    )
+
+
 def _waiting_list(projects: dict[str, Any]) -> list[dict[str, Any]]:
     """Jobs waiting for the owner across projects, oldest first; no timestamp sorts last."""
     rows = [
@@ -479,6 +495,7 @@ def _waiting_list(projects: dict[str, Any]) -> list[dict[str, Any]]:
                 )
                 if k in v
             },
+            "next_step": moves_on(name, v),
         }
         for name, p in projects.items()
         for v in p["jobs"]
