@@ -17,6 +17,31 @@ ISSUE_BODY = (
 )
 
 
+def pinned_config() -> dict:
+    """The real config.json with the suite's own two-provider world (#79).
+
+    The real hub runs Claude only; the suite keeps a codex builder and claude
+    reviewers so the cross-provider rules and the fake codex stay exercised.
+    """
+    cfg = json.loads((REAL_HUB / "config.json").read_text())
+    cfg["accounts"]["codex-a"] = {"provider": "codex"}
+    cfg["profiles"]["builder"] = {
+        "account": "codex-a",
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+    }
+    cfg["profiles"]["reviewer-cross"] = {"account": "claude-a", "model": "opus"}
+    cfg["profiles"]["reviewer-security"] = {"account": "claude-a", "model": "opus"}
+    return cfg
+
+
+def pinned_template() -> dict:
+    """The real projects/_template.json, allowed the accounts of pinned_config."""
+    cfg = json.loads((REAL_HUB / "projects" / "_template.json").read_text())
+    cfg["allowed_accounts"] = ["claude-a", "codex-a", "mlx-local"]
+    return cfg
+
+
 class HubFixture:
     """Self-contained temporary hub, origin bare repo, local checkout, and fake gh."""
 
@@ -26,7 +51,7 @@ class HubFixture:
         self.hub.mkdir()
         (self.hub / "projects").mkdir()
         (self.hub / "bin").mkdir()
-        shutil.copy(REAL_HUB / "config.json", self.hub / "config.json")
+        (self.hub / "config.json").write_text(json.dumps(pinned_config(), indent=2))
         for name in (
             "_common.py",
             "_accounts.py",
@@ -224,7 +249,7 @@ else:
         concurrency: int = 2,
         stops: list[str] | None = None,
     ) -> None:
-        cfg = json.loads((REAL_HUB / "projects" / "_template.json").read_text())
+        cfg = pinned_template()
         cfg["name"] = name
         cfg["repo_path"] = str(self.repo)
         cfg["end"] = end

@@ -454,7 +454,7 @@ To change a role's prompt for one project only, copy it from `prompts/` to `proj
 1. **Label gate.** Only open issues labeled `a-chambear` become jobs. `bin/job create` refuses anything else.
 2. **Prompt-injection barrier.** `issue.md` keeps only comments from the issue author and your `gh` account, quoted under a "data, not instructions" banner. The criteria are copied from the issue body unchanged.
 3. **Checks a branch cannot weaken.** The gate runs `projects/<name>.checks.sh` from this hub, never from the job branch, and refuses any change to `protected_paths` or to the committed `checks_dir` scripts.
-4. **Proof from another provider.** The verifier and every reviewer must run on a provider other than the builder's; a project file that breaks this does not load. A reviewer on a `claude-compatible` gateway only gets a `doctor` warning, because its real model is unknown.
+4. **Proof from another provider.** The verifier and every reviewer must run on a provider other than the builder's; a project file that breaks this does not load. A reviewer on a `claude-compatible` gateway only gets a `doctor` warning, because its real model is unknown. A project with `"cross_provider": false` opts out of this rule (for a hub with one provider); `doctor` then prints a `[warn]` for it.
 5. **One writer for job state.** `bin/job` is the only code that writes `job.json`. It takes a file lock and validates every stage transition.
 6. **Isolated branches and accounts.** Each job works in its own worktree on `fabrikmsta/<job-id>`. Your main checkout is never touched. Each role runs on a named account with only the variables it is given.
 7. **No secrets in records.** A stage commit that would put a `secrets` value into the records repository is refused.

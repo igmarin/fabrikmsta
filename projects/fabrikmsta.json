@@ -20,9 +20,10 @@
   ],
   "allowed_accounts": [
     "claude-a",
-    "codex-a",
+    "claude-b",
     "mlx-local"
   ],
+  "cross_provider": false,
   "_env_allow_note": "env_allow passes non-secret shell variables (e.g. SSH_AUTH_SOCK) to every role. Keys and tokens belong under the account's \"secrets\" in config.json, where the records secret scan knows them. Names starting with ANTHROPIC_, CLAUDE_, CODEX_ or OPENAI_ are refused: they select an account, so they go in the account's env or secrets.",
   "env_allow": [],
   "_profiles_note": "profiles are named account, model and effort sets in config.json \"profiles\". An entry is a profile name (\"reviewer-security\"), a full object (\"account\" and \"model\", as written), or an object with \"profile\" plus keys that override it ({\"profile\": \"builder\", \"effort\": \"low\"}). The account of a profile must still be listed in allowed_accounts.",

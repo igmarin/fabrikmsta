@@ -6,7 +6,7 @@ import json
 import sys
 import unittest
 
-from tests.helpers import REAL_HUB, HubFixture
+from tests.helpers import REAL_HUB, HubFixture, pinned_config, pinned_template
 
 sys.path.insert(0, str(REAL_HUB / "bin"))
 from _common import FabrikmstaError, load_project_config
@@ -145,12 +145,20 @@ class TestLoadProjectConfig(unittest.TestCase):
 
     def test_registered_projects_load_in_the_new_shape(self) -> None:
         # #25 entry 29: roles plan, build, verifier; reviewers; checks_dir; ticket_sections.
+        cfg_path = self.fx.hub / "config.json"
         for path in sorted((REAL_HUB / "projects").glob("*.json")):
             name = path.stem.lstrip("_")
             with self.subTest(project=name):
-                (self.fx.hub / "projects" / f"{name}.json").write_text(
-                    path.read_text().replace('"PROJECT_NAME"', f'"{name}"')
-                )
+                data = json.loads(path.read_text())
+                data["name"] = name
+                if path.name == "_template.json":
+                    # cross_provider true on the Claude-only config is refused by
+                    # design (#79), so the template's shape is loaded on the suite's.
+                    data["allowed_accounts"] = pinned_template()["allowed_accounts"]
+                    cfg_path.write_text(json.dumps(pinned_config()))
+                else:
+                    cfg_path.write_text((REAL_HUB / "config.json").read_text())
+                (self.fx.hub / "projects" / f"{name}.json").write_text(json.dumps(data))
                 cfg = self._load(name)
                 self.assertEqual(sorted(cfg["roles"]), ["build", "plan", "verifier"])
                 self.assertEqual(sorted(cfg["reviewers"]), ["code", "security"])

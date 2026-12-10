@@ -18,14 +18,13 @@
       "provider": "claude",
       "env": { "CLAUDE_CONFIG_DIR": "~/.claude-work" }
     },
-    "codex-a": { "provider": "codex" },
     "mlx-local": { "provider": "rapid-mlx" }
   },
   "profiles": {
     "orchestrator": { "account": "claude-a", "model": "fable", "effort": "medium" },
-    "builder": { "account": "codex-a", "model": "gpt-6.1-terra", "effort": "medium" },
-    "reviewer-cross": { "account": "claude-a", "model": "opus" },
-    "reviewer-security": { "account": "claude-a", "model": "opus" },
+    "builder": { "account": "claude-a", "model": "opus", "effort": "medium" },
+    "reviewer-cross": { "account": "claude-b", "model": "fable" },
+    "reviewer-security": { "account": "claude-b", "model": "opus" },
     "local-small": { "account": "mlx-local", "model": "qwen3.6-35b-4bit" }
   },
   "error_patterns": {

@@ -18,9 +18,11 @@
   ],
   "allowed_accounts": [
     "claude-a",
-    "codex-a",
+    "claude-b",
     "mlx-local"
   ],
+  "_cross_provider_note": "cross_provider (true or false, default true) keeps the verifier and every reviewer on a provider other than the builder's; a project that breaks that does not load. With the profiles in config.json all on Claude, a project made from this template does not load until you set it to false (one provider: reviews and verification then run on the builder's provider, and bin/doctor warns) or move a role to another provider.",
+  "cross_provider": true,
   "_env_allow_note": "env_allow passes non-secret shell variables (e.g. SSH_AUTH_SOCK) to every role. Keys and tokens belong under the account's \"secrets\" in config.json, where the records secret scan knows them. Names starting with ANTHROPIC_, CLAUDE_, CODEX_ or OPENAI_ are refused: they select an account, so they go in the account's env or secrets.",
   "env_allow": [],
   "_profiles_note": "profiles are named account, model and effort sets in config.json \"profiles\". An entry is a profile name (\"reviewer-security\"), a full object (\"account\" and \"model\", as written), or an object with \"profile\" plus keys that override it ({\"profile\": \"builder\", \"effort\": \"low\"}). The account of a profile must still be listed in allowed_accounts.",

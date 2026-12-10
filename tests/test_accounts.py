@@ -535,7 +535,10 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
     def test_real_project_files_keep_the_verifier_off_the_builders_provider(
         self,
     ) -> None:
-        # #28: both registered projects load with the provider rule in force.
+        # #28: both registered projects load. #79: on the real Claude-only
+        # config they load only through cross_provider false, with the verifier
+        # still on another account than the builder.
+        shutil.copy(REAL_HUB / "config.json", self.cfg_path)
         for name in ("fabrikmsta", "rs-nightshift"):
             shutil.copy(
                 REAL_HUB / "projects" / f"{name}.json",
@@ -543,8 +546,16 @@ class TestProfilesThroughTheLoader(unittest.TestCase):
             )
             with self.subTest(project=name):
                 cfg = self._load(name)
-                self.assertEqual(cfg["roles"]["verifier"]["account"], "claude-a")
-                self.assertEqual(cfg["roles"]["build"]["account"], "codex-a")
+                self.assertIs(cfg["cross_provider"], False)
+                self.assertEqual(cfg["roles"]["verifier"]["account"], "claude-b")
+                self.assertEqual(cfg["roles"]["build"]["account"], "claude-a")
+                self._edit(
+                    self.fx.hub / "projects" / f"{name}.json",
+                    lambda p: p.pop("cross_provider"),
+                )
+                with self.assertRaises(FabrikmstaError) as cm:
+                    self._load(name)
+                self.assertIn("roles.verifier", str(cm.exception))
 
     def test_two_projects_follow_one_profile_edit(self) -> None:
         # AC-2 through the loader, neither project file edited.
@@ -724,12 +735,79 @@ class TestReviewerProvider(unittest.TestCase):
         self.assertIn("roles.build: must be a JSON object", str(cm.exception))
 
 
+class TestCrossProviderOptOut(unittest.TestCase):
+    """#79: cross_provider false turns G5 and G6 off for one project."""
+
+    def _gcfg(self) -> dict:
+        gcfg = _gcfg()
+        gcfg["accounts"]["claude-b"] = {"provider": "claude"}
+        return gcfg
+
+    def _pcfg(self, **extra) -> dict:
+        b = {"account": "claude-b"}
+        return {
+            "name": "client-x",
+            "allowed_accounts": ["claude-a", "claude-b"],
+            "roles": {"build": {"account": "claude-a"}, "verifier": dict(b)},
+            "reviewers": {"code": dict(b), "security": dict(b)},
+            **extra,
+        }
+
+    def test_claude_only_project_loads_with_cross_provider_false(self) -> None:
+        # AC-1
+        pcfg = self._pcfg(cross_provider=False)
+        self.assertIsNone(_accounts.validate_project(self._gcfg(), pcfg))
+
+    def test_claude_only_project_is_refused_when_the_field_is_absent_or_true(
+        self,
+    ) -> None:
+        # AC-1: the current G5 and G6 messages, unchanged.
+        for extra in ({}, {"cross_provider": True}):
+            with self.subTest(extra=extra):
+                with self.assertRaises(FabrikmstaError) as cm:
+                    _accounts.validate_project(self._gcfg(), self._pcfg(**extra))
+                msg = str(cm.exception)
+                for reviewer in ("code", "security"):
+                    self.assertIn(
+                        f"reviewers.{reviewer}: account 'claude-b' runs on provider "
+                        "'claude', the same as roles.build",
+                        msg,
+                    )
+                self.assertIn(
+                    "roles.verifier: account 'claude-b' and roles.build account "
+                    "'claude-a' are both on provider claude",
+                    msg,
+                )
+
+    def test_a_non_bool_value_is_refused_naming_the_field_and_values(self) -> None:
+        # AC-2: and the provider rules still apply, so "no" cannot turn them off.
+        for bad in ("no", 0, None, "false"):
+            with self.subTest(value=bad):
+                pcfg = self._pcfg(cross_provider=bad)
+                with self.assertRaises(FabrikmstaError) as cm:
+                    _accounts.validate_project(self._gcfg(), pcfg)
+                msg = str(cm.exception)
+                self.assertIn("cross_provider: must be true or false", msg)
+                self.assertIn("roles.verifier", msg)
+
+    def test_the_opt_out_keeps_every_other_check(self) -> None:
+        pcfg = self._pcfg(cross_provider=False)
+        pcfg["allowed_accounts"].remove("claude-b")
+        with self.assertRaises(FabrikmstaError) as cm:
+            _accounts.validate_project(self._gcfg(), pcfg)
+        self.assertIn(
+            "reviewers.code: account 'claude-b' is not in allowed_accounts",
+            str(cm.exception),
+        )
+
+
 class TestReviewerProviderThroughTheLoader(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = HubFixture()
         self.addCleanup(self.fx.cleanup)
 
     def test_both_real_projects_still_load_and_warn_about_nothing(self) -> None:
+        shutil.copy(REAL_HUB / "config.json", self.fx.hub / "config.json")
         for name in ("fabrikmsta", "rs-nightshift"):
             shutil.copy(
                 REAL_HUB / "projects" / f"{name}.json",
@@ -737,7 +815,7 @@ class TestReviewerProviderThroughTheLoader(unittest.TestCase):
             )
             cfg = load_project_config(self.fx.hub, name)
             gcfg = json.loads((self.fx.hub / "config.json").read_text())
-            self.assertEqual(cfg["roles"]["build"]["account"], "codex-a", name)
+            self.assertEqual(cfg["roles"]["build"]["account"], "claude-a", name)
             self.assertEqual(_accounts.reviewer_warnings(gcfg, cfg), [], name)
 
     def test_a_reviewer_named_by_a_codex_profile_is_refused(self) -> None:

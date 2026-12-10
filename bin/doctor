@@ -465,6 +465,14 @@ def run_doctor() -> int:
                 emit("fail", f"proj:{proj}", f"skill not found: {path}")
             for warning in reviewer_warnings(gcfg, pcfg):
                 emit("warn", f"proj:{proj}", warning)
+            if pcfg.get("cross_provider") is False:
+                emit(
+                    "warn",
+                    f"proj:{proj}",
+                    "cross_provider is false: reviews and verification may run on "
+                    "the builder's provider; set it to true once a second provider "
+                    "is available",
+                )
             for row in (*effort_rows(proj, pcfg), *record_rows(hub, proj, pcfg)):
                 emit(*row)
             if (
