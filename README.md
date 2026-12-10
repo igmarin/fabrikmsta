@@ -343,7 +343,7 @@ Each card's status line tells you whether work is happening:
 - **idle · run fabrikmsta run to continue** (grey): nothing is running and nothing failed, for example after you pressed Ctrl-C.
 - In **Waiting on me**: why the job is waiting (the missing criteria, the escalation reason, or the stop reason) and for how long.
 
-Under it, a line shows the stop reason, the last account and how many criteria pass. The engine line shows the engine of the current role; in Review, one chip per reviewer with its counts (`1 blocking, 2 notes`), `skipped`, `unreadable`, `…` while reviewing, or `–` when there is nothing yet. The board never shows the findings' text. Click a card to read the job's files. The roles panel above the board lists each role's account, engine, fallbacks and skills, and the project's `concurrency` with how many jobs are running.
+Under it, a line shows the stop reason, the last account and how many criteria pass; a field with no value is left out. The engine line shows the engine of the current role; in Review, one chip per reviewer with its counts (`1 blocking, 2 notes`), `skipped`, `unreadable`, `…` while reviewing, or `–` when there is nothing yet. The board never shows the findings' text. Click a card to read the job's files. The roles panel above the board lists each role's account, engine, fallbacks and skills, and the project's `concurrency` with how many jobs are running.
 
 The server binds to `127.0.0.1` and serves only the board, `/api/state`, and files under `state/`.
 

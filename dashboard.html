@@ -166,6 +166,13 @@
     // null or empty shows as "-" so a missing field never reads as a value.
     const dash = v => (v == null || v === '' ? '-' : esc(v));
 
+    // "label: value" pairs joined on one meta line; a field with no value is left out
+    // rather than shown as "label: -", and a line with nothing left is not drawn.
+    function metaFields(...pairs) {
+      const shown = pairs.filter(([, v]) => v != null && v !== '').map(([k, v]) => `${k}: ${esc(v)}`);
+      return shown.length ? `<div class="line meta">${shown.join(' · ')}</div>` : '';
+    }
+
     const parts = (...xs) => xs.filter(Boolean).join(' · ');
 
     function engineText(e) {
@@ -194,7 +201,7 @@
     }
 
     function metaLine(j) {
-      return `<div class="line meta">stop: ${dash(j.stop_reason)} · account: ${dash(j.account)} · criteria: ${dash(j.criteria_passing)}</div>`;
+      return metaFields(['stop', j.stop_reason], ['account', j.account], ['criteria', j.criteria_passing]);
     }
 
     function foot(j) {
@@ -211,8 +218,8 @@
         <div class="proj">${esc(w.project)} · ${esc(w.stage)}</div>
         <div class="line wait">${dash(w.stop_reason || w.waiting_reason)}</div>
         ${w.next_step ? `<div class="line next"><span class="muted">next:</span> <code>${esc(w.next_step)}</code></div>` : ''}
-        <div class="line meta">account: ${dash(w.account)} · criteria: ${dash(w.criteria_passing)}</div>
-        <div class="muted">waiting ${w.waiting_since ? timer(w.waiting_since) : '-'}</div>
+        ${metaFields(['account', w.account], ['criteria', w.criteria_passing])}
+        ${w.waiting_since ? `<div class="muted">waiting ${timer(w.waiting_since)}</div>` : ''}
         ${j ? foot(j) : ''}
       </div>`;
     }
