@@ -26,3 +26,4 @@ __pycache__/
 # macOS
 .DS_Store
 ._*
+projects/
