@@ -33,15 +33,26 @@
     .roles td.role { color: var(--muted); }
     .roles td.skills { white-space: normal; }
 
-    .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(150px, 1fr); gap: 10px;
+    /* Equal columns while they fit; when they don't, empty columns shrink to their
+       header and columns with cards keep the card width, so every stage stays on screen. */
+    .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(min-content, 1fr); gap: 10px;
              overflow-x: auto; padding-bottom: 8px; align-items: start; }
     .col { background: var(--col); border: 1px solid var(--chip); border-radius: 8px; padding: 8px; min-height: 120px; }
-    .col h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+    /* Top-aligned so the dot stays on the first line when a narrow header wraps. */
+    .col h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; display: flex; align-items: flex-start; gap: 6px; }
+    .col h2 .dot { margin-top: 4px; }
     .col h2 .count { margin-left: auto; color: var(--muted); font-weight: 400; }
     .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
     .empty { color: var(--muted); font-size: 12px; text-align: center; padding: 18px 0; }
 
-    .card { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--c);
+    /* Phone: one column of stages, top to bottom; an empty stage is just its header line. */
+    @media (max-width: 640px) {
+      .board { grid-auto-flow: row; grid-auto-columns: auto; }
+      .col:not(:has(.card)) { min-height: 0; }
+      .col:not(:has(.card)) h2 { margin-bottom: 0; }
+      .col:not(:has(.card)) .empty { display: none; }
+    }
+    .card { min-width: 140px; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--c);
             border-radius: 6px; padding: 8px 9px; margin-bottom: 8px; cursor: pointer; font-size: 12px; }
     .card:hover { border-color: var(--muted); border-left-color: var(--c); }
     /* The title is the card's keyboard control; the ring goes on the whole card. */
