@@ -14,18 +14,19 @@
       --stage-plan: #a371f7; --stage-build: #f0883e; --stage-gate: #d29922; --stage-verify: #58a6ff;
       --stage-review: #39c5cf; --stage-merging: #db61a2; --stage-ready: var(--run); --stage-done: var(--muted);
       /* Type roles: label for metadata, body for what a card says, title for what a card is. */
-      --fs-label: 12px; --fs-body: 13px; --fs-title: 14px;
+      /* rem, so a larger browser default font size scales the board: 12/13/14px at 16px. */
+      --fs-label: .75rem; --fs-body: .8125rem; --fs-title: .875rem;
       --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     * { box-sizing: border-box; }
     body { margin: 0; padding: 20px 24px; background: var(--bg); color: var(--text);
-           font: 14px/1.4 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+           font: .875rem/1.4 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
            font-variant-numeric: tabular-nums; /* ticking timers and costs keep their width */ }
     ::selection { background: color-mix(in srgb, var(--stage-verify) 33%, transparent); }
     :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
     .board, pre { scrollbar-color: var(--border) transparent; }
     header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
-    h1 { margin: 0; font-size: 18px; letter-spacing: .3px; }
+    h1 { margin: 0; font-size: 1.125rem; letter-spacing: .017em; }
     .muted { color: var(--muted); font-size: var(--fs-label); }
     select, button { background: var(--card); color: var(--text); border: 1px solid var(--border);
                      padding: 5px 10px; border-radius: 6px; font-size: var(--fs-body); cursor: pointer; }
@@ -81,7 +82,7 @@
                    font-size: var(--fs-title); line-height: 1.35; font-weight: 600; margin-bottom: 4px; overflow-wrap: anywhere; }
     .card .proj { color: var(--muted); font-size: var(--fs-label); }
     /* The one sub-12px role: a caps label, so tracking and case carry it. */
-    .tag { font-size: 11px; text-transform: uppercase; color: var(--c); letter-spacing: .4px; }
+    .tag { font-size: .6875rem; text-transform: uppercase; color: var(--c); letter-spacing: .036em; }
     .line { margin-top: 4px; }
     .state { display: flex; align-items: center; gap: 6px; }
     .running { color: var(--run); }
