@@ -77,7 +77,9 @@ If an issue and the design disagree, stop and report it. Do not pick one.
 ## Definition of done
 
 - Every acceptance criterion in the issue has executed proof in the PR.
-- The full test suite passes (all tests, about 30 seconds).
+- The full test suite passes (all tests). Expect about 10 minutes:
+  `tests/test_fabrikmsta_loop.py` alone takes about 7. A run that is
+  slow is not a hang; give it at least 15 minutes before calling it stuck.
 - `ruff check .` and `ruff format --check .` both exit 0.
 - New modules have a test for each public function.
 - Docs: update `README.md` or `docs/plan.md` only when the issue lists them in
