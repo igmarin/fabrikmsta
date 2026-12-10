@@ -54,6 +54,17 @@
       .col:not(:has(.card)) { min-height: 0; }
       .col:not(:has(.card)) h2 { margin-bottom: 0; }
       .col:not(:has(.card)) .empty { display: none; }
+      /* Four nowrap cells cannot fit 390px; each role becomes a short block: name, then engine, fallback, skills. */
+      .roles tr, .roles td { display: block; white-space: normal; overflow-wrap: anywhere; }
+      .roles td { padding: 0; }
+      .roles tr + tr { margin-top: 8px; }
+      .roles td:empty { display: none; }
+    }
+    /* Touch: the summary line is the whole tap target, so give it finger height. */
+    @media (pointer: coarse) {
+      details.roles { padding-block: 0; }
+      details.roles summary { padding-block: 12px; }
+      details.roles[open] { padding-bottom: 8px; }
     }
     .card { min-width: 140px; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--c);
             border-radius: 6px; padding: 8px 9px; margin-bottom: 8px; cursor: pointer;
