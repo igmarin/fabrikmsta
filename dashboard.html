@@ -401,8 +401,11 @@
     }, true);
     document.getElementById('modalClose').addEventListener('click', () => document.getElementById('modal').close());
     document.getElementById('projectFilter').addEventListener('change', render);
-    setInterval(() => document.querySelectorAll('.since').forEach(el => { el.textContent = since(el.dataset.since); }), 1000);
-    setInterval(loadState, 3000);
+    // A hidden tab neither polls nor ticks: each poll makes the server read every job's
+    // files. Coming back refreshes at once instead of showing up to 3s of stale state.
+    setInterval(() => { if (!document.hidden) document.querySelectorAll('.since').forEach(el => { el.textContent = since(el.dataset.since); }); }, 1000);
+    setInterval(() => { if (!document.hidden) loadState(); }, 3000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) loadState(); });
     loadState();
   </script>
 </body>
