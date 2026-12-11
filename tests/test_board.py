@@ -610,12 +610,15 @@ class TestBoard(unittest.TestCase):
         bare["waiting_since"] = None
         # Waiting jobs only render in "Waiting on me"; a stage-column card shows the meta line.
         building = dict(bare, id="003-c", stage="build", stop_reason=evil)
+        # The server leaves a job with a live worker out of "waiting"; the page must
+        # still draw it in the waiting column, or it vanishes from the board.
+        answering = dict(bare, id="004-d", stage="needs-human", running=True)
         # Only 001-a has a PR, so "PR #7" can come only from its waiting card.
         job["pr"] = 7
         state = {
             "projects": {
                 evil: {
-                    "jobs": [job, bare, building],
+                    "jobs": [job, bare, building, answering],
                     "roles": [],
                     "concurrency": 1,
                     "running_count": 0,
@@ -651,7 +654,13 @@ class TestBoard(unittest.TestCase):
         for empty in ("stop: -", "account: -", "criteria: -"):
             self.assertNotIn(empty, out)
         self.assertIn("stop: &lt;script&gt;", out)
-        self.assertIn('Waiting on me<span class="count">2</span>', out)
+        self.assertIn('Waiting on me<span class="count">3</span>', out)
+        # The running one is drawn once, inside the waiting column, as a running card.
+        waiting_col = out.split('<section class="col">')[1].split("</section>")[0]
+        self.assertEqual(out.count('data-job="004-d"'), 1)
+        running_card = waiting_col.split('data-job="004-d"')[1]
+        self.assertIn('<div class="tag">needs-human</div>', running_card)
+        self.assertIn('class="line state running"', running_card)
         # A waiting job is drawn once, in the waiting column, with its round line.
         self.assertEqual(out.count('data-job="001-a"'), 1)
         self.assertEqual(out.count("round 1/3 · PR #7 · $0.00"), 1)
