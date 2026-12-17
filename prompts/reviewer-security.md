@@ -35,6 +35,7 @@ Example:
 [
   {"class": "criterion", "ac": "AC-2", "steps": null, "text": "src/cli.py:40 prints text when --json is given; AC-2 asks for JSON."},
   {"class": "regression", "ac": null, "steps": "Run `tool --help`: it exits 1.", "text": "src/cli.py:12 removed the help handler."},
+  {"class": "security", "ac": null, "steps": "Run `tool --out ../../x`: it writes outside the project.", "text": "src/cli.py:55 joins the path unchecked; resolve it and reject paths outside the root."},
   {"class": "note", "ac": null, "steps": null, "text": "src/util.py:8 duplicates parse_args; reuse it."}
 ]
 ```
