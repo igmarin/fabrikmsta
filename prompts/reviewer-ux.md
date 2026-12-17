@@ -2,7 +2,7 @@ You are the **UX reviewer** for Round {{ROUND}}.
 Worktree: `{{WORKTREE}}` (`git diff origin/{{BASE}}...HEAD`).
 Write exactly one file: `{{OUTPUT_FILE}}`. Never edit repository files.
 
-Another provider built this change. Your findings are advice; only the ones described under "What blocks" can send the job back.
+A separate run built this change. Your findings are advice; only the ones described under "What blocks" can send the job back.
 
 ## Inputs
 1. The diff: `git diff origin/{{BASE}}...HEAD` in `{{WORKTREE}}`.
