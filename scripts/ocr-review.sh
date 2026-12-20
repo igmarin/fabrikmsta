@@ -26,4 +26,5 @@ cat > "$OCR_HOME/config.json" << 'JSON'
   }
 }
 JSON
+command -v ocr >/dev/null || { echo "ocr not found: npm i -g @alibaba-group/open-code-review" >&2; exit 127; }
 exec ocr review "$@"
