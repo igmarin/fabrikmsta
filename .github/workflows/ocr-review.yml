@@ -1,128 +1,47 @@
-# OpenCodeReview (ocr) pull request review.
-#
-# Based on the upstream demo:
-#   https://github.com/alibaba/open-code-review/blob/v1.14.8/examples/github_actions/ocr-review.yml
-# Runs on PR opened/synchronize/reopened, and on a PR comment from the owner or
-# a collaborator that starts with '/open-code-review' or '@open-code-review'.
-#
-# Model: nvidia/nemotron-3.5-lightning-free through the owner's Cline account,
-# medium reasoning effort, medium review effort (2 rounds). The only secret used
-# is CLINE_API_KEY.
-# Both triggers run the copy of this file on the default branch.
+name: ocr PR Review
 
-name: OpenCodeReview PR Review
-
-# Conditional concurrency group.
-#
-# GitHub Actions evaluates concurrency BEFORE job-level if-conditions. With a
-# flat group (ocr-<pr_number>), every comment on the PR — even an unrelated
-# conversation reply that will be skipped — enters the same group and, because
-# cancel-in-progress is true, cancels any in-progress review. The result: a
-# single normal comment kills a running review, and you see "two runs, one
-# cancelled" in the Actions tab.
-#
-# Fix: matching events (PR events + /open-code-review comments) share a per-PR
-# group so a new review cancels any stale one for the same PR. Non-matching
-# comments land in a unique noop-<run_id> group that can never collide with a
-# real review, so they are skipped instantly without disrupting anything.
-concurrency:
-  group: >-
-    ${{
-      (
-        github.event_name == 'pull_request_target'
-        || (
-          github.event_name == 'issue_comment'
-          && github.event.issue.pull_request
-          && github.event.comment.user.type != 'Bot'
-          && (
-            github.event.comment.author_association == 'MEMBER'
-            || github.event.comment.author_association == 'OWNER'
-            || github.event.comment.author_association == 'COLLABORATOR'
-          )
-          && (
-            startsWith(github.event.comment.body, '/open-code-review')
-            || startsWith(github.event.comment.body, '@open-code-review')
-          )
-        )
-      )
-      && format('ocr-{0}', github.event.pull_request.number || github.event.issue.number)
-      || format('noop-{0}', github.run_id)
-    }}
-  cancel-in-progress: true
-
+# Reviews every push to a non-draft PR. A new push cancels the review in progress.
 on:
-  # Use pull_request_target instead of pull_request so that secrets are
-  # available even for PRs from forks. This is safe because the reusable
-  # action only reads the diff and does not execute any code from the PR.
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-  issue_comment:
-    types: [created]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
+  # The summary is an issue comment on the PR; the findings are review comments.
+  issues: write
   pull-requests: write
 
-jobs:
-  code-review:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    # Run on PR events, or on human-authored comments starting with trigger
-    # keywords. Bot comments are excluded as a safety net: GITHUB_TOKEN already
-    # suppresses events from bot-posted comments, but a PAT/App token would not.
-    # issue_comment triggers are further gated on author_association so only
-    # MEMBER/OWNER/COLLABORATOR users can spend LLM quota via re-review.
-    if: |
-      github.event_name == 'pull_request_target'
-      || (
-        github.event_name == 'issue_comment'
-        && github.event.issue.pull_request
-        && github.event.comment.user.type != 'Bot'
-        && (
-          github.event.comment.author_association == 'MEMBER'
-          || github.event.comment.author_association == 'OWNER'
-          || github.event.comment.author_association == 'COLLABORATOR'
-        )
-        && (
-          startsWith(github.event.comment.body, '/open-code-review')
-          || startsWith(github.event.comment.body, '@open-code-review')
-        )
-      )
-    steps:
-      - name: Get PR context
-        id: pr-context
-        if: github.event_name == 'issue_comment'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            // For issue_comment events, resolve PR base/head so the action
-            // can review the right diff (issue_comment has no top-level
-            // pull_request payload fields).
-            const prNumber = context.issue.number;
-            const { data: pullRequest } = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber
-            });
-            core.setOutput('base_ref', pullRequest.base.ref);
-            core.setOutput('head_sha', pullRequest.head.sha);
+concurrency:
+  group: ocr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
-      - name: Run OpenCodeReview
-        # Pinned to the v1.14.8 release commit; keep ocr_version in step.
-        uses: alibaba/open-code-review@8cabd5732ba1090ea3aebf10251be1629333c660 # v1.14.8
+jobs:
+  review:
+    # Fork and Dependabot PRs are skipped: GitHub gives them no Actions secrets.
+    # Never switch to pull_request_target: any fork could then spend the API key.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Stops the pinned CLI from updating itself mid-job (alibaba/open-code-review#703).
+      OCR_NO_UPDATE: '1'
+    steps:
+      # The action does its own full-depth checkout of the PR.
+      - name: Run ocr review
+        uses: alibaba/open-code-review@0ec4f613d66e1d291b7d424f154235bebafc58bb # v1.14.16
         with:
-          ocr_version: '1.14.8'
-          llm_url: https://api.cline.bot/api/v1
-          llm_auth_token: ${{ secrets.CLINE_API_KEY }}
-          # No cline-pass/ prefix for this one: with it Cline answers "model not found".
-          llm_model: nvidia/nemotron-3.5-lightning-free
-          llm_use_anthropic: 'false'
-          llm_protocol: openai
-          # stream must be true: without it Cline wraps the reply in a way ocr
-          # reads as empty, and the review loops without producing anything.
-          llm_extra_body: '{"reasoning_effort": "medium", "stream": true}'
+          ocr_version: '1.14.16'
+          llm_url: https://api.anthropic.com
+          llm_auth_token: ${{ secrets.OCR_CLAUDE_SVC_TOKEN }}
+          llm_model: claude-sonnet-5-5
+          llm_use_anthropic: 'true'
+          llm_protocol: anthropic
+          # The model's own effort; `effort` below is ocr's review rounds.
+          llm_extra_body: '{"output_config": {"effort": "medium"}}'
           effort: medium
-          # For issue_comment triggers, pass the resolved refs; for
-          # pull_request_target the action resolves them from the event.
-          base_ref: ${{ steps.pr-context.outputs.base_ref }}
-          head_sha: ${{ steps.pr-context.outputs.head_sha }}
+          # Do not repeat inline comments already posted on the same lines.
+          incremental: 'true'
+          max_tokens_budget: '500000'
