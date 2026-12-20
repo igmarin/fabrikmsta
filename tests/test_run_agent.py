@@ -431,6 +431,37 @@ class TestRunAgent(unittest.TestCase):
         self.assertIsNone(self.mod._reported_model("claude", '{"result": "ok"}'))
         self.assertIsNone(self.mod._reported_model("codex", "not json"))
 
+    def test_timeout_and_cache_writes_are_recorded(self) -> None:
+        claude_bin = self.fx.fake_bin / "claude"
+        prompt_file = self.job_dir / "prompt.md"
+        prompt_file.write_text("Test prompt")
+        log = self.job_dir / "logs" / "plan-r0.json"
+        args = [
+            "run-agent",
+            *("--project", "demo", "--job", self.job_id, "--stage", "plan"),
+            *("--account", "claude-a", "--model", "opus", "--mode", "read-only"),
+            *("--prompt-file", str(prompt_file)),
+            *("--output-file", str(self.job_dir / "plan.md")),
+            *("--worktree", str(self.fx.repo)),
+        ]
+
+        claude_bin.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
+        os.chmod(claude_bin, 0o755)
+        res = self.fx.run_bin(*args, "--timeout", "1")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        tel = json.loads(log.read_text())
+        self.assertEqual(tel["error_class"], "timeout")
+        self.assertEqual(tel["error"], "timed out after 1s")
+        self.assertEqual(tel["exit_code"], 1)
+
+        claude_bin.write_text(
+            '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"result": "ok", "usage": {"cache_creation_input_tokens": 7}}))\n'
+        )
+        res = self.fx.run_bin(*args)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(log.read_text())["tokens"]["cache_write"], 7)
+
     def test_run_agent_executes_fake_providers_and_writes_telemetry(self) -> None:
         # Install fake claude and codex executables
         claude_bin = self.fx.fake_bin / "claude"
