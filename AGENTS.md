@@ -19,7 +19,7 @@ If an issue and the design disagree, stop and report it. Do not pick one.
 
 | Path | Holds |
 | :--- | :--- |
-| `bin/` | `fabrikmsta` (CLI and driver), `job` (state machine), `run-agent` (provider calls), `gate`, `route`, `doctor`, and helpers `_common.py`, `_skills.py`, `_board.py` |
+| `bin/` | `fabrikmsta` (CLI and driver), `job` (state machine), `run-agent` (provider calls), `gate`, `verify`, `doctor`, and helpers `_common.py`, `_skills.py`, `_board.py`, `_accounts.py`, `_criteria.py`, `_record.py` |
 | `prompts/` | Role prompt templates |
 | `projects/` | `_template.json`, then `<name>.json` and `<name>.checks.sh` per registered repo |
 | `tests/` | `unittest` suite. `helpers.py` has `HubFixture` and a fake `gh`; the fake `claude` and `codex` live in `test_fabrikmsta_loop.py` and `test_run_agent.py` |
@@ -56,7 +56,7 @@ If an issue and the design disagree, stop and report it. Do not pick one.
 2. Write the failing test first when the issue adds behaviour.
 3. Make the change. Keep it the smallest one that meets every acceptance
    criterion.
-4. Run all three, and paste the real output in the PR:
+4. Run all of these, and paste the real output in the PR:
    ```bash
    python3 -m unittest discover -s tests -v
    for f in bin/*; do [ -f "$f" ] && python3 -m py_compile "$f"; done
@@ -101,6 +101,7 @@ Try these before a plain text search:
 The default reviewer is ocr (Open Code Review) with Claude, medium effort:
 Opus 5.5 locally (`scripts/ocr-review.sh`) and Sonnet 5.5 in the GitHub
 workflow. Reviewer agents follow `~/.agents/skills/open-code-review/SKILL.md`.
+
 
 - If a run fails, retry once, then report plainly that there is no machine
   review. Do not loop.
