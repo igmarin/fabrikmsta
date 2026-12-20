@@ -98,25 +98,20 @@ Try these before a plain text search:
 
 ## Code review with ocr
 
-Every PR is reviewed by a provider other than the one that built it. The
-default reviewer is ocr (Open Code Review) through Cline,
-`cline-pass/glm-5.3-flash`, medium effort, both locally and in the GitHub
+The default reviewer is ocr (Open Code Review) with Claude, medium effort:
+Opus 5.5 locally (`scripts/ocr-review.sh`) and Sonnet 5.5 in the GitHub
 workflow. Reviewer agents follow `~/.agents/skills/open-code-review/SKILL.md`.
 
-Cline often fails large reviews with stream errors or rate limits. So:
-
-- Review one commit at a time (`--commit`); it completes more often than a
-  whole branch.
 - If a run fails, retry once, then report plainly that there is no machine
   review. Do not loop.
-- The GitHub `code-review` check is advisory: red with "Not reviewed" means
-  the provider failed, not that the code did.
+- The GitHub `review` check is advisory: red means the review did not
+  complete, not that the code failed. Findings do not turn it red.
 
 ```bash
 # The key only exists in interactive shells on this Mac, so wrap the call.
-zsh -ic 'ocr review --audience agent --from main --to <branch> --format json --output <file>'
-zsh -ic 'ocr review --audience agent --commit <sha> --format json --output <file>'
-ocr review --preview --from main --to <branch>   # dry run, no model call
+zsh -ic 'scripts/ocr-review.sh --audience agent --from main --to <branch> --format json --output <file>'
+zsh -ic 'scripts/ocr-review.sh --audience agent --commit <sha> --format json --output <file>'
+zsh -ic 'scripts/ocr-review.sh --preview --from main --to <branch>'   # dry run, no model call
 ```
 
 - Run from the repo root. Read the whole output file; do not pipe it through
@@ -128,9 +123,9 @@ ocr review --preview --from main --to <branch>   # dry run, no model call
 - ocr skips Markdown and, by default, `tests/`. A docs-only or tests-only diff
   returns nothing, so those need a reviewer agent reading the diff.
 - Never print the key, and never write it into a file.
-- Model settings: `~/.opencodereview/config.json` (per user). On GitHub:
-  `.github/workflows/ocr-review.yml`; comment `/open-code-review` on a PR to
-  run it again.
+- Model settings: `scripts/ocr-review.sh` locally (it needs
+  `OCR_CLAUDE_SVC_TOKEN`) and `.github/workflows/ocr-review.yml` on GitHub,
+  which reviews every push to a non-draft PR.
 
 ## Code style
 
