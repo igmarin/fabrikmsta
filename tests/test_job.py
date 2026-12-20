@@ -897,6 +897,25 @@ class TestReviewAdvice(unittest.TestCase):
                 self._commit_paths(wt, *names)
                 self.assertEqual(self._security(job_id), {"status": "pending"})
 
+    def _when_status(self, globs, name: str) -> str:
+        self._when(globs)
+        job_id, _ = self._job_in_review()
+        wt = Path(self._job(job_id)["worktree"])
+        subprocess.run(
+            ["git", "-C", str(wt), "reset", "-q", "--hard", "origin/main"], check=True
+        )
+        self._commit_paths(wt, name)
+        return self._security(job_id)["status"]
+
+    def test_when_paths_leading_globstar_matches_a_top_level_file(self) -> None:
+        self.assertEqual(self._when_status(["**/*.md"], "README.md"), "pending")
+
+    def test_when_paths_leading_globstar_matches_a_nested_file(self) -> None:
+        self.assertEqual(self._when_status(["**/*.md"], "docs/a.md"), "pending")
+
+    def test_when_paths_other_globs_keep_skipping_top_level_files(self) -> None:
+        self.assertEqual(self._when_status(["bin/*"], "README.md"), "skipped")
+
     def test_an_empty_diff_skips_and_a_git_error_runs_the_reviewer(self) -> None:
         self._when(["docs/**"])
         job_id, _ = self._job_in_review()

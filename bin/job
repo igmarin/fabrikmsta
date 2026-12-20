@@ -493,7 +493,14 @@ class JobContext:
         if res.returncode:
             return rec
         changed = [p for p in res.stdout.split("\0") if p]
-        if any(fnmatch.fnmatchcase(p, g) for p in changed for g in globs):
+        # fnmatch's `**/` needs a directory, so a leading `**/` also tries the rest
+        # alone: `**/*.md` then matches README.md as well as docs/a.md.
+        if any(
+            fnmatch.fnmatchcase(p, g)
+            or (g.startswith("**/") and fnmatch.fnmatchcase(p, g[3:]))
+            for p in changed
+            for g in globs
+        ):
             return rec
         return {"status": "skipped", "reason": "no changed file matches when_paths"}
 
