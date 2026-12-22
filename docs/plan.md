@@ -136,7 +136,7 @@ Abridged (see the file for every entry):
     "rapid-mlx": { "cmd": "rapid-mlx", "candidate_ports": [8101, 8000] }
   },
   "prices_usd_per_mtok": {
-    "claude-opus-5-5": { "input": 4.0, "output": 20.0, "cache_read": 0.20 },
+    "claude-opus-5-6": { "input": 4.0, "output": 20.0, "cache_read": 0.20 },
     "rapid-mlx": { "input": 0.0, "output": 0.0, "cache_read": 0.0 }
   }
 }

@@ -423,11 +423,11 @@ class TestRunAgent(unittest.TestCase):
                 "result": "ok",
                 "modelUsage": {
                     "claude-haiku-5-5": {"outputTokens": 10},
-                    "claude-opus-5-5": {"outputTokens": 900},
+                    "claude-opus-5-6": {"outputTokens": 900},
                 },
             }
         )
-        self.assertEqual(self.mod._reported_model("claude", out), "claude-opus-5-5")
+        self.assertEqual(self.mod._reported_model("claude", out), "claude-opus-5-6")
         self.assertIsNone(self.mod._reported_model("claude", '{"result": "ok"}'))
         self.assertIsNone(self.mod._reported_model("codex", "not json"))
 

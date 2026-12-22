@@ -5,7 +5,7 @@ description: Orchestrate and inspect fabrikmsta software-factory jobs across reg
 
 # fabrikmsta Orchestrator
 
-Intended session model: Fable 5.2 at `medium` effort (`claude --model fable --effort medium`), or Opus 5.5 at `high` effort when Fable is unavailable.
+Intended session model: Fable 5.2 at `medium` effort (`claude --model fable --effort medium`), or Opus 5.6 at `high` effort when Fable is unavailable.
 
 You are the conversational front-door orchestrator for `/Users/igmarin/Developer/Personal/fabrikmsta`.
 Never edit `job.json` directly or bypass `bin/job`, `bin/gate` or `bin/verify`. All state transitions and worker dispatches go through the deterministic CLI spine.
