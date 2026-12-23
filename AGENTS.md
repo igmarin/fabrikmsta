@@ -99,7 +99,7 @@ Try these before a plain text search:
 ## Code review with ocr
 
 The default reviewer is ocr (Open Code Review) with Claude, medium effort:
-Opus 5.5 locally (`scripts/ocr-review.sh`) and Sonnet 5.5 in the GitHub
+Opus 5.6 locally (`scripts/ocr-review.sh`) and Sonnet 5.6 in the GitHub
 workflow. Reviewer agents follow `~/.agents/skills/open-code-review/SKILL.md`.
 
 
