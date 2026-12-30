@@ -107,6 +107,36 @@ def checks_dir_changes(
     return hits
 
 
+def outside_folder_changes(
+    worktree: Path, base_branch: str, checks_dir: str, own_dir: str
+) -> list[str]:
+    """Return every path under checks_dir, outside own_dir, that the branch changed.
+
+    Against the merge base, not checks_commit: a sync with a base that gained
+    another job's folder is not the branch's change. Additions count too, so
+    nobody can plant a script in a folder a later job will use.
+    """
+    diff = run_cmd(
+        [
+            "git",
+            "--no-replace-objects",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            f"origin/{base_branch}...HEAD",
+            "--",
+            checks_dir,
+        ],
+        cwd=worktree,
+    ).stdout
+    hits: list[str] = []
+    for line in diff.splitlines():
+        status, _, path = line.partition("\t")
+        if path and not path.startswith(own_dir + "/"):
+            hits.append(f"{status[0]} {path}")
+    return hits
+
+
 def security_script(hub: Path, name: str) -> Path:
     """Resolve security_checks inside the hub's projects/ directory."""
     projects = (hub / "projects").resolve()
@@ -180,13 +210,9 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
     # the checks do not exist yet and there is nothing to protect.
     if job.get("checks_commit"):
         checks_dir = (pcfg.get("checks_dir") or ".fabrikmsta/checks").strip("/")
-        # Earlier jobs' checks are on the base branch: no editing or deleting them.
-        # This job's own are compared with checks_commit, so that a sync with a
-        # base that gained another job's folder does not read as tampering.
-        hits = protected_changes(wt, pcfg["base_branch"], [f"{checks_dir}/*"])
-        hits += checks_dir_changes(
-            wt, job["checks_commit"], job_checks_dir(pcfg, job_id)
-        )
+        own_dir = job_checks_dir(pcfg, job_id)
+        hits = checks_dir_changes(wt, job["checks_commit"], own_dir)
+        hits += outside_folder_changes(wt, pcfg["base_branch"], checks_dir, own_dir)
         for hit in hits:
             if hit not in protected:
                 protected.append(hit)

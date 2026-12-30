@@ -264,6 +264,17 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         self._commit("builder: loosen an earlier job's check")
         self._assert_tampered(f"M {rel}")
 
+    def test_adding_a_file_outside_the_jobs_folder_fails_the_gate(self) -> None:
+        self._verifier_commit()
+        other = self.wt / ".fabrikmsta" / "checks" / "999-later"
+        other.mkdir(parents=True)
+        (other / "AC-1.sh").write_text("exit 0\n")
+        (other.parent / "lib.sh").write_text("exit 0\n")
+        self._commit("builder: plant checks")
+        self._assert_tampered(
+            "A .fabrikmsta/checks/999-later/AC-1.sh", "A .fabrikmsta/checks/lib.sh"
+        )
+
     def test_unknown_checks_commit_is_a_gate_error(self) -> None:
         self._set_job(checks_commit="0" * 40)
         res = self.fx.run_bin("gate", "--project", "demo", self.job_id)
