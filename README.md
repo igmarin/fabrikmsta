@@ -473,6 +473,7 @@ To change a role's prompt for one project only, copy it from `prompts/` to `proj
 | A job is `paused` | `fabrikmsta status` shows why and the command to run. `approval: <stage>`: `fabrikmsta approve <project>/<job>`. Otherwise read `handoff-<n>.md` and, for a failed model run, `logs/<stage>-r<round>.stderr.log` in `state/<name>/jobs/<job-id>/`; fix the cause (quota, auth, a killed worker), then `fabrikmsta resume <project>/<job>`, with `--account` to move it to another account |
 | A project does not load | The error names the key. Common causes: a role or reviewer on the builder's provider, an account missing from `allowed_accounts`, or `"end": "merge"` without `"review_mode": "blocking"` |
 | `rapid-mlx` model or port errors | Run `fabrikmsta doctor`. The model names it lists must match `projects/<name>.json` exactly |
+| After updating the runner, `gate` fails a job on `A <checks_dir>/<ID>.sh` | The job recorded its checks before each job got its own folder, and they are not carried over. Merge or reject such jobs before updating. One already stuck ends in `needs-human`: `fabrikmsta reject` it, and to start the issue again remove `state/<name>/jobs/<job-id>/`, its worktree and its branch |
 
 ---
 
