@@ -275,6 +275,13 @@ class TestGateChecksAndSecurity(unittest.TestCase):
             "A .fabrikmsta/checks/999-later/AC-1.sh", "A .fabrikmsta/checks/lib.sh"
         )
 
+    def test_a_non_ascii_helper_in_the_jobs_folder_passes(self) -> None:
+        self.checks.mkdir(parents=True)
+        (self.checks / "donnée.txt").write_text("x\n")
+        self._set_job(checks_commit=self._commit("verifier: helper"))
+        code, md = self._gate()
+        self.assertEqual(code, 0, md)
+
     def test_unknown_checks_commit_is_a_gate_error(self) -> None:
         self._set_job(checks_commit="0" * 40)
         res = self.fx.run_bin("gate", "--project", "demo", self.job_id)

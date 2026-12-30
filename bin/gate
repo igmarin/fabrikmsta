@@ -123,18 +123,19 @@ def outside_folder_changes(
             "diff",
             "--name-status",
             "--no-renames",
+            "-z",  # or git quotes a non-ASCII path and the prefix test misses it
             f"origin/{base_branch}...HEAD",
             "--",
             checks_dir,
         ],
         cwd=worktree,
     ).stdout
-    hits: list[str] = []
-    for line in diff.splitlines():
-        status, _, path = line.partition("\t")
-        if path and not path.startswith(own_dir + "/"):
-            hits.append(f"{status[0]} {path}")
-    return hits
+    fields = diff.split("\0")  # status, path, status, path, ..., ""
+    return [
+        f"{status} {path}"
+        for status, path in zip(fields[::2], fields[1::2], strict=False)
+        if not path.startswith(own_dir + "/")
+    ]
 
 
 def security_script(hub: Path, name: str) -> Path:
