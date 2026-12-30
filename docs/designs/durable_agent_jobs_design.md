@@ -238,7 +238,7 @@ Where a job stops comes only from the project's file and the job's labels.
         |   fail -> next round (build) or no-progress stop
         v
  [verify]  round 1: verifier account writes one check per criterion
-           into checks_dir, nothing else. Every round: runner
+           into checks_dir/<job-id>/, nothing else. Every round: runner
            replays all checks, writes evidence.json (no model)
         |   a criterion fails -> next round (build) or no-progress stop
         v
@@ -339,13 +339,17 @@ handoff is written by the runner from git, not by the agent.
     rewrites it.
 *   The verify step runs once per job with a new `verifier` role, whose
     account must be on a provider other than the builder's. It writes one
-    script per criterion into the project's `checks_dir` (default
-    `.fabrikmsta/checks/`) on the job branch, for example `AC-2.sh`, each
-    exiting 0 on pass and printing what it observed. After the verifier, the
-    runner rejects the step if any file outside `checks_dir` changed. The
-    builder's rounds get `checks_dir` added to `protected_paths`, so the
-    builder cannot change a check to make it pass. If the builder believes a
-    check is wrong, it reports `blocked`.
+    script per criterion on the job branch, as
+    `<checks_dir>/<job-id>/<ID>.sh` (`checks_dir` defaults to
+    `.fabrikmsta/checks`), for example `AC-2.sh`, each exiting 0 on pass and
+    printing what it observed. One folder per job keeps a script merged by an
+    earlier job from counting, and two open pull requests from writing the
+    same paths. After the verifier, the runner rejects the step if any file
+    outside that folder changed, or if a criterion has no script written in
+    this run. From then on the gate fails any difference in the job's folder
+    from `checks_commit`, and any change the branch makes elsewhere in
+    `checks_dir`, so the builder cannot change a check to make it pass. If
+    the builder believes a check is wrong, it reports `blocked`.
 *   The runner, with no model, runs every check after every gate pass and
     writes `round-<n>/evidence.json`: one row per criterion with the command,
     expected result, observed output (last 40 lines), exit status and
@@ -786,7 +790,8 @@ ends at `pr-ready`.
 
 *   **Type / Scope**: Python script, no model.
 *   **Proposed Changes**: `verify --project P JOB`: runs every
-    `checks_dir/AC-*.sh` in the worktree with a timeout, writes
+    criterion's `<checks_dir>/<job-id>/<ID>.sh`, as committed in
+    `checks_commit`, with a timeout, writes
     `round-<n>/evidence.json`, updates the evidence table in the PR body,
     and exits 0 if every criterion passes, 1 if any fails. Applies the
     no-progress rule against earlier rounds' evidence and exits 2 when it
@@ -799,7 +804,9 @@ ends at `pr-ready`.
     -> end`. `create` calls `parse_ticket` and writes `criteria.json`, or
     moves to `needs-info` with a comment naming the missing section. After
     the verifier writes checks, reject the step if any path outside
-    `checks_dir` changed. Open the draft PR in the `build -> gate`
+    `<checks_dir>/<job-id>/` changed or a criterion has no
+    `<checks_dir>/<job-id>/<ID>.sh` written in this run. Open the draft PR
+    in the `build -> gate`
     transition. Remove the intake, spec, approve and routing transitions and
     the `intake`, `risk`, `surfaces` fields.
 
@@ -815,8 +822,11 @@ ends at `pr-ready`.
 #### 25. `bin/gate` (Modify)
 
 *   **Type / Scope**: Python script.
-*   **Proposed Changes**: Add `checks_dir` to the protected paths for build
-    rounds after round 1. Run the project's `security_checks` script, when
+*   **Proposed Changes**: Once `checks_commit` is set, fail any difference
+    from it in `<checks_dir>/<job-id>/`, and anything the branch adds, edits
+    or deletes elsewhere in `checks_dir` (compared with the merge base, so a
+    sync with a base that gained another job's folder passes). Run the
+    project's `security_checks` script, when
     set, after the checks script; write its result to `checks.md` as a
     separate `SECURITY:` line; a failure fails the gate.
 
@@ -825,8 +835,8 @@ ends at `pr-ready`.
 *   **Type / Scope**: Prompt templates.
 *   **Proposed Changes**: Planner: read `criteria.json`, `AGENTS.md` and the
     project's reference files, write a plan per criterion; no code.
-    Verifier: write one script per criterion into `checks_dir` that exits 0
-    on pass and prints what it observed; touch nothing else; use the test or
+    Verifier: write one `<checks_dir>/<job-id>/<ID>.sh` per criterion that
+    exits 0 on pass and prints what it observed; touch nothing else; use the test or
     UI tools the project already has.
 
 #### 27. `prompts/builder.md` (Modify)
