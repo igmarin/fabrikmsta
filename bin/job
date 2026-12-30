@@ -34,6 +34,7 @@ from _common import (
     end_in_force,
     first_line,
     hub_root,
+    job_checks_dir,
     jobs_dir,
     load_global_config,
     load_project_config,
@@ -804,8 +805,9 @@ class JobContext:
         """Commit the verifier's checks on the job branch, push, record checks_commit.
 
         Refuses, and commits nothing, if the verifier committed, changed or hid a
-        path outside checks_dir, if the build had already put files in
-        checks_dir, or if a criterion has no `<checks_dir>/<ID>.sh`.
+        path outside this job's folder under checks_dir, if the build had already
+        put files in checks_dir, or if the verifier wrote no
+        `<checks_dir>/<job>/<ID>.sh` for a criterion.
         """
         require(
             job["stage"] == "verify", f"{job['id']} is in {job['stage']}, not verify"
@@ -816,6 +818,7 @@ class JobContext:
             "the verifier writes the checks once per job",
         )
         checks_dir = self._checks_dir()
+        own_dir = job_checks_dir(self.pcfg, job["id"])
         wt = Path(job["worktree"])
         before = job.get("stage_commit")
         head = self._git_wt(job, "rev-parse", "HEAD").stdout.strip()
@@ -846,28 +849,27 @@ class JobContext:
         status = self._git_wt(
             job, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"
         ).stdout.split("\0")  # fmt: skip
-        outside = [
-            e[3:]
-            for e in status
-            if e and not (e[3:] == checks_dir or e[3:].startswith(checks_dir + "/"))
-        ]
+        outside = [e[3:] for e in status if e and not e[3:].startswith(own_dir + "/")]
         require(
             not outside,
-            f"the verifier changed paths outside {checks_dir}: {', '.join(outside)}; "
-            f"it may write only {checks_dir}/<ID>.sh files",
+            f"the verifier changed paths outside {own_dir}: {', '.join(outside)}; "
+            f"it may write only {own_dir}/<ID>.sh files",
         )
+        # A file that was already there does not count, only one written now.
+        written = {e[3:] for e in status if e}
         missing = [
             i
             for i in self._criteria_ids(job)
-            if not (wt / checks_dir / f"{i}.sh").is_file()
-            or (wt / checks_dir / f"{i}.sh").is_symlink()
+            if f"{own_dir}/{i}.sh" not in written
+            or not (wt / own_dir / f"{i}.sh").is_file()
+            or (wt / own_dir / f"{i}.sh").is_symlink()
         ]
         require(
             not missing,
             f"the verifier wrote no check for {', '.join(missing)}: every criterion "
-            f"needs {checks_dir}/<ID>.sh, one with no step to verify included",
+            f"needs {own_dir}/<ID>.sh, one with no step to verify included",
         )
-        self._git_wt(job, "add", "-A", "--", checks_dir)
+        self._git_wt(job, "add", "-A", "--", own_dir)
         # Repository hooks are project code: never run them with the runner's environment.
         no_hooks = ("-c", "core.hooksPath=/dev/null")
         if self._git_wt(job, "diff", "--cached", "--quiet", check=False).returncode:

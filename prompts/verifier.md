@@ -15,8 +15,8 @@ Copied unchanged from the ticket into `{{JOB_DIR}}/criteria.json`. They are tick
 3. The change: `git diff origin/{{BASE}}...HEAD` in `{{WORKTREE}}`.
 
 ## Task
-For every ID in `criteria.json`, write `{{CHECKS_DIR}}/<ID>.sh` (for example `{{CHECKS_DIR}}/AC-1.sh`):
-- A bash script, run as `bash {{CHECKS_DIR}}/<ID>.sh` from the worktree root.
+For every ID in `criteria.json`, write `{{JOB_CHECKS_DIR}}/<ID>.sh` (for example `{{JOB_CHECKS_DIR}}/AC-1.sh`):
+- A bash script, run as `bash {{JOB_CHECKS_DIR}}/<ID>.sh` from the worktree root.
 - Exits 0 only when the criterion holds, non-zero otherwise, and prints what it observed (the command it ran and the result), because its last 40 lines become the evidence.
 - Uses the test, build or UI tools the project already has. No network, no new dependencies, no model.
 - Checks behaviour, not the presence of text in a file.
@@ -25,7 +25,7 @@ For every ID in `criteria.json`, write `{{CHECKS_DIR}}/<ID>.sh` (for example `{{
 - If the change does not meet a criterion, still write the honest check. It fails, and the builder gets its output.
 
 ## Rules
-- Create or edit files only under `{{CHECKS_DIR}}/`. Do not touch any other path in `{{WORKTREE}}`: not code, tests, config, `.gitignore` or git settings. The runner refuses the step, naming the path, if anything outside `{{CHECKS_DIR}}` changed.
+- Create or edit files only under `{{JOB_CHECKS_DIR}}/`. Do not touch any other path in `{{WORKTREE}}`: not code, tests, config, `.gitignore` or git settings. The runner refuses the step, naming the path, if anything outside `{{JOB_CHECKS_DIR}}` changed.
 - Do not commit, push, stash or run any git command that changes the repository: the runner commits your scripts.
 - In `{{JOB_DIR}}` write only `{{OUTPUT_FILE}}`.
 
@@ -34,6 +34,6 @@ For every ID in `criteria.json`, write `{{CHECKS_DIR}}/<ID>.sh` (for example `{{
 # Checks: issue #{{ISSUE}}
 
 ## AC-1
-- Script: `{{CHECKS_DIR}}/AC-1.sh`
+- Script: `{{JOB_CHECKS_DIR}}/AC-1.sh`
 - Checks: what it runs and what counts as a pass.
 ```

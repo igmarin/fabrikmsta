@@ -20,6 +20,7 @@ from _common import (
     FabrikmstaError,
     checks_script,
     hub_root,
+    job_checks_dir,
     jobs_dir,
     load_json,
     load_project_config,
@@ -178,8 +179,15 @@ def run_gate(project: str, job_id: str, merge: bool = False) -> int:
     # Set once the verifier has committed its checks; before that (round 1)
     # the checks do not exist yet and there is nothing to protect.
     if job.get("checks_commit"):
-        checks_dir = pcfg.get("checks_dir") or ".fabrikmsta/checks"
-        for hit in checks_dir_changes(wt, job["checks_commit"], checks_dir):
+        checks_dir = (pcfg.get("checks_dir") or ".fabrikmsta/checks").strip("/")
+        # Earlier jobs' checks are on the base branch: no editing or deleting them.
+        # This job's own are compared with checks_commit, so that a sync with a
+        # base that gained another job's folder does not read as tampering.
+        hits = protected_changes(wt, pcfg["base_branch"], [f"{checks_dir}/*"])
+        hits += checks_dir_changes(
+            wt, job["checks_commit"], job_checks_dir(pcfg, job_id)
+        )
+        for hit in hits:
             if hit not in protected:
                 protected.append(hit)
     sec_name = pcfg.get("security_checks")

@@ -88,7 +88,7 @@ class TestVerify(unittest.TestCase):
             check=True,
             capture_output=True,
         )
-        self.checks = self.wt / ".fabrikmsta" / "checks"
+        self.checks = self.wt / ".fabrikmsta" / "checks" / self.job_id
         self.checks.mkdir(parents=True)
         self._set_job(id=self.job_id, round=1, worktree=str(self.wt), pr=7)
         self._criteria("AC-1", "AC-2")
@@ -166,7 +166,7 @@ class TestVerify(unittest.TestCase):
         self.assertIn("boom", ac2["observed"])
         self.assertEqual(ac2["commit"], head)
         self.assertEqual(ac2["expected"], "AC-2 holds")
-        self.assertEqual(ac2["command"], "bash .fabrikmsta/checks/AC-2.sh")
+        self.assertEqual(ac2["command"], "bash .fabrikmsta/checks/001-verify/AC-2.sh")
         self.assertEqual(self._row(rows, "AC-1")["exit_status"], 0)
 
     def test_all_passing_exits_zero(self) -> None:
@@ -333,7 +333,7 @@ class TestVerify(unittest.TestCase):
 
     def test_skip_worktree_edit_does_not_change_what_runs(self) -> None:
         sha = self._verifier_commit()
-        self._git("update-index", "--skip-worktree", ".fabrikmsta/checks/AC-1.sh")
+        self._git("update-index", "--skip-worktree", str(self.checks / "AC-1.sh"))
         self._check("AC-1", "exit 0")
         self.assertEqual(self._git("status", "--porcelain"), "")
         code, rows = self._verify()
@@ -351,7 +351,7 @@ class TestVerify(unittest.TestCase):
         if not exclude.is_absolute():
             exclude = self.wt / exclude
         exclude.parent.mkdir(parents=True, exist_ok=True)
-        exclude.write_text(".fabrikmsta/checks/AC-3.sh\n")
+        exclude.write_text(".fabrikmsta/checks/001-verify/AC-3.sh\n")
         self.assertEqual(self._git("status", "--porcelain"), "")
         code, rows = self._verify()
         self.assertEqual(code, 1)
@@ -430,13 +430,14 @@ class TestVerify(unittest.TestCase):
 
     def test_custom_checks_dir(self) -> None:
         self._set_cfg(checks_dir="qa/checks/")
-        (self.wt / "qa" / "checks").mkdir(parents=True)
-        (self.wt / "qa" / "checks" / "AC-1.sh").write_text("exit 0\n")
+        custom = self.wt / "qa" / "checks" / self.job_id
+        custom.mkdir(parents=True)
+        (custom / "AC-1.sh").write_text("exit 0\n")
         self._criteria("AC-1")
         self._commit("checks")
         code, rows = self._verify()
         self.assertEqual(code, 0, self.last.stderr)
-        self.assertEqual(rows[0]["command"], "bash qa/checks/AC-1.sh")
+        self.assertEqual(rows[0]["command"], "bash qa/checks/001-verify/AC-1.sh")
 
     # #47: an error that is not a failed check must not exit 1 or leave a trace of one.
     def _evidence_files(self) -> list[Path]:
@@ -652,7 +653,8 @@ class TestFreshCheckout(unittest.TestCase):
 
         def boom(script: Path, cwd: Path, timeout: int) -> tuple[int, str]:
             seen.append(cwd)
-            self.assertTrue((cwd / ".fabrikmsta" / "checks" / "AC-1.sh").is_file())
+            own = cwd / self.checks.relative_to(self.wt)
+            self.assertTrue((own / "AC-1.sh").is_file())
             raise error
 
         with (
@@ -744,7 +746,9 @@ class TestFreshCheckout(unittest.TestCase):
         self._commit("checks")
         self._fresh(False)
         rows = self._verify()[1]
-        self.assertEqual(rows[0]["command"], "bash .fabrikmsta/checks/AC-1.sh")
+        self.assertEqual(
+            rows[0]["command"], "bash .fabrikmsta/checks/001-verify/AC-1.sh"
+        )
         self.assertIn("checks from the worktree", self.pr_body.read_text())
 
     # AC-5

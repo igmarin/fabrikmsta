@@ -198,6 +198,16 @@ def checks_script(hub: Path, project: str) -> Path:
     return hub / "projects" / f"{project}.checks.sh"
 
 
+def job_checks_dir(pcfg: dict[str, Any], job_id: str) -> str:
+    """Where this job's check scripts live, relative to the repository root.
+
+    One folder per job, so a script merged by an earlier job is never run as
+    this job's, and two open pull requests do not write the same paths.
+    """
+    checks_dir = (pcfg.get("checks_dir") or ".fabrikmsta/checks").strip("/")
+    return f"{checks_dir}/{job_id}"
+
+
 def worktree_path(hub: Path, proj_cfg: dict[str, Any], job_id: str) -> Path:
     """Compute the isolated git worktree directory for a job."""
     if proj_cfg.get("worktree_mode") == "repo":

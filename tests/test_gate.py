@@ -11,6 +11,9 @@ from pathlib import Path
 
 from tests.helpers import HubFixture
 
+# The checks folder of the job each TestGateChecksAndSecurity test creates.
+OWN = ".fabrikmsta/checks/001-gate-checks-test"
+
 
 class TestGate(unittest.TestCase):
     def setUp(self) -> None:
@@ -85,7 +88,7 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         ).stdout.strip()
         self.job_dir = self.fx.hub / "state" / "demo" / "jobs" / self.job_id
         self.wt = Path(self._job()["worktree"])
-        self.checks = self.wt / ".fabrikmsta" / "checks"
+        self.checks = self.wt / OWN
 
     def tearDown(self) -> None:
         self.fx.cleanup()
@@ -150,19 +153,19 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         self._verifier_commit()
         (self.checks / "AC-1.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
         self._commit("builder: loosen AC-1")
-        self._assert_tampered("M .fabrikmsta/checks/AC-1.sh")
+        self._assert_tampered(f"M {OWN}/AC-1.sh")
 
     def test_deleting_a_committed_check_fails_the_gate(self) -> None:
         self._verifier_commit()
         (self.checks / "AC-1.sh").unlink()
         self._commit("builder: drop AC-1")
-        self._assert_tampered("D .fabrikmsta/checks/AC-1.sh")
+        self._assert_tampered(f"D {OWN}/AC-1.sh")
 
     def test_adding_a_check_fails_the_gate(self) -> None:
         self._verifier_commit()
         (self.checks / "AC-9.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
         self._commit("builder: add AC-9")
-        self._assert_tampered("A .fabrikmsta/checks/AC-9.sh")
+        self._assert_tampered(f"A {OWN}/AC-9.sh")
 
     # AC-2
     def test_non_check_changes_pass_with_checks_commit(self) -> None:
@@ -185,19 +188,15 @@ class TestGateChecksAndSecurity(unittest.TestCase):
     # Ways around the check that a builder might try.
     def test_renaming_a_check_fails_the_gate(self) -> None:
         self._verifier_commit()
-        self._git("mv", ".fabrikmsta/checks/AC-1.sh", ".fabrikmsta/checks/AC-1.sh.off")
+        self._git("mv", f"{OWN}/AC-1.sh", f"{OWN}/AC-1.sh.off")
         self._commit("builder: rename AC-1")
-        self._assert_tampered(
-            "D .fabrikmsta/checks/AC-1.sh", "A .fabrikmsta/checks/AC-1.sh.off"
-        )
+        self._assert_tampered(f"D {OWN}/AC-1.sh", f"A {OWN}/AC-1.sh.off")
 
     def test_moving_the_checks_dir_aside_fails_the_gate(self) -> None:
         self._verifier_commit()
         self._git("mv", ".fabrikmsta/checks", ".fabrikmsta/checks-old")
         self._commit("builder: move checks aside")
-        self._assert_tampered(
-            "D .fabrikmsta/checks/AC-1.sh", "D .fabrikmsta/checks/AC-2.sh"
-        )
+        self._assert_tampered(f"D {OWN}/AC-1.sh", f"D {OWN}/AC-2.sh")
 
     def test_replacing_a_check_with_a_symlink_fails_the_gate(self) -> None:
         self._verifier_commit()
@@ -205,13 +204,13 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         (self.checks / "AC-1.sh").unlink()
         (self.checks / "AC-1.sh").symlink_to("../../pass.sh")
         self._commit("builder: symlink AC-1")
-        self._assert_tampered("T .fabrikmsta/checks/AC-1.sh")
+        self._assert_tampered(f"T {OWN}/AC-1.sh")
 
     def test_changing_a_check_mode_fails_the_gate(self) -> None:
         self._verifier_commit()
-        self._git("update-index", "--chmod=+x", ".fabrikmsta/checks/AC-1.sh")
+        self._git("update-index", "--chmod=+x", f"{OWN}/AC-1.sh")
         self._git("commit", "-m", "builder: chmod AC-1")
-        self._assert_tampered("M .fabrikmsta/checks/AC-1.sh")
+        self._assert_tampered(f"M {OWN}/AC-1.sh")
 
     def test_replace_refs_do_not_hide_a_changed_check(self) -> None:
         checks_commit = self._verifier_commit()
@@ -219,7 +218,7 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         tampered = self._commit("builder: loosen AC-1")
         # Without --no-replace-objects, HEAD would read as the checks commit.
         self._git("replace", tampered, checks_commit)
-        self._assert_tampered("M .fabrikmsta/checks/AC-1.sh")
+        self._assert_tampered(f"M {OWN}/AC-1.sh")
 
     def test_check_change_in_a_later_round_fails_the_gate(self) -> None:
         self._verifier_commit()
@@ -231,17 +230,39 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         self._commit("builder: round 2 loosens AC-2")
         code, md = self._gate(round_no=2)
         self.assertEqual(code, 1, md)
-        self.assertIn("M .fabrikmsta/checks/AC-2.sh", md)
+        self.assertIn(f"M {OWN}/AC-2.sh", md)
 
     def test_custom_checks_dir_is_protected(self) -> None:
         self._set_cfg(checks_dir="qa/checks/")
-        custom = self.wt / "qa" / "checks"
+        custom = self.wt / "qa" / "checks" / self.job_id
         custom.mkdir(parents=True)
         (custom / "AC-1.sh").write_text("#!/usr/bin/env bash\necho ok\n")
         self._set_job(checks_commit=self._commit("verifier: checks"))
         (custom / "AC-1.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
         self._commit("builder: loosen")
-        self._assert_tampered("M qa/checks/AC-1.sh")
+        self._assert_tampered(f"M qa/checks/{self.job_id}/AC-1.sh")
+
+    def test_another_jobs_checks_from_base_pass_until_edited(self) -> None:
+        self._verifier_commit()
+        rel = ".fabrikmsta/checks/000-earlier/AC-1.sh"
+        earlier = self.fx.repo / rel
+        earlier.parent.mkdir(parents=True)
+        earlier.write_text("#!/usr/bin/env bash\necho ok\n")
+        for args in (
+            ("add", "-A"),
+            ("commit", "-m", "another job"),
+            ("push", "origin", "main"),
+        ):
+            subprocess.run(
+                ["git", "-C", str(self.fx.repo), *args], check=True, capture_output=True
+            )
+        self._git("fetch", "origin", "main")
+        self._git("merge", "--no-edit", "origin/main")
+        code, md = self._gate()
+        self.assertEqual(code, 0, md)
+        (self.wt / rel).write_text("#!/usr/bin/env bash\nexit 0\n")
+        self._commit("builder: loosen an earlier job's check")
+        self._assert_tampered(f"M {rel}")
 
     def test_unknown_checks_commit_is_a_gate_error(self) -> None:
         self._set_job(checks_commit="0" * 40)
@@ -279,7 +300,7 @@ class TestGateChecksAndSecurity(unittest.TestCase):
         self.assertEqual(res.returncode, 1, res.stderr)
         md = (self.job_dir / "round-1" / "merge-checks.md").read_text()
         self.assertTrue(md.startswith("GATE: FAIL"), md)
-        self.assertIn("- M .fabrikmsta/checks/AC-1.sh", md)
+        self.assertIn(f"- M {OWN}/AC-1.sh", md)
 
     # #47: an error that is not a failed check exits 2, never 1, and writes no report.
     def _assert_gate_error(self, *needles: str) -> None:
