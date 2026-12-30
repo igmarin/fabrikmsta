@@ -76,9 +76,9 @@ def _write_plan(job_dir: Path, ids: list[str] | None = None) -> None:
 
 
 def _write_checks(job_dir: Path, body: str = "echo ok\n") -> Path:
-    """What a verifier leaves: one <ID>.sh per criterion in the default checks_dir."""
+    """What a verifier leaves: one <ID>.sh per criterion in the job's checks folder."""
     job = json.loads((job_dir / "job.json").read_text())
-    checks = Path(job["worktree"]) / ".fabrikmsta" / "checks"
+    checks = Path(job["worktree"]) / ".fabrikmsta" / "checks" / job_dir.name
     checks.mkdir(parents=True, exist_ok=True)
     for c in json.loads((job_dir / "criteria.json").read_text()):
         (checks / f"{c['id']}.sh").write_text("#!/usr/bin/env bash\n" + body)
@@ -1491,8 +1491,8 @@ class TestVerifyStage(unittest.TestCase):
             [
                 "test: acceptance checks for #30",
                 "",
-                ".fabrikmsta/checks/AC-1.sh",
-                ".fabrikmsta/checks/AC-2.sh",
+                f".fabrikmsta/checks/{job_dir.name}/AC-1.sh",
+                f".fabrikmsta/checks/{job_dir.name}/AC-2.sh",
             ],
         )
         self.assertEqual(
@@ -1528,6 +1528,10 @@ class TestVerifyStage(unittest.TestCase):
             "untracked": (
                 lambda wt: (wt / "extra.py").write_text("x = 1\n"),
                 ["extra.py"],
+            ),
+            "another job's folder": (
+                lambda wt: (wt / ".fabrikmsta/checks/AC-1.sh").write_text("x\n"),
+                [".fabrikmsta/checks/AC-1.sh"],
             ),
         }
         for i, (case, (touch, names)) in enumerate(cases.items()):
@@ -1590,6 +1594,22 @@ class TestVerifyStage(unittest.TestCase):
         job_dir, wt = self._at_verify()
         (_write_checks(job_dir) / "AC-2.sh").unlink()
         self._assert_refused(job_dir, wt, "no check for AC-2")
+
+    def test_a_check_merged_by_an_earlier_job_does_not_count(self) -> None:
+        repo = self.fx.repo
+        checks = repo / ".fabrikmsta" / "checks"
+        checks.mkdir(parents=True)
+        for ac in ("AC-1", "AC-2"):
+            (checks / f"{ac}.sh").write_text("exit 0\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "earlier job's checks")
+        _git(repo, "push", "origin", "main")
+        job_dir, wt = self._at_verify()
+        # The verifier writes AC-2 for this job and nothing for AC-1.
+        own = wt / ".fabrikmsta" / "checks" / job_dir.name
+        own.mkdir(parents=True, exist_ok=True)
+        (own / "AC-2.sh").write_text("echo ok\n")
+        self._assert_refused(job_dir, wt, "no check for AC-1")
 
     def test_verify_moves_only_with_evidence_that_matches_the_target(self) -> None:
         job_dir, wt = self._at_verify()

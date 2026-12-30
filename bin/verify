@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
     FabrikmstaError,
     hub_root,
+    job_checks_dir,
     jobs_dir,
     load_json,
     load_project_config,
@@ -403,6 +404,7 @@ def run_verify(project: str, job_id: str) -> int:
             f"checks_dir {checks_dir!r} must be a path inside the repository; "
             f"fix projects/{project}.json"
         )
+    checks_dir = job_checks_dir(pcfg, job_id)
     criteria = load_criteria(job_dir / "criteria.json")
     checks_commit = None
     if job.get("checks_commit"):

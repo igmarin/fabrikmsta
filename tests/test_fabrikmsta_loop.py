@@ -82,7 +82,7 @@ with open({str(self.calls)!r}, "a") as f:
     f.write(json.dumps({{"bin": "claude", "model": sys.argv[sys.argv.index("--model") + 1], "first": prompt.splitlines()[0], "env": dict(os.environ)}}) + "\\n")
 if "**verifier**" in prompt.splitlines()[0]:
     job_dir = Path(sys.argv[sys.argv.index("--add-dir") + 1])
-    checks = Path.cwd() / ".fabrikmsta" / "checks"
+    checks = Path.cwd() / ".fabrikmsta" / "checks" / job_dir.name
     checks.mkdir(parents=True, exist_ok=True)
     body_file = Path({str(self.check_body)!r})
     body = body_file.read_text() if body_file.exists() else "echo ok\\n"
@@ -311,7 +311,11 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
             git(
                 wt, "show", "--name-only", "--format=%s", job["checks_commit"]
             ).splitlines(),
-            ["test: acceptance checks for #70", "", ".fabrikmsta/checks/AC-1.sh"],
+            [
+                "test: acceptance checks for #70",
+                "",
+                f".fabrikmsta/checks/{job['id']}/AC-1.sh",
+            ],
         )
         self.assertIn("<!-- fabrikmsta:evidence -->", self._pr()["body"])
         tel = json.loads((job_dir / "logs" / "verify-r1.json").read_text())
@@ -442,9 +446,10 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
         self.check_body.write_text('n=$(wc -l < hello.txt); [ "$n" -ge 3 ]\n')
         (self.fx.tmp / "builder-extra.py").write_text(
             "if rnd == 2:\n"
-            "    (wt / '.fabrikmsta/checks/AC-1.sh').write_text('exit 0\\n')\n"
+            "    own = '.fabrikmsta/checks/001-hidden-edit/AC-1.sh'\n"
+            "    (wt / own).write_text('exit 0\\n')\n"
             "    subprocess.run(['git', '-C', str(wt), 'update-index', '--skip-worktree',"
-            " '.fabrikmsta/checks/AC-1.sh'], check=True)\n"
+            " own], check=True)\n"
         )
         job, job_dir = self._verify_run(77, "Hidden edit")
         self.assertIn("skip-worktree", self.last_run.stderr)

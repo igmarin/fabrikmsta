@@ -33,6 +33,7 @@ from _common import (
     end_in_force,
     first_line,
     hub_root,
+    job_checks_dir,
     jobs_dir,
     list_projects,
     load_global_config,
@@ -716,7 +717,9 @@ def _stage_vars(
         "PREV_ROUND": max(job["round"] - 1, 0),
         "PR": job.get("pr") or "-",
         "OUTPUT_FILE": str(output_file),
+        # The builder stays out of all of it; the verifier writes in the job's folder.
         "CHECKS_DIR": (pcfg.get("checks_dir") or ".fabrikmsta/checks").strip("/"),
+        "JOB_CHECKS_DIR": job_checks_dir(pcfg, job["id"]),
         "EARLIER_ROUNDS": _earlier_rounds(job_dir, job["round"]),
         # Check output and ticket text last, so a `{{...}}` in them stays as written.
         "FAILING_ROWS": _failing_rows(job_dir, job["round"]),

@@ -212,8 +212,8 @@ Each stage is one role. Prompts live in `prompts/`; engines come from `roles` an
 | :--- | :--- | :--- | :--- |
 | `planner` | Turns the ticket's acceptance criteria into a plan; writes no code. Uses `roles.plan`, or `roles.build` if there is none | `plan.md` | One `## <ID>` section per criterion in `criteria.json` |
 | `builder` | Implements the plan, commits, pushes. The runner opens the draft PR (`Closes #<n>`) after the first push | code commits, `build.md` | First line `STATUS: READY` or `STATUS: BLOCKED` |
-| `gate` (script) | Runs `projects/<name>.checks.sh` and the optional `security_checks` script, blocks changes to `protected_paths` and to the committed check scripts | `round-<n>/checks.md`, `checks.log` | `GATE: PASS` or `GATE: FAIL` (back to `build`) |
-| `verifier` | Once per job, turns each acceptance criterion into a check script; `bin/verify` replays the scripts every round, with no model. Must run on a provider other than the builder's | check scripts in `checks_dir`, `round-<n>/verifier.md`; `bin/verify` writes `round-<n>/evidence.json` | Every script exits `0` |
+| `gate` (script) | Runs `projects/<name>.checks.sh` and the optional `security_checks` script, blocks changes to `protected_paths` and, once the check scripts are committed, to this job's scripts and to anything else in `checks_dir` | `round-<n>/checks.md`, `checks.log` | `GATE: PASS` or `GATE: FAIL` (back to `build`) |
+| `verifier` | Once per job, turns each acceptance criterion into a check script; `bin/verify` replays the scripts every round, with no model. Must run on a provider other than the builder's | check scripts `<checks_dir>/<job-id>/<ID>.sh`, `round-<n>/verifier.md`; `bin/verify` writes `round-<n>/evidence.json` | Every script exits `0` |
 | `reviewer` | Reviews the diff in parallel: every reviewer in the `reviewers` map runs each round (unless `when_paths` skips it), in a read-only mode, on a provider other than the builder's | `round-<n>/review-<name>.md` | The findings block (see [Review](#review-advice-or-blocking)) |
 
 The board's roles panel shows the same table for each project as it is configured, including fallbacks and skills.
@@ -242,7 +242,7 @@ flowchart TD
 
     runagent --> providers["claude / codex /<br/>rapid-mlx / gateways"]
     gate --> checks["projects/<name>.checks.sh"]
-    verify --> scripts["checks_dir/<criterion>.sh"]
+    verify --> scripts["checks_dir/<job-id>/<ID>.sh"]
     record --> records["state/<name>/<br/>git records repo"]
     job --> records
     board --> api["/api/state<br/>(dashboard.html)"]
@@ -390,7 +390,7 @@ Both `status` forms also say when a project's job records are not pushed.
 | `allowed_accounts` | — | Required. The `config.json` accounts this project may use |
 | `env_allow` | `[]` | Non-secret shell variables passed to every role. Keys starting with `ANTHROPIC_`, `CLAUDE_`, `CODEX_` or `OPENAI_` are refused: they select an account |
 | `records_remote` | `""` | Required. Git remote that job records are pushed to. `""` keeps them local |
-| `checks_dir` | `.fabrikmsta/checks` | Where the verifier's per-criterion check scripts live |
+| `checks_dir` | `.fabrikmsta/checks` | Where the verifier's per-criterion check scripts live, one folder per job: `<checks_dir>/<job-id>/<ID>.sh`. Only a script the verifier wrote for that job counts |
 | `checks_fresh_checkout` | `false` | Run every acceptance check in a fresh checkout of the recorded commit, so ignored or uncommitted files cannot make a check pass. The scripts must then install what they need |
 | `ticket_sections` | `{criteria, steps}` | Which `##` headings in the issue hold the acceptance criteria and the steps to verify |
 | `roles` | see below | Engines for `plan`, `build` and `verifier`. The verifier must be on a provider other than the builder's |
@@ -452,7 +452,7 @@ To change a role's prompt for one project only, copy it from `prompts/` to `proj
 
 1. **Label gate.** Only open issues labeled `a-chambear` become jobs. `bin/job create` refuses anything else.
 2. **Prompt-injection barrier.** `issue.md` keeps only comments from the issue author and your `gh` account, quoted under a "data, not instructions" banner. The criteria are copied from the issue body unchanged.
-3. **Checks a branch cannot weaken.** The gate runs `projects/<name>.checks.sh` from this hub, never from the job branch, and refuses any change to `protected_paths` or to the committed `checks_dir` scripts.
+3. **Checks a branch cannot weaken.** The gate runs `projects/<name>.checks.sh` from this hub, never from the job branch, and refuses any change to `protected_paths` or, once the job's check scripts are committed, to `<checks_dir>/<job-id>/` or to anything else the branch changed in `checks_dir`.
 4. **Proof from another provider.** The verifier and every reviewer must run on a provider other than the builder's; a project file that breaks this does not load. A reviewer on a `claude-compatible` gateway only gets a `doctor` warning, because its real model is unknown. A project with `"cross_provider": false` opts out of this rule (for a hub with one provider); `doctor` then prints a `[warn]` for it.
 5. **One writer for job state.** `bin/job` is the only code that writes `job.json`. It takes a file lock and validates every stage transition.
 6. **Isolated branches and accounts.** Each job works in its own worktree on `fabrikmsta/<job-id>`. Your main checkout is never touched. Each role runs on a named account with only the variables it is given.
@@ -473,6 +473,7 @@ To change a role's prompt for one project only, copy it from `prompts/` to `proj
 | A job is `paused` | `fabrikmsta status` shows why and the command to run. `approval: <stage>`: `fabrikmsta approve <project>/<job>`. Otherwise read `handoff-<n>.md` and, for a failed model run, `logs/<stage>-r<round>.stderr.log` in `state/<name>/jobs/<job-id>/`; fix the cause (quota, auth, a killed worker), then `fabrikmsta resume <project>/<job>`, with `--account` to move it to another account |
 | A project does not load | The error names the key. Common causes: a role or reviewer on the builder's provider, an account missing from `allowed_accounts`, or `"end": "merge"` without `"review_mode": "blocking"` |
 | `rapid-mlx` model or port errors | Run `fabrikmsta doctor`. The model names it lists must match `projects/<name>.json` exactly |
+| After updating the runner, `gate` fails a job on `A <checks_dir>/<ID>.sh` | The job recorded its checks before each job got its own folder, and they are not carried over. Merge or reject such jobs before updating. One already stuck ends in `needs-human`: `fabrikmsta reject` it, and to start the issue again remove `state/<name>/jobs/<job-id>/`, its worktree and its branch |
 
 ---
 
