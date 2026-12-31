@@ -21,9 +21,9 @@
     "mlx-local": { "provider": "rapid-mlx" }
   },
   "profiles": {
-    "orchestrator": { "account": "claude-a", "model": "fable", "effort": "medium" },
+    "orchestrator": { "account": "claude-a", "model": "opus", "effort": "medium" },
     "builder": { "account": "claude-a", "model": "opus", "effort": "medium" },
-    "reviewer-cross": { "account": "claude-b", "model": "fable" },
+    "reviewer-cross": { "account": "claude-b", "model": "opus" },
     "reviewer-security": { "account": "claude-b", "model": "opus" },
     "local-small": { "account": "mlx-local", "model": "qwen3.6-35b-4bit" }
   },
