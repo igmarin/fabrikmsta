@@ -1310,6 +1310,12 @@ print(json.dumps({{"usage": {{"input_tokens": 50, "output_tokens": 25}}}}))
                 }
             }
         )
+        # The tests' own models, so they do not depend on config.json's choices.
+        cfg_path = self.fx.hub / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["profiles"]["orchestrator"]["model"] = "fable"
+        cfg["profiles"]["reviewer-cross"]["model"] = "opus"
+        cfg_path.write_text(json.dumps(cfg))
         real = self.fx.fake_bin / "claude-real"
         (self.fx.fake_bin / "claude").rename(real)
         calls = self.fx.hub / "claude-calls.log"
